@@ -80,15 +80,16 @@
 
 | 资产名称 | 说明 | 适用人群 |
 |---|---|---|
-| `顺单聚合打印台-v0.1-Windows-x64.zip` | Windows 64 位绿色主程序包（解压即用，内置默认规则模板） | 日常打单 / 仓库打包用户（推荐） |
-| `顺单聚合打印台-OCR增强包-v0.1-Windows-x64.zip` | 可选独立离线 OCR 高速增强包（解压 `ocr_pack` 放在主程序同目录即插即用） | 需要识别图片型/混合型面单的用户 |
-| `顺单聚合打印台-v0.1-Source.zip` | 完整开源代码包（也可直接通过 GitHub Clone 或自动源码归档获取） | 开发者 / 二次定制与贡献者 |
+| [`ShunDan-Print-Hub-v0.1-Windows-x64.zip`](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.1/ShunDan-Print-Hub-v0.1-Windows-x64.zip) | Windows 64 位绿色主程序包（解压即用，内置默认规则模板） | 日常打单 / 仓库打包用户（推荐） |
+| [`ShunDan-Print-Hub-OCR-Pack-v0.1-Windows-x64.zip`](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.1/ShunDan-Print-Hub-OCR-Pack-v0.1-Windows-x64.zip) | 可选独立离线 OCR 高速增强包（解压 `ocr_pack` 放在主程序同目录即插即用） | 需要识别图片型/混合型面单的用户 |
+| [`ShunDan-Print-Hub-v0.1-Source.zip`](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.1/ShunDan-Print-Hub-v0.1-Source.zip) | 完整开源代码包（也可直接通过 GitHub Clone 或自动源码归档获取） | 开发者 / 二次定制与贡献者 |
+| [`SHA256SUMS-v0.1.txt`](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.1/SHA256SUMS-v0.1.txt) | 以上发行包的 SHA-256 完整性校验清单 | 全部用户 |
 
 ### 3 步快速开始
 
 #### 方式 A：直接下载 Windows 绿色包运行（推荐）
-1. 前往 [v0.1 Release 页面](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.1) 下载 `顺单聚合打印台-v0.1-Windows-x64.zip` 并解压到数据盘任意目录（例如 `D:\ShunDan\`）。
-2. 如需强化纯图片面单识别，另行下载 `顺单聚合打印台-OCR增强包-v0.1-Windows-x64.zip`，将其中的 `ocr_pack` 文件夹解压至 `顺单聚合打印台.exe` 同级目录即可自动生效。
+1. 前往 [v0.1 Release 页面](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.1) 下载 [`ShunDan-Print-Hub-v0.1-Windows-x64.zip`](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.1/ShunDan-Print-Hub-v0.1-Windows-x64.zip) 并解压到数据盘任意目录（例如 `D:\ShunDan\`）。
+2. 如需强化纯图片面单识别，另行下载 [`ShunDan-Print-Hub-OCR-Pack-v0.1-Windows-x64.zip`](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.1/ShunDan-Print-Hub-OCR-Pack-v0.1-Windows-x64.zip)，将其中的 `ocr_pack` 文件夹解压至 `顺单聚合打印台.exe` 同级目录即可自动生效。
 3. 双击运行 `顺单聚合打印台.exe`，在「设备与设置」中完成一次虚拟打印机部署，之后在打单软件中选择 **「聚合单打印助手」** 即可开始聚合排单与出纸。
 
 #### 方式 B：从源码运行（开发者）
