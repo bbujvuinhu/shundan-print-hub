@@ -1,0 +1,3724 @@
+"""顺单聚合打印台旗舰版 PySide6 主窗口（Model/View + 极简侧栏 + 系统托盘 + 全异步内核）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QCloseEvent, QDragEnterEvent, QDropEvent, QFontMetrics, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QStackedWidget,
+    QStatusBar,
+    QStyle,
+    QStyleOptionComboBox,
+    QStylePainter,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..async_jobs import AsyncJobManager
+from ..autostart import get_autostart_enabled, set_autostart_enabled
+from ..batch_printer import execute_batch_print
+from ..config import (
+    EXPORT_FIELD_LABEL_MAP,
+    ExportRule,
+    GatewaySettings,
+    TableColumnConfig,
+    load_default_sort_rule,
+    load_export_rules,
+    load_gateway_settings,
+    load_table_column_config,
+    save_default_sort_rule,
+    save_export_rules,
+    save_table_column_config,
+)
+from ..erp_import import guess_column_mapping, merge_erp_into_records, read_tabular_file
+from ..excel_export import (
+    export_by_custom_rule_xlsx,
+    export_completed_tasks_xlsx,
+    export_print_ledger_xlsx,
+)
+from ..gdi_print import print_xps_via_gdi
+from ..history_db import (
+    HistoryDB,
+    check_record_duplicate_detail,
+    compute_file_sha256,
+)
+from ..mdparse import SUPPORTED_EXTENSIONS, parse_file
+from ..models import (
+    BATCH_STATE_CONFIRMED,
+    BATCH_STATE_PRINTED,
+    BATCH_STATE_REVERTED,
+    BATCH_STATE_SUBMITTED,
+    BATCH_STATE_UNKNOWN,
+    DUPLICATE_KIND_NONE,
+    WaybillRecord,
+    apply_safety_review_policy,
+    ensure_record_page_id,
+)
+from ..paths import (
+    cleanup_stale_temp_files,
+    configure_runtime_temp_dir,
+    ensure_app_dirs,
+    ensure_default_external_files,
+    get_app_dir,
+    get_base_dir,
+    get_drive_free_space_info,
+    get_resource_path,
+    is_system_c_drive,
+    load_storage_root,
+    migrate_storage_data,
+    save_storage_root,
+    validate_storage_dir,
+)
+from ..ocr_engine import OcrEngineStatus, get_ocr_status, probe_ocr_engine, shutdown_default_ocr_manager
+from ..preview_worker import PreviewRenderResult, shutdown_default_preview_worker
+from ..print_settings import PrintSettingsStore, PrinterPrintSettings
+from ..printer_manager import (
+    VIRTUAL_PRINTER_NAME,
+    LocalTcpPrintReceiver,
+    PhysicalPrinterStatus,
+    SpoolHarvester,
+    VirtualPrinterStatus,
+    cancel_batch_spool_jobs,
+    get_virtual_printer_status,
+    inspect_physical_printer_status,
+    install_or_repair_virtual_printer,
+    uninstall_virtual_printer,
+    verify_spool_jobs_completion,
+)
+from ..queue_controller import QueueController
+from ..rule_engine import ExternalSortRule, list_python_rule_files, load_rules_from_dir
+from ..sample_exporter import export_sample_package
+from ..sorting import (
+    DEFAULT_SKU_CLUSTER_DESCRIPTION,
+    DEFAULT_SKU_CLUSTER_RULE_ID,
+    DEFAULT_SKU_CLUSTER_RULE_NAME,
+    DEFAULT_SKU_CLUSTER_STRATEGY,
+    SortLevel,
+    SortPreset,
+    load_presets,
+    save_presets,
+    sort_records,
+    sort_records_sku_cluster,
+)
+from ..xps_preview import render_xps_file_page_png
+from ..xps_print import list_printers, print_xps_bytes
+from ..xps_rewriter import (
+    PageSpec,
+    build_calibration_xps_bytes,
+    build_reordered_xps_file,
+)
+from .detail_drawer import WaybillDetailDrawer
+from .dialogs import (
+    BatchPrintConfirmDialog,
+    CleanupConfirmDialog,
+    DeploymentWizardDialog,
+    ErpImportDialog,
+    FullPreviewDialog,
+    ManualOverrideDialog,
+    MisprintRecoveryDialog,
+    PrintSettingsDialog,
+    PrintVerificationDialog,
+    ReprintConfirmDialog,
+    UnknownRecoveryDialog,
+)
+from .pages import PrintLedgerPage, RulesAndSortPage, SettingsPage
+from .table_model import (
+    WaybillFilterProxyModel,
+    WaybillTableModel,
+    WaybillTableView,
+    is_record_safe_printable,
+)
+from .theme import COLORS, get_mono_font
+from .toast import ToastManager
+
+
+def _compat_symbol(name: str, default: Any) -> Any:
+    """支持测试对 src.main_window.<symbol> 的 monkeypatch 兼容解析。"""
+    compat_mod = sys.modules.get("src.main_window")
+    if compat_mod is not None and hasattr(compat_mod, name):
+        return getattr(compat_mod, name)
+    return default
+
+
+def _play_alert_beep(enabled: bool = True) -> None:
+    if not enabled or os.environ.get("JUHE_MUTE_BEEP", "").strip() == "1":
+        return
+    try:
+        import winsound
+
+        winsound.MessageBeep(winsound.MB_ICONHAND)
+        return
+    except Exception:
+        pass
+    try:
+        QApplication.beep()
+    except Exception:
+        pass
+
+
+class _HarvesterBridge(QObject):
+    job_arrived = Signal(str, str, str)  # (inbox_path, original_doc_name, capture_channel)
+    retention_alert = Signal(str)  # 旧版 KeepPrintedJobs 兼容告警
+    tcp_alert = Signal(str)  # 本地 TCP 监听异常/端口冲突/非 XPS 字节流告警
+    external_activate = Signal(list)  # 二次双击单实例唤醒主窗口（附带可选导入文件列表）
+
+
+class _ClickableCard(QFrame):
+    clicked = Signal()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
+class _ElidedComboBox(QComboBox):
+    """长文本自动优雅省略（…）的下拉框，杜绝窄屏半字生硬裁剪。"""
+
+    def paintEvent(self, event) -> None:
+        painter = QStylePainter(self)
+        opt = QStyleOptionComboBox()
+        self.initStyleOption(opt)
+        painter.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opt)
+
+        text_rect = self.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox,
+            opt,
+            QStyle.SubControl.SC_ComboBoxEditField,
+            self,
+        )
+        avail_w = max(24, text_rect.width() - 4)
+        opt.currentText = QFontMetrics(self.font()).elidedText(
+            self.currentText(), Qt.TextElideMode.ElideRight, avail_w
+        )
+        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opt)
+
+
+class MainWindow(QMainWindow):
+    """顺单聚合打印台旗舰版主窗口。"""
+
+    def __init__(
+        self,
+        base_dir: Path | None = None,
+        *,
+        app_dir: Path | None = None,
+        enable_tray: bool = True,
+        enable_harvester: bool = True,
+        auto_check_devices: bool = True,
+        auto_prompt_unknown: bool = True,
+        tcp_port: int | None = None,
+    ):
+        super().__init__()
+        self.base_dir = Path(base_dir).resolve() if base_dir else get_base_dir()
+        self._storage_app_dir = (
+            Path(app_dir).resolve()
+            if app_dir is not None
+            else (self.base_dir if base_dir is not None else get_app_dir())
+        )
+        self._pending_storage_root: Path | None = None
+        self.dirs = ensure_app_dirs(self.base_dir)
+        self.settings_path = self.dirs["config"] / "settings.json"
+        self.gateway_settings: GatewaySettings = load_gateway_settings(self.settings_path)
+        self.table_column_config: TableColumnConfig = load_table_column_config(self.settings_path)
+        self.default_sort_rule: str = load_default_sort_rule(self.settings_path)
+        self.export_rules: list[ExportRule] = load_export_rules(self.settings_path)
+        self._explicit_tcp_port: int | None = tcp_port
+        self.presets_path = self.dirs["config"] / "sort_presets.json"
+        self.print_settings_path = self.dirs["config"] / "print_settings.json"
+        self.prefs_path = self.dirs["config"] / "ui_prefs.json"
+        self.log_path = self.dirs["logs"] / "print_log.csv"
+        self.history_db = HistoryDB(self.dirs["data"] / "history.sqlite")
+        self.print_settings_store = PrintSettingsStore(self.print_settings_path)
+
+        # 用户界面偏好
+        self._prefs: dict[str, Any] = self._load_ui_prefs()
+        self._force_quit: bool = False
+        self._is_headless: bool = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+
+        # 业务状态
+        self.presets: list[SortPreset] = load_presets(self.presets_path)
+        self.external_rules: list[ExternalSortRule] = []
+        self.rule_load_errors: list[str] = []
+        self._active_session_hashes: set[str] = set()
+        self._received_job_count: int = 0
+        self._last_scan_code: str = ""
+        self._last_scan_cursor: int = -1
+        self._last_virtual_status: VirtualPrinterStatus | None = None
+        self._active_wizard: DeploymentWizardDialog | None = None
+        self.pending_unknown_batches: list[dict[str, Any]] = []
+        self._syncing_printers: bool = False
+        self._latest_batch_id: str = ""
+        self._auto_show_print_verify_dialog: bool = not self._is_headless
+
+        # 全异步任务调度器
+        self.async_jobs = AsyncJobManager(self)
+        self._connect_async_signals()
+
+        # 窗口基础设置与图标
+        self.setWindowTitle("顺单聚合打印台 — 旗舰版")
+        self.setMinimumSize(960, 600)
+        self.resize(1360, 820)
+        self.setAcceptDrops(True)
+        self._app_icon = self._load_app_icon()
+        if not self._app_icon.isNull():
+            self.setWindowIcon(self._app_icon)
+
+        # Model / Proxy
+        self.table_model = WaybillTableModel(self)
+        self.proxy_model = WaybillFilterProxyModel(self)
+        self.proxy_model.setSourceModel(self.table_model)
+
+        # 搜索防抖计时器（交互键入 90ms 防抖；程序 setText 立即生效）
+        self._search_debounce = QTimer(self)
+        self._search_debounce.setSingleShot(True)
+        self._search_debounce.setInterval(90)
+        self._search_debounce.timeout.connect(self._apply_search_text_now)
+        self._search_from_user_edit = False
+
+        # 构建界面
+        self._build_ui()
+        self.toast = ToastManager(self)
+
+        # 系统托盘
+        self.tray_icon: QSystemTrayIcon | None = None
+        self._tray_status_action: QAction | None = None
+        if enable_tray and not self._is_headless:
+            self._init_system_tray()
+
+        # 快捷键
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search_box)
+        QShortcut(QKeySequence("Ctrl+P"), self, activated=self._on_confirm_print_clicked)
+        QShortcut(QKeySequence("F5"), self, activated=self._on_refresh_devices_shortcut)
+        QShortcut(QKeySequence("Escape"), self.edt_search, activated=self._on_search_escape_pressed)
+
+        # 绑定模型信号
+        self.table_model.records_changed.connect(self._on_model_changed)
+        self.table_model.selection_state_changed.connect(self._update_counters_and_badges)
+        self.table_model.order_changed.connect(self._persist_sort_orders)
+        self.table_model.pending_flushed.connect(self._on_pending_mutations_flushed)
+        self.proxy_model.filter_changed.connect(self._update_counters_and_badges)
+
+        # 加载外部规则与启动恢复（先做崩溃恢复，再加载活跃队列）
+        self.reload_external_rules(show_errors=False)
+        self._startup_recover_and_restore()
+
+        # 后台本地 TCP 拦截接收器（主通道）+ 历史孤儿 .SPL 兜底收割线程
+        self._harvester_bridge = _HarvesterBridge(self)
+        self._harvester_bridge.job_arrived.connect(self._on_harvested_job)
+        self._harvester_bridge.retention_alert.connect(self._on_harvester_retention_alert)
+        self._harvester_bridge.tcp_alert.connect(self._on_tcp_receiver_alert)
+        self._harvester_bridge.external_activate.connect(self._on_external_instance_activate)
+
+        receiver_port = (
+            int(self._explicit_tcp_port)
+            if self._explicit_tcp_port is not None
+            else self.gateway_settings.tcp_port
+        )
+        receiver_cls = _compat_symbol("LocalTcpPrintReceiver", LocalTcpPrintReceiver)
+        self._tcp_receiver: LocalTcpPrintReceiver = receiver_cls(
+            inbox_dir=self.dirs["inbox"],
+            tcp_host=self.gateway_settings.tcp_host,
+            tcp_port=receiver_port,
+            printer_name=VIRTUAL_PRINTER_NAME,
+            log_dir=self.dirs["logs"],
+            on_job_received=lambda p, d: self._harvester_bridge.job_arrived.emit(str(p), d, "TCP 19000 自动收单"),
+            on_non_xps_alert=self._harvester_bridge.tcp_alert.emit,
+            on_status_error=self._harvester_bridge.tcp_alert.emit,
+            auto_wake_queue=(not self._is_headless),
+        )
+
+        harvester_cls = _compat_symbol("SpoolHarvester", SpoolHarvester)
+        try:
+            self._harvester = harvester_cls(
+                inbox_dir=self.dirs["inbox"],
+                fallback_spool_dir=self.dirs["spool"],
+                printer_name=VIRTUAL_PRINTER_NAME,
+                log_dir=self.dirs["logs"],
+                on_retention_alert=self._harvester_bridge.retention_alert.emit,
+                auto_heal_retention=False,
+            )
+        except TypeError:
+            self._harvester = harvester_cls(
+                inbox_dir=self.dirs["inbox"],
+                fallback_spool_dir=self.dirs["spool"],
+                printer_name=VIRTUAL_PRINTER_NAME,
+            )
+        self._harvester_stop = threading.Event()
+        self._harvester_thread: threading.Thread | None = None
+        if enable_harvester:
+            self._start_tcp_receiver()
+            self._start_harvester_thread()
+
+        # 异步只读探测打印机与虚拟网关状态（绝不阻塞主线程，绝不自动修改系统 Spooler）
+        if auto_check_devices:
+            self.refresh_virtual_printer_status_async()
+            self.refresh_target_printers_async()
+
+        # 若用户开启了「自动清理 N 天前已确认出纸的原件」，启动 4 秒后在后台安全静默执行
+        if self._prefs.get("auto_cleanup_enabled", False) and not self._is_headless:
+            QTimer.singleShot(4000, self._run_auto_cleanup_if_enabled)
+
+        # 若发现崩溃遗留 unknown 批次，进入事件循环后提示核对（离屏/自动化验收由外部按需触发）
+        if self.pending_unknown_batches and auto_prompt_unknown and not self._is_headless:
+            QTimer.singleShot(250, lambda: self.open_unknown_recovery_dialog(auto_exec=True))
+
+    # ------------------------------------------------------------------
+    # 向后兼容属性与基础配置
+    # ------------------------------------------------------------------
+    @property
+    def records(self) -> list[WaybillRecord]:
+        return self.table_model.records
+
+    @property
+    def table(self) -> WaybillTableView:
+        return self.table_view
+
+    def _load_app_icon(self) -> QIcon:
+        for rel in ("assets/shundan_icon.ico", "assets/shundan_icon.png"):
+            for cand in (self.base_dir / rel, get_resource_path(rel)):
+                if cand.is_file():
+                    icon = QIcon(str(cand))
+                    if not icon.isNull():
+                        return icon
+        return QIcon()
+
+    def _load_logo_pixmap(self, size: int = 28) -> QPixmap:
+        for cand in (
+            self.base_dir / "assets" / "shundan_icon.png",
+            get_resource_path("assets/shundan_icon.png"),
+        ):
+            if cand.is_file():
+                pix = QPixmap(str(cand))
+                if not pix.isNull():
+                    return pix.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        return QPixmap()
+
+    def _load_ui_prefs(self) -> dict[str, Any]:
+        defaults: dict[str, Any] = {
+            "minimize_to_tray": True,
+            "privacy_redacted": True,
+            "duplicate_beep": True,
+            "allow_python_plugins": False,
+            "auto_cleanup_enabled": False,
+            "auto_cleanup_days": 14,
+        }
+        if self.prefs_path.is_file():
+            try:
+                raw = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for k in ("minimize_to_tray", "privacy_redacted", "duplicate_beep", "allow_python_plugins", "auto_cleanup_enabled"):
+                        if k in raw:
+                            defaults[k] = bool(raw[k])
+                    if "auto_cleanup_days" in raw:
+                        try:
+                            defaults["auto_cleanup_days"] = max(1, min(365, int(raw["auto_cleanup_days"])))
+                        except (TypeError, ValueError):
+                            pass
+            except (OSError, ValueError):
+                pass
+        return defaults
+
+    def _save_ui_prefs(self) -> None:
+        try:
+            self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            self.prefs_path.write_text(json.dumps(self._prefs, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # 主窗口骨架搭建（160px 侧栏 + 4 页 QStackedWidget）
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QHBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # 左侧 160px 极简导航栏
+        sidebar = self._build_sidebar()
+        outer.addWidget(sidebar)
+
+        # 右侧主内容堆叠页
+        self.page_stack = QStackedWidget()
+        self.page_workbench = self._build_workbench_page()
+        self.page_rules = RulesAndSortPage(self.dirs["rules"], self)
+        self.page_ledger = PrintLedgerPage(self.history_db, self)
+        self.page_settings = SettingsPage(
+            self.dirs["spool"],
+            self,
+            tcp_host=self.gateway_settings.tcp_host,
+            tcp_port=self.gateway_settings.tcp_port,
+            history_db=self.history_db,
+        )
+
+        self.page_stack.addWidget(self.page_workbench)  # 0
+        self.page_stack.addWidget(self.page_rules)      # 1
+        self.page_stack.addWidget(self.page_ledger)     # 2
+        self.page_stack.addWidget(self.page_settings)   # 3
+        outer.addWidget(self.page_stack, stretch=1)
+
+        # 绑定侧栏页面信号
+        self.page_rules.set_presets(self.presets)
+        self.page_rules.apply_levels_requested.connect(self._apply_custom_levels)
+        self.page_rules.presets_changed.connect(self._on_presets_changed)
+        self.page_rules.apply_external_rule_requested.connect(self.apply_rule_by_name)
+        self.page_rules.reload_rules_requested.connect(lambda: self.reload_external_rules(show_errors=True))
+        self.page_rules.import_erp_requested.connect(self._on_import_erp_clicked)
+
+        self.page_ledger.reprint_tasks_requested.connect(self._on_reprint_completed_tasks_requested)
+        self.page_ledger.restore_tasks_requested.connect(self._on_restore_completed_tasks_requested)
+        self.page_ledger.misprint_batch_requested.connect(self.open_misprint_recovery_dialog)
+        self.page_ledger.tracking_copied.connect(self._on_tracking_copied)
+        self.page_ledger.open_cleanup_settings_requested.connect(self._open_cleanup_rule_settings)
+        self.page_ledger.confirm_batch_requested.connect(self._on_confirm_batch_printed)
+        self.page_ledger.reconcile_unknown_requested.connect(lambda: self.open_unknown_recovery_dialog(auto_exec=True))
+        self.page_ledger.export_ledger_requested.connect(self._on_export_completed_ledger_clicked)
+        self.page_ledger.export_books_with_rule_requested.connect(self._on_export_shipping_books_with_rule)
+        self.page_ledger.set_export_rules(self.export_rules)
+
+        self.page_settings.install_virtual_requested.connect(self.install_virtual_printer_async)
+        self.page_settings.open_wizard_requested.connect(self.open_deployment_wizard)
+        self.page_settings.uninstall_virtual_requested.connect(self._on_uninstall_virtual_clicked)
+        self.page_settings.refresh_printers_requested.connect(self.refresh_target_printers_async)
+        self.page_settings.check_printer_status_requested.connect(self._on_check_printer_status_clicked)
+        self.page_settings.printer_selection_changed.connect(self._on_settings_printer_changed)
+        self.page_settings.save_print_settings_requested.connect(self._on_save_printer_settings)
+        self.page_settings.print_calibration_requested.connect(self._on_print_calibration_from_settings)
+        self.page_settings.preferences_changed.connect(self._on_preferences_changed)
+        self.page_settings.autostart_toggled.connect(self._on_autostart_toggled)
+        self.page_settings.cleanup_originals_requested.connect(self._on_cleanup_originals_clicked)
+        self.page_settings.cleanup_all_history_requested.connect(self._on_cleanup_all_history_clicked)
+        self.page_settings.export_sample_pack_requested.connect(self._on_export_sample_pack_clicked)
+        self.page_settings.column_visibility_changed.connect(self._on_settings_column_visibility_changed)
+        self.page_settings.reset_table_columns_requested.connect(self._on_reset_table_columns_requested)
+        self.page_settings.refresh_batch_reconcile_requested.connect(self._on_refresh_batch_reconcile_clicked)
+        self.page_settings.misprint_batch_requested.connect(self.open_misprint_recovery_dialog)
+        self.page_settings.reconcile_unknown_requested.connect(lambda: self.open_unknown_recovery_dialog(auto_exec=True))
+        self.page_settings.export_batches_requested.connect(self._on_export_ledger_clicked)
+        self.page_settings.export_rules_changed.connect(self._on_export_rules_changed)
+        self.page_settings.ocr_probe_requested.connect(self._on_probe_ocr_clicked)
+        self.page_settings.change_storage_dir_requested.connect(self._on_change_storage_dir_clicked)
+        self.page_settings.open_storage_dir_requested.connect(self._on_open_storage_dir_clicked)
+        self.page_settings.reset_storage_dir_requested.connect(self._on_reset_storage_dir_clicked)
+        self.page_settings.set_export_rules(self.export_rules)
+        self.page_settings.set_autostart_checked(get_autostart_enabled())
+        self.page_settings.set_table_column_visibility(self.table_column_config.hidden)
+        self._refresh_storage_location_card()
+        self.page_settings.set_preferences(
+            minimize_to_tray=self._prefs["minimize_to_tray"],
+            privacy_redacted=self._prefs["privacy_redacted"],
+            duplicate_beep=self._prefs["duplicate_beep"],
+            allow_python_plugins=self._prefs["allow_python_plugins"],
+            auto_cleanup_enabled=self._prefs["auto_cleanup_enabled"],
+            auto_cleanup_days=self._prefs["auto_cleanup_days"],
+        )
+
+        # 状态栏
+        sb = QStatusBar()
+        self.setStatusBar(sb)
+        self.lbl_status_left = QLabel("就绪 · 本地原件只读保护已启用")
+        self.lbl_status_right = QLabel("零卡顿 Model/View")
+        self.lbl_status_right.setProperty("role", "muted")
+        sb.addWidget(self.lbl_status_left, 1)
+        sb.addPermanentWidget(self.lbl_status_right)
+
+        self.switch_page(0)
+
+    def _build_sidebar(self) -> QFrame:
+        sidebar = QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(160)
+        lay = QVBoxLayout(sidebar)
+        lay.setContentsMargins(10, 14, 10, 12)
+        lay.setSpacing(6)
+
+        # 品牌头
+        brand = QHBoxLayout()
+        brand.setSpacing(8)
+        lbl_logo = QLabel()
+        lbl_logo.setFixedSize(28, 28)
+        pix = self._load_logo_pixmap(28)
+        if not pix.isNull():
+            lbl_logo.setPixmap(pix)
+        else:
+            lbl_logo.setText("顺")
+            lbl_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lbl_logo.setStyleSheet(
+                f"background: {COLORS['primary']}; color: #FFFFFF; border-radius: 6px; font-weight: 700;"
+            )
+        brand_txt = QVBoxLayout()
+        brand_txt.setSpacing(0)
+        lbl_app = QLabel("顺单聚合打印台")
+        lbl_app.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {COLORS['ink_primary']};")
+        lbl_ver = QLabel("ShunDan · 旗舰版")
+        lbl_ver.setStyleSheet(f"font-size: 10px; color: {COLORS['ink_muted']};")
+        brand_txt.addWidget(lbl_app)
+        brand_txt.addWidget(lbl_ver)
+        brand.addWidget(lbl_logo)
+        brand.addLayout(brand_txt, stretch=1)
+        lay.addLayout(brand)
+
+        lay.addSpacing(10)
+
+        # 4 个顶级导航按钮
+        self._nav_buttons: list[QPushButton] = []
+        nav_defs = [
+            (0, "面单工作台"),
+            (1, "排序与规则"),
+            (2, "打印台账"),
+            (3, "设备与设置"),
+        ]
+        for idx, text in nav_defs:
+            btn = QPushButton(text)
+            btn.setProperty("nav", "true")
+            btn.setProperty("active", "false")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, i=idx: self.switch_page(i))
+            self._nav_buttons.append(btn)
+            lay.addWidget(btn)
+
+        self.nav_btn_workbench = self._nav_buttons[0]
+        self.nav_btn_rules = self._nav_buttons[1]
+        self.nav_btn_ledger = self._nav_buttons[2]
+        self.nav_btn_settings = self._nav_buttons[3]
+
+        lay.addStretch(1)
+
+        # 底部固定虚拟打印网关实时心跳卡片
+        self.heartbeat_card = _ClickableCard()
+        self.heartbeat_card.setObjectName("HeartbeatCard")
+        self.heartbeat_card.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.heartbeat_card.clicked.connect(self._on_heartbeat_card_clicked)
+        hb_lay = QVBoxLayout(self.heartbeat_card)
+        hb_lay.setContentsMargins(10, 8, 10, 8)
+        hb_lay.setSpacing(3)
+
+        hb_top = QHBoxLayout()
+        hb_top.setSpacing(5)
+        self.lbl_hb_dot = QLabel("●")
+        self.lbl_hb_dot.setFixedWidth(10)
+        self.lbl_hb_dot.setStyleSheet(f"color: {COLORS['ink_muted']}; font-size: 10px; border: none; background: transparent;")
+        self.lbl_hb_title = QLabel("打印网关检测中")
+        self.lbl_hb_title.setStyleSheet(
+            f"font-size: 11px; font-weight: 700; color: {COLORS['ink_primary']}; border: none; background: transparent;"
+        )
+        hb_top.addWidget(self.lbl_hb_dot)
+        hb_top.addWidget(self.lbl_hb_title, stretch=1)
+        hb_lay.addLayout(hb_top)
+
+        self.lbl_hb_sub = QLabel(VIRTUAL_PRINTER_NAME)
+        self.lbl_hb_sub.setWordWrap(True)
+        self.lbl_hb_sub.setStyleSheet(
+            f"font-size: 10px; color: {COLORS['ink_muted']}; border: none; background: transparent;"
+        )
+        hb_lay.addWidget(self.lbl_hb_sub)
+
+        lay.addWidget(self.heartbeat_card)
+        return sidebar
+
+    def _build_workbench_page(self) -> QWidget:
+        page = QWidget()
+        root = QVBoxLayout(page)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        # ---------------- 第 1 行：视图状态条 ----------------
+        self._workbench_row1 = QHBoxLayout()
+        row1 = self._workbench_row1
+        row1.setSpacing(8)
+
+        lbl_title = QLabel("面单工作台")
+        lbl_title.setProperty("role", "view-title")
+        row1.addWidget(lbl_title)
+
+        # 紧凑统计微标（总计 / 可打 / 待核 / 重复）
+        self.badge_total = self._make_stat_chip("总计 0", COLORS["ink_secondary"], COLORS["surface"], COLORS["border"])
+        self.badge_safe = self._make_stat_chip("可打 0", COLORS["emerald"], COLORS["emerald_bg"], COLORS["emerald_border"])
+        self.badge_review = self._make_stat_chip("待核 0", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
+        self.badge_dup = self._make_stat_chip("重复 0", COLORS["crimson"], COLORS["crimson_bg"], COLORS["crimson_border"])
+        for chip in (self.badge_total, self.badge_safe, self.badge_review, self.badge_dup):
+            row1.addWidget(chip)
+
+        # 仅在存在重复或 unknown 时出现的紧凑告警条（兼容 alert_banner / lbl_alert 属性）
+        self.alert_banner = _ClickableCard()
+        self.alert_banner.setObjectName("AlertBanner")
+        self.alert_banner.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.alert_banner.setStyleSheet(
+            f"QFrame#AlertBanner {{ background: {COLORS['crimson_bg']}; border: 1px solid {COLORS['crimson_border']}; border-radius: 12px; }}"
+        )
+        ab_lay = QHBoxLayout(self.alert_banner)
+        ab_lay.setContentsMargins(9, 2, 9, 2)
+        ab_lay.setSpacing(4)
+        self.lbl_alert = QLabel("")
+        self.lbl_alert.setStyleSheet(
+            f"color: {COLORS['crimson']}; font-size: 11px; font-weight: 600; border: none; background: transparent;"
+        )
+        ab_lay.addWidget(self.lbl_alert)
+        self.alert_banner.clicked.connect(self._on_alert_banner_clicked)
+        self.alert_banner.hide()
+        self._alert_full_text = ""
+        self._alert_compact_text = ""
+        row1.addWidget(self.alert_banner)
+
+        row1.addStretch(1)
+
+        self.btn_recent_misprint = QPushButton("错打处理")
+        self.btn_recent_misprint.setProperty("variant", "warning-soft")
+        self.btn_recent_misprint.setFixedHeight(28)
+        self.btn_recent_misprint.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_recent_misprint.setToolTip("对最近一次打印批次执行「这次打印不算」回退或「重新打印本批次」")
+        self.btn_recent_misprint.clicked.connect(self._on_recent_misprint_clicked)
+        self.btn_recent_misprint.hide()
+
+        lbl_pr = QLabel("打印机")
+        lbl_pr.setProperty("role", "secondary")
+        self.cb_printer = _ElidedComboBox()
+        self.cb_printer.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_printer.setMinimumContentsLength(10)
+        self.cb_printer.setMinimumWidth(210)
+        self.cb_printer.setMaximumWidth(250)
+        self.cb_printer.setFixedHeight(28)
+        self.cb_printer.currentTextChanged.connect(self._on_workbench_printer_changed)
+
+        self.btn_toggle_drawer = QPushButton("核验抽屉")
+        self.btn_toggle_drawer.setProperty("toggle-pill", "true")
+        self.btn_toggle_drawer.setCheckable(True)
+        self.btn_toggle_drawer.setChecked(True)
+        self.btn_toggle_drawer.setFixedHeight(28)
+        self.btn_toggle_drawer.toggled.connect(self._on_drawer_toggled)
+
+        row1.addWidget(self.btn_recent_misprint)
+        row1.addWidget(lbl_pr)
+        row1.addWidget(self.cb_printer)
+        row1.addWidget(self.btn_toggle_drawer)
+        root.addLayout(row1)
+
+        # ---------------- 第 2 行：聚焦操作栏 ----------------
+        row2 = QHBoxLayout()
+        row2.setSpacing(5)
+
+        self.edt_search = QLineEdit()
+        self.edt_search.setPlaceholderText("筛选 / 扫码定位 (Ctrl+F)")
+        self.edt_search.setClearButtonEnabled(True)
+        self.edt_search.setMinimumWidth(110)
+        self.edt_search.setFixedHeight(28)
+        self.edt_search.textEdited.connect(self._on_search_user_edited)
+        self.edt_search.textChanged.connect(self._on_search_text_changed)
+        self.edt_search.returnPressed.connect(self._on_search_return_pressed)
+        row2.addWidget(self.edt_search, stretch=1)
+
+        # 状态快筛胶囊组
+        self._status_pill_group = QButtonGroup(self)
+        self._status_pill_group.setExclusive(True)
+        self._status_pills: dict[str, QPushButton] = {}
+        pill_defs = [
+            ("all", "全部"),
+            ("printable", "可打"),
+            ("review", "待核"),
+            ("duplicate", "重复"),
+            ("submitted", "已打印"),
+            ("unknown", "未知"),
+        ]
+        for key, label in pill_defs:
+            btn = QPushButton(label)
+            btn.setProperty("pill", "true")
+            btn.setCheckable(True)
+            btn.setFixedHeight(26)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if key == "all":
+                btn.setChecked(True)
+            if key == "unknown":
+                btn.hide()
+            btn.clicked.connect(lambda _=False, k=key: self._on_status_pill_clicked(k))
+            self._status_pill_group.addButton(btn)
+            self._status_pills[key] = btn
+            row2.addWidget(btn)
+
+        # 「按快递分组」一键开关
+        self.btn_group_carrier = QPushButton("快递分组")
+        self.btn_group_carrier.setToolTip("按快递公司分组聚合显示")
+        self.btn_group_carrier.setProperty("toggle-pill", "true")
+        self.btn_group_carrier.setCheckable(True)
+        self.btn_group_carrier.setFixedHeight(28)
+        self.btn_group_carrier.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_group_carrier.toggled.connect(self._on_group_carrier_toggled)
+        row2.addWidget(self.btn_group_carrier)
+
+        # 排序规则快捷下拉（第一项固定为默认同款 SKU 邻近规则，后接外置规则与内置方案）
+        self.cb_rules = _ElidedComboBox()
+        self.cb_rules.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_rules.setMinimumContentsLength(8)
+        self.cb_rules.setMinimumWidth(112)
+        self.cb_rules.setMaximumWidth(182)
+        self.cb_rules.setFixedHeight(28)
+        self.cb_rules.setToolTip(f"{DEFAULT_SKU_CLUSTER_RULE_NAME}：{DEFAULT_SKU_CLUSTER_DESCRIPTION}")
+        self.cb_rules.activated.connect(self._on_quick_sort_activated)
+        row2.addWidget(self.cb_rules)
+
+        # 导入（附更多快捷操作菜单，避免主工具栏堆砌）
+        self.btn_import = QPushButton("导入")
+        self.btn_import.setFixedHeight(28)
+        self.btn_import.clicked.connect(self._on_import_files_clicked)
+        row2.addWidget(self.btn_import)
+
+        self.btn_more = QPushButton("···")
+        self.btn_more.setObjectName("MoreBtn")
+        self.btn_more.setFixedSize(28, 28)
+        self.btn_more.setToolTip("更多队列操作（导入ERP、清空队列、导出排序XPS）")
+        self.btn_more.clicked.connect(self._show_more_queue_menu)
+        row2.addWidget(self.btn_more)
+
+        # 自定义导出规则快捷按钮区（1~2 个按钮直接在原界面显示；若全部停用则回退显示默认「导出Excel」）
+        self._workbench_export_btn_layout = QHBoxLayout()
+        self._workbench_export_btn_layout.setContentsMargins(0, 0, 0, 0)
+        self._workbench_export_btn_layout.setSpacing(5)
+        self.workbench_export_rule_buttons: list[QPushButton] = []
+        row2.addLayout(self._workbench_export_btn_layout)
+
+        self.btn_export_xlsx = QPushButton("导出Excel")
+        self.btn_export_xlsx.setFixedHeight(28)
+        self.btn_export_xlsx.clicked.connect(self._on_export_xlsx_clicked)
+        row2.addWidget(self.btn_export_xlsx)
+        self._rebuild_workbench_export_buttons()
+
+        # 主 CTA 蓝按钮：确认打印
+        self.btn_print = QPushButton("确认打印")
+        self.btn_print.setProperty("variant", "primary")
+        self.btn_print.setFixedHeight(28)
+        self.btn_print.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_print.clicked.connect(self._on_confirm_print_clicked)
+        row2.addWidget(self.btn_print)
+
+        root.addLayout(row2)
+
+        # ---------------- 主体区：Model/View 表格 + 可折叠右侧核验抽屉 ----------------
+        body_row = QHBoxLayout()
+        body_row.setSpacing(10)
+
+        self.table_view = WaybillTableView(self)
+        self.table_view.bind_models(self.table_model, self.proxy_model)
+        self.table_view.apply_column_config(self.table_column_config)
+        self.table_view.tracking_copied.connect(self._on_tracking_copied)
+        self.table_view.page_selected.connect(self._on_table_page_selected)
+        self.table_view.select_all_applied.connect(self._on_header_select_all_applied)
+        self.table_view.status_hint.connect(self._on_table_status_hint)
+        self.table_view.column_layout_changed.connect(self._on_table_column_layout_changed)
+        self.table_view.drag_reordered.connect(self._on_table_drag_reordered)
+        self.table_view.action_reprocess_requested.connect(self.reprocess_page_by_id)
+        self.table_view.action_manual_override_requested.connect(self.open_manual_override_dialog)
+        self.table_view.action_move_requested.connect(self._on_context_move_page)
+        self.table_view.action_preview_hd_requested.connect(self._on_context_preview_hd)
+        self.table_view.action_export_sample_requested.connect(self._on_context_export_sample)
+        self.table_view.action_remove_page_requested.connect(self._on_remove_single_page)
+        self.table_view.action_archive_page_requested.connect(self._on_archive_single_page_requested)
+        self.table_view.action_misprint_batch_requested.connect(self.open_misprint_recovery_dialog)
+        body_row.addWidget(self.table_view, stretch=1)
+
+        self.detail_drawer = WaybillDetailDrawer(self)
+        self.detail_drawer.set_privacy_redacted(self._prefs["privacy_redacted"])
+        self.detail_drawer.collapse_requested.connect(lambda: self.set_drawer_visible(False))
+        self.detail_drawer.tracking_copied.connect(self._on_tracking_copied)
+        self.detail_drawer.reprocess_requested.connect(self.reprocess_page_by_id)
+        self.detail_drawer.manual_override_requested.connect(self.open_manual_override_dialog)
+        self.detail_drawer.preview_requested.connect(self.request_preview_for_page)
+        self.detail_drawer.full_preview_requested.connect(self._on_full_preview_requested)
+        body_row.addWidget(self.detail_drawer)
+
+        root.addLayout(body_row, stretch=1)
+        return page
+
+    @staticmethod
+    def _make_stat_chip(text: str, fg: str, bg: str, border: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setFont(get_mono_font(11, bold=True))
+        lbl.setStyleSheet(
+            f"font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px; font-weight: 600;"
+            f"color: {fg}; background: {bg}; border: 1px solid {border}; border-radius: 10px; padding: 2px 8px;"
+        )
+        return lbl
+
+    # ------------------------------------------------------------------
+    # 系统托盘与窗口生命周期
+    # ------------------------------------------------------------------
+    def _init_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        if not self._app_icon.isNull():
+            tray.setIcon(self._app_icon)
+        tray.setToolTip("顺单聚合打印台 — 后台收单运行中")
+
+        menu = QMenu(self)
+        act_open = QAction("打开主界面", menu)
+        act_open.triggered.connect(self._restore_from_tray)
+        menu.addAction(act_open)
+
+        self._tray_status_action = QAction("状态：正在检测虚拟打印网关…", menu)
+        self._tray_status_action.setEnabled(False)
+        menu.addAction(self._tray_status_action)
+
+        menu.addSeparator()
+
+        act_restart = QAction("重启后台收单", menu)
+        act_restart.triggered.connect(self.restart_harvester)
+        menu.addAction(act_restart)
+
+        menu.addSeparator()
+
+        act_quit = QAction("彻底退出程序", menu)
+        act_quit.triggered.connect(self.force_quit)
+        menu.addAction(act_quit)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self.tray_icon = tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        # Windows 前台置顶兜底：确保二次双击或托盘点击真正将窗口带到前台
+        if sys.platform == "win32" and not self._is_headless:
+            try:
+                import ctypes
+
+                hwnd = int(self.winId())
+                user32 = ctypes.windll.user32
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+
+    def request_external_activate(self, files: list[str] | None = None) -> None:
+        """供单实例命名管道后台线程安全投递窗口唤醒事件至主线程。"""
+        self._harvester_bridge.external_activate.emit(list(files or []))
+
+    def _on_external_instance_activate(self, files: list[str]) -> None:
+        self._restore_from_tray()
+        valid_paths = [Path(f) for f in files if f and Path(f).exists()]
+        if valid_paths:
+            self.load_xps_files_async(valid_paths)
+        else:
+            self.toast.info("顺单聚合打印台已在运行，已为您唤至前台")
+
+    def force_quit(self) -> None:
+        self._force_quit = True
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        can_minimize = (
+            not self._force_quit
+            and not self._is_headless
+            and self._prefs.get("minimize_to_tray", True)
+            and self.tray_icon is not None
+            and self.tray_icon.isVisible()
+        )
+        if can_minimize:
+            event.ignore()
+            self.hide()
+            self.tray_icon.showMessage(
+                "顺单聚合打印台仍在后台运行",
+                "已最小化到系统托盘，继续自动接收虚拟打印机面单。右键托盘图标可彻底退出。",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+            return
+
+        # 彻底退出：优雅释放本地 TCP 监听 Socket、停止后台线程、常驻 WPF 渲染子进程与 WAL 数据库
+        self._stop_tcp_receiver(close_logger=True)
+        self._stop_harvester_thread()
+        if hasattr(self._harvester, "close"):
+            try:
+                self._harvester.close()
+            except Exception:
+                pass
+        try:
+            self.async_jobs.shutdown(wait_ms=4000, shutdown_preview=True)
+        except Exception:
+            pass
+        try:
+            shutdown_default_preview_worker()
+        except Exception:
+            pass
+        try:
+            shutdown_default_ocr_manager()
+        except Exception:
+            pass
+        try:
+            self.history_db.close()
+        except Exception:
+            pass
+        try:
+            cleanup_stale_temp_files(self.dirs["tmp"], max_age_seconds=0.0)
+        except Exception:
+            pass
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
+        super().closeEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # 在 1024×640 等紧凑视口下自动让抽屉默认收起以保障 9 列表格清爽（用户仍可随时展开）
+        if self.width() < 1100 and self.detail_drawer.isVisible() and not getattr(self, "_user_pinned_drawer", False):
+            self.set_drawer_visible(False, user_action=False)
+        self._apply_responsive_header_layout()
+
+    def _apply_responsive_header_layout(self) -> None:
+        """响应窗口宽度切换顶栏告警紧凑文案与打印机下拉弹性宽度，杜绝 1024×640 裁剪。"""
+        compact = self.width() < 1180
+        if hasattr(self, "_workbench_row1"):
+            self._workbench_row1.setSpacing(6 if compact else 8)
+        if hasattr(self, "cb_printer"):
+            self.cb_printer.setMinimumWidth(138 if compact else 210)
+            self.cb_printer.setMaximumWidth(168 if compact else 250)
+            self.cb_printer.setToolTip(self.cb_printer.currentText().strip())
+        if hasattr(self, "cb_rules"):
+            self.cb_rules.setMinimumWidth(96 if compact else 172)
+            self.cb_rules.setMaximumWidth(140 if compact else 206)
+        if hasattr(self, "lbl_alert") and self._alert_full_text:
+            self.lbl_alert.setText(self._alert_compact_text if compact else self._alert_full_text)
+            self.alert_banner.setToolTip(self._alert_full_text)
+
+    # ------------------------------------------------------------------
+    # 侧栏切换与抽屉控制
+    # ------------------------------------------------------------------
+    def switch_page(self, index: int) -> None:
+        idx = max(0, min(3, int(index)))
+        self.page_stack.setCurrentIndex(idx)
+        for i, btn in enumerate(self._nav_buttons):
+            btn.setProperty("active", "true" if i == idx else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if idx == 2:
+            self._sync_ledger_page()
+        elif idx == 3:
+            self._sync_settings_printer_form()
+            self.page_settings.refresh_operation_logs()
+
+    def set_drawer_visible(self, visible: bool, *, user_action: bool = True) -> None:
+        if user_action:
+            self._user_pinned_drawer = bool(visible)
+        self.detail_drawer.setVisible(bool(visible))
+        self.btn_toggle_drawer.blockSignals(True)
+        self.btn_toggle_drawer.setChecked(bool(visible))
+        self.btn_toggle_drawer.blockSignals(False)
+
+    def _on_drawer_toggled(self, checked: bool) -> None:
+        self.set_drawer_visible(checked, user_action=True)
+
+    # ------------------------------------------------------------------
+    # 异步任务信号连接
+    # ------------------------------------------------------------------
+    def _connect_async_signals(self) -> None:
+        self.async_jobs.job_progress.connect(self._on_async_progress)
+        self.async_jobs.job_failed.connect(self._on_async_failed)
+        self.async_jobs.import_finished.connect(self._on_async_import_finished)
+        self.async_jobs.reprocess_finished.connect(self._on_async_reprocess_finished)
+        self.async_jobs.ocr_backfill_page_ready.connect(self._on_async_ocr_backfill_page_ready)
+        self.async_jobs.ocr_backfill_finished.connect(self._on_async_ocr_backfill_finished)
+        self.async_jobs.print_finished.connect(self._on_async_print_finished)
+        self.async_jobs.export_finished.connect(self._on_async_export_finished)
+        self.async_jobs.preview_ready.connect(self._on_async_preview_ready)
+        self.async_jobs.printer_task_finished.connect(self._on_async_printer_task_finished)
+
+    def _on_async_progress(self, _job_id: str, cur: int, total: int, message: str) -> None:
+        self.lbl_status_left.setText(message or f"处理中 {cur}/{total}")
+
+    def _on_async_failed(self, _job_id: str, kind: str, error_msg: str) -> None:
+        self.lbl_status_left.setText(f"后台任务异常 ({kind}): {error_msg}")
+        self.toast.error(f"操作失败：{error_msg}")
+        if kind == "printer_task" and self._active_wizard is not None:
+            self._active_wizard.notify_install_result(False, error_msg)
+
+    # ------------------------------------------------------------------
+    # 启动崩溃恢复与队列还原
+    # ------------------------------------------------------------------
+    def _startup_recover_and_restore(self) -> None:
+        recovered = self.history_db.recover_interrupted_batches()
+        existing_unknowns = [
+            b
+            for b in self.history_db.list_print_batches(limit=200)
+            if b.get("status") == BATCH_STATE_UNKNOWN
+        ]
+        # 合并去重（按 batch_id）
+        by_id: dict[str, dict[str, Any]] = {}
+        for b in recovered + existing_unknowns:
+            bid = str(b.get("batch_id") or "")
+            if bid:
+                by_id[bid] = b
+        self.pending_unknown_batches = list(by_id.values())
+
+        # 恢复上次未清空的活跃队列
+        active_pages = self.history_db.load_active_pages()
+        if active_pages:
+            for rec in active_pages:
+                if rec.file_sha256:
+                    self._active_session_hashes.add(rec.file_sha256)
+            self.table_model.set_records(active_pages)
+            self.lbl_status_left.setText(f"已从本地数据库恢复 {len(active_pages)} 张工作台面单")
+
+        self._update_counters_and_badges()
+
+    def open_unknown_recovery_dialog(self, *, auto_exec: bool = True) -> UnknownRecoveryDialog | None:
+        """打开上次中断遗留 unknown 批次人工核对弹窗。"""
+        unknowns = [
+            b
+            for b in self.history_db.list_print_batches(limit=200)
+            if b.get("status") == BATCH_STATE_UNKNOWN
+        ]
+        self.pending_unknown_batches = unknowns
+        if not unknowns:
+            return None
+
+        tracking_map = {ensure_record_page_id(r): (r.tracking_no or r.page_id) for r in self.records}
+        dlg = UnknownRecoveryDialog(unknowns, self.history_db, page_tracking_map=tracking_map, parent=self)
+        dlg.batch_reconciled.connect(self._on_unknown_batch_reconciled)
+        if auto_exec:
+            self.table_model.set_mutations_paused(True)
+            try:
+                dlg.exec()
+            finally:
+                self.table_model.set_mutations_paused(False)
+        return dlg
+
+    def _on_unknown_batch_reconciled(self, batch_id: str, resolution: str) -> None:
+        """unknown 批次核对后同步原地刷新工作台相关页状态与打印台账。"""
+        fresh_pages = {ensure_record_page_id(r): r for r in self.history_db.load_active_pages()}
+        for rec in list(self.records):
+            pid = ensure_record_page_id(rec)
+            if pid in fresh_pages:
+                updated = fresh_pages[pid]
+                if rec.last_batch_id == batch_id or rec.batch_state != updated.batch_state:
+                    rec.batch_state = updated.batch_state
+                    rec.print_status = updated.print_status
+                    rec.selected = updated.selected
+                    rec.review_reasons = list(updated.review_reasons)
+                    rec.needs_review = updated.needs_review
+                    self.table_model.update_record_in_place(rec)
+
+        self.pending_unknown_batches = [
+            b for b in self.history_db.list_print_batches(limit=200) if b.get("status") == BATCH_STATE_UNKNOWN
+        ]
+        self._update_counters_and_badges()
+        self._sync_ledger_page()
+        self._refresh_current_drawer()
+        label = "已确认出纸" if resolution == "confirmed" else "已标记未出纸，可手动重勾"
+        self.toast.success(f"批次 {batch_id} {label}")
+
+    # ------------------------------------------------------------------
+    # 虚拟打印网关状态与热敏打印机列表（纯异步）
+    # ------------------------------------------------------------------
+    def _effective_tcp_port(self) -> int:
+        if self._tcp_receiver is not None and self._tcp_receiver.bound_port > 0:
+            return int(self._tcp_receiver.bound_port)
+        return int(self.gateway_settings.tcp_port)
+
+    def _resolve_virtual_status(self) -> VirtualPrinterStatus:
+        fn = _compat_symbol("get_virtual_printer_status", get_virtual_printer_status)
+        alive = self._tcp_receiver.is_listening if self._tcp_receiver is not None else None
+        err = self._tcp_receiver.listen_error if self._tcp_receiver is not None else ""
+        try:
+            return fn(
+                VIRTUAL_PRINTER_NAME,
+                expected_port=self.gateway_settings.tcp_port,
+                expected_host=self.gateway_settings.tcp_host,
+                listener_alive=alive,
+                listener_error=err,
+            )
+        except TypeError:
+            return fn(VIRTUAL_PRINTER_NAME)
+
+    def _resolve_list_printers(self) -> list[str]:
+        fn = _compat_symbol("list_printers", list_printers)
+        return fn(exclude_names={VIRTUAL_PRINTER_NAME})
+
+    def refresh_virtual_printer_status_async(self) -> str:
+        return self.async_jobs.submit_printer_task("virtual_status", task_fn=self._resolve_virtual_status)
+
+    def refresh_target_printers_async(self) -> str:
+        return self.async_jobs.submit_printer_task("list_printers", task_fn=self._resolve_list_printers)
+
+    def refresh_target_printers(self) -> None:
+        """同步刷新打印机下拉（兼容 app.py 自动化钩子调用）。"""
+        try:
+            printers = self._resolve_list_printers()
+        except Exception:
+            printers = []
+        self._apply_printer_list(printers)
+
+    def _apply_printer_list(self, printers: Sequence[str]) -> None:
+        self._syncing_printers = True
+        try:
+            prev = self.cb_printer.currentText().strip()
+            self.cb_printer.clear()
+            self.cb_printer.addItems(list(printers))
+            if prev:
+                idx = self.cb_printer.findText(prev)
+                if idx >= 0:
+                    self.cb_printer.setCurrentIndex(idx)
+            cur = self.cb_printer.currentText().strip()
+            self.page_settings.set_printers(printers, current=cur)
+            self._sync_settings_printer_form()
+        finally:
+            self._syncing_printers = False
+
+    def _apply_virtual_status(self, status: VirtualPrinterStatus) -> None:
+        self._last_virtual_status = status
+        self.page_settings.set_virtual_status(status)
+        if self._active_wizard is not None:
+            self._active_wizard.apply_status(status)
+
+        host = status.tcp_host or self.gateway_settings.tcp_host
+        port = status.tcp_port or self.gateway_settings.tcp_port
+
+        if not status.installed or status.state == "not_installed":
+            self.lbl_hb_dot.setStyleSheet(f"color: {COLORS['amber']}; font-size: 10px; border: none; background: transparent;")
+            self.lbl_hb_title.setText("虚拟网关未部署")
+            self.lbl_hb_sub.setText("点击打开部署向导")
+            tray_txt = "状态：虚拟打印机未部署"
+        elif status.state == "tcp_ready":
+            self.lbl_hb_dot.setStyleSheet(f"color: {COLORS['emerald']}; font-size: 10px; border: none; background: transparent;")
+            self.lbl_hb_title.setText("TCP 网关 · 收单中")
+            self.lbl_hb_sub.setText(f"{host}:{port} 本地拦截就绪")
+            tray_txt = f"状态：本地 TCP 拦截通道就绪（{host}:{port} · 已收 {self._received_job_count} 批）"
+        elif status.state == "legacy_nul":
+            self.lbl_hb_dot.setStyleSheet(f"color: {COLORS['amber']}; font-size: 10px; border: none; background: transparent;")
+            self.lbl_hb_title.setText("旧版 NUL · 建议升级")
+            self.lbl_hb_sub.setText(f"点击一键升级至 TCP {port}")
+            tray_txt = f"状态：旧版 NUL 通道（建议一键升级至 TCP {host}:{port}）"
+        elif status.state == "listener_error":
+            self.lbl_hb_dot.setStyleSheet(f"color: {COLORS['crimson']}; font-size: 10px; border: none; background: transparent;")
+            self.lbl_hb_title.setText("TCP 端口监听异常")
+            self.lbl_hb_sub.setText(f"{host}:{port} 被占用或未启动")
+            tray_txt = f"状态：本地 TCP 端口 {host}:{port} 监听异常"
+        else:
+            self.lbl_hb_dot.setStyleSheet(f"color: {COLORS['amber']}; font-size: 10px; border: none; background: transparent;")
+            self.lbl_hb_title.setText("网关配置待修复")
+            self.lbl_hb_sub.setText(status.detail)
+            tray_txt = f"状态：{status.detail}"
+
+        if self._tray_status_action is not None:
+            self._tray_status_action.setText(tray_txt)
+
+        # 若状态栏仍停留在安装/修复/卸载/检测中的过渡态文案，则随最新虚拟打印机状态同步恢复
+        cur_status = (self.lbl_status_left.text() or "").strip()
+        if cur_status.startswith(("正在后台安装/修复", "正在后台卸载", "正在检测")):
+            if status.state == "tcp_ready":
+                self._set_ready_status_text(f"就绪 · 本地 TCP 拦截通道（{host}:{port}）在线收单")
+            elif status.state == "legacy_nul":
+                self._set_ready_status_text(f"就绪 · 旧版 NUL 通道（建议点击一键修复升级至 TCP {host}:{port}）")
+            elif not status.installed or status.state == "not_installed":
+                self._set_ready_status_text("就绪 · 虚拟打印机未部署（可点击左下角卡片一键部署）")
+            elif status.state == "listener_error":
+                self._set_ready_status_text(f"端口监听异常 · {status.detail}")
+            else:
+                self._set_ready_status_text(f"虚拟打印网关需修复 · {status.detail}")
+
+    def _set_ready_status_text(self, detail: str = "") -> None:
+        self.lbl_status_left.setText(detail or "就绪 · 本地原件只读保护已启用")
+
+    def _on_async_printer_task_finished(self, _job_id: str, action: str, result: Any) -> None:
+        if action == "virtual_status" and isinstance(result, VirtualPrinterStatus):
+            self._apply_virtual_status(result)
+        elif action == "list_printers" and isinstance(result, list):
+            self._apply_printer_list(result)
+        elif action == "install_virtual":
+            ok, msg = result if isinstance(result, tuple) else (False, str(result))
+            self.history_db.add_operation_log(
+                "maintenance",
+                status="ok" if ok else "failed",
+                summary=f"虚拟打印机安装/修复{'成功' if ok else '未完成'}：{msg}",
+            )
+            if ok:
+                ep = self.gateway_settings.endpoint
+                self._set_ready_status_text(f"就绪 · 本地 TCP 拦截通道（{ep}）在线收单")
+                self.toast.success(f"虚拟打印机已就绪：{msg}")
+                if hasattr(self._harvester, "reset"):
+                    try:
+                        self._harvester.reset()
+                    except Exception:
+                        pass
+                # 队列创建/升级完成后确保本地 TCP 接收器存活并尝试唤醒离线积压队列
+                if self._tcp_receiver is not None:
+                    if not self._tcp_receiver.is_listening and self._harvester_thread is not None:
+                        self._start_tcp_receiver()
+                    elif self._tcp_receiver.is_listening:
+                        threading.Thread(
+                            target=lambda: self._tcp_receiver.wake_offline_jobs(include_printing=True),
+                            name="PostInstallWake",
+                            daemon=True,
+                        ).start()
+                if self._harvester_thread is not None and self._harvester_thread.is_alive():
+                    self.restart_harvester(silent=True)
+            else:
+                self.lbl_status_left.setText(f"虚拟打印机安装/修复未完成：{msg}")
+                self.toast.warning(f"虚拟打印机安装未完成：{msg}")
+            if self._active_wizard is not None:
+                self._active_wizard.notify_install_result(bool(ok), str(msg))
+            self.refresh_virtual_printer_status_async()
+        elif action == "uninstall_virtual":
+            ok, msg = result if isinstance(result, tuple) else (False, str(result))
+            self.history_db.add_operation_log(
+                "maintenance",
+                status="ok" if ok else "failed",
+                summary=f"虚拟打印机卸载{'成功' if ok else '未完成'}：{msg}",
+            )
+            if ok:
+                self._set_ready_status_text("就绪 · 已卸载虚拟打印机并清理专属 TCP 端口（本地历史与原件已保留）")
+                self.toast.info(f"已卸载虚拟打印机：{msg}")
+            else:
+                self.lbl_status_left.setText(f"虚拟打印机卸载未完成：{msg}")
+                self.toast.warning(f"卸载未完成：{msg}")
+            self.refresh_virtual_printer_status_async()
+        elif action == "export_ledger" and isinstance(result, dict):
+            out_p = result.get("output_path", "")
+            self.toast.success(f"打印台账已导出：{Path(out_p).name}")
+            self.lbl_status_left.setText(f"台账已导出至 {out_p}")
+        elif action == "check_physical_printer" and isinstance(result, PhysicalPrinterStatus):
+            if result.ok:
+                self.page_settings.set_printer_health_text(f"设备状态正常 · {result.detail}", ok=True)
+                self.toast.success(f"「{result.printer_name}」状态正常，可随时出纸")
+            else:
+                self.page_settings.set_printer_health_text(f"设备状态异常 · {result.detail}", ok=False)
+                self.toast.warning(f"「{result.printer_name}」{result.detail}")
+        elif action == "probe_ocr" and isinstance(result, OcrEngineStatus):
+            self.page_settings.refresh_ocr_status(result)
+            if result.available:
+                self.toast.success(f"OCR 引擎检测通过：{result.engine_label}")
+            else:
+                self.toast.info("未检测到独立 OCR 增强包（放入 ocr_pack 文件夹即可自动启用）")
+        elif action == "auto_cleanup" and isinstance(result, dict):
+            task_cnt = int(result.get("deleted_task_count") or 0)
+            file_cnt = int(result.get("deleted_file_count", result.get("deleted_count") or 0))
+            freed_mb = (int(result.get("freed_bytes") or 0)) / (1024 * 1024)
+            if task_cnt > 0 or file_cnt > 0:
+                self._sync_ledger_page()
+                self.page_settings.refresh_operation_logs()
+                self.toast.info(f"已自动清理 {task_cnt} 条过期已完成面单与 {file_cnt} 个关联原件，释放 {freed_mb:.2f} MB")
+                self._set_ready_status_text(
+                    f"就绪 · 启动自动清理 {task_cnt} 条已完成任务与 {file_cnt} 个过期原件（释放 {freed_mb:.2f} MB）"
+                )
+        elif action == "refresh_reconcile" and isinstance(result, dict):
+            bid = str(result.get("batch_id") or "")
+            v_ok = bool(result.get("ok"))
+            detail = str(result.get("detail") or "")
+            self.page_settings.refresh_operation_logs()
+            if v_ok:
+                self.toast.success(f"批次 {bid} 对账已刷新：{detail}")
+            else:
+                self.toast.warning(f"批次 {bid} 对账异常：{detail}")
+
+    def _on_heartbeat_card_clicked(self) -> None:
+        st = self._last_virtual_status
+        needs_wizard = st is None or st.state in ("not_installed", "legacy_nul", "needs_repair")
+        if needs_wizard:
+            self.open_deployment_wizard()
+        else:
+            self.switch_page(3)
+
+    def open_deployment_wizard(self) -> DeploymentWizardDialog:
+        dlg = DeploymentWizardDialog(
+            self.dirs["spool"],
+            initial_status=self._last_virtual_status,
+            on_install_clicked=self.install_virtual_printer_async,
+            tcp_host=self.gateway_settings.tcp_host,
+            tcp_port=self.gateway_settings.tcp_port,
+            parent=self,
+        )
+        self._active_wizard = dlg
+        try:
+            dlg.exec()
+        finally:
+            self._active_wizard = None
+        return dlg
+
+    def install_virtual_printer_async(self) -> str:
+        fn = _compat_symbol("install_or_repair_virtual_printer", install_or_repair_virtual_printer)
+        self.lbl_status_left.setText("正在后台安装/修复虚拟打印机…")
+
+        def _run_install():
+            try:
+                return fn(
+                    self.dirs["spool"],
+                    VIRTUAL_PRINTER_NAME,
+                    tcp_host=self.gateway_settings.tcp_host,
+                    tcp_port=self.gateway_settings.tcp_port,
+                )
+            except TypeError:
+                return fn(self.dirs["spool"], VIRTUAL_PRINTER_NAME)
+
+        return self.async_jobs.submit_printer_task("install_virtual", task_fn=_run_install)
+
+    def _on_uninstall_virtual_clicked(self) -> None:
+        ans = QMessageBox.question(
+            self,
+            "确认卸载虚拟打印机",
+            f"仅卸载本程序创建的虚拟打印机「{VIRTUAL_PRINTER_NAME}」及其专属 TCP 端口，不会影响真实热敏机与默认打印机，\n"
+            "且保留全部本地打印历史、面单记录与日志。是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        fn = _compat_symbol("uninstall_virtual_printer", uninstall_virtual_printer)
+        self.lbl_status_left.setText("正在后台卸载虚拟打印机…")
+
+        def _run_uninstall():
+            try:
+                return fn(VIRTUAL_PRINTER_NAME, tcp_port=self.gateway_settings.tcp_port)
+            except TypeError:
+                return fn(VIRTUAL_PRINTER_NAME)
+
+        self.async_jobs.submit_printer_task("uninstall_virtual", task_fn=_run_uninstall)
+
+    # ------------------------------------------------------------------
+    # 本地 TCP 拦截接收器（主通道）+ 历史孤儿 .SPL 兜底收割线程
+    # ------------------------------------------------------------------
+    def _start_tcp_receiver(self) -> tuple[bool, str]:
+        if self._tcp_receiver is None:
+            return False, "未初始化本地 TCP 接收器"
+        return self._tcp_receiver.start()
+
+    def _stop_tcp_receiver(self, *, close_logger: bool = False) -> None:
+        if self._tcp_receiver is None:
+            return
+        try:
+            if close_logger:
+                self._tcp_receiver.close()
+            else:
+                self._tcp_receiver.stop()
+        except Exception:
+            pass
+
+    def _should_use_event_watch(self) -> bool:
+        if self._is_headless or not hasattr(self._harvester, "watch_loop"):
+            return False
+        poll_attr = getattr(self._harvester, "poll_once", None)
+        poll_func = getattr(poll_attr, "__func__", None)
+        return poll_func is SpoolHarvester.poll_once
+
+    def _start_harvester_thread(self) -> None:
+        if self._harvester_thread is not None and self._harvester_thread.is_alive():
+            return
+        self._harvester_stop.clear()
+
+        def _emit_job(inbox_path: Path, doc_name: str, channel: str = "后台补收") -> None:
+            self._harvester_bridge.job_arrived.emit(str(inbox_path), doc_name, channel)
+
+        poll_attr = getattr(self._harvester, "poll_once", None)
+        poll_is_mocked = getattr(poll_attr, "__func__", None) is not SpoolHarvester.poll_once
+
+        def _loop() -> None:
+            # 1. 启动兜底扫描旧版 spool\ 孤儿 .SPL（连续两次观测稳定即可补收升级前残留历史作业）
+            if not poll_is_mocked and hasattr(self._harvester, "scan_orphan_spl_files"):
+                for _ in range(2):
+                    if self._harvester_stop.is_set():
+                        return
+                    try:
+                        orphans = self._harvester.scan_orphan_spl_files(active_job_ids=set())
+                        for inbox_path, doc_name in orphans:
+                            _emit_job(inbox_path, doc_name, "孤儿 .SPL 兜底补收")
+                    except Exception:  # noqa: BLE001
+                        logger = getattr(self._harvester, "_logger", None)
+                        if logger is not None:
+                            logger.exception("startup_orphan_scan_exception")
+                    if self._harvester_stop.wait(0.35):
+                        return
+
+            # 2. 若仍为旧版 NUL 队列或测试注入了 mock poll_once，保留轻量轮询兼容；TCP 模式无需高频刷 Spooler
+            while not self._harvester_stop.is_set():
+                st = self._last_virtual_status
+                in_legacy_nul = (st is not None and st.state == "legacy_nul")
+                if poll_is_mocked or in_legacy_nul:
+                    try:
+                        items = self._harvester.poll_once()
+                        for inbox_path, doc_name in items:
+                            _emit_job(inbox_path, doc_name, "离线 / 队列补收")
+                    except Exception:  # noqa: BLE001
+                        logger = getattr(self._harvester, "_logger", None)
+                        if logger is not None:
+                            logger.exception("harvester_poll_loop_exception")
+                    self._harvester_stop.wait(0.35)
+                else:
+                    self._harvester_stop.wait(1.0)
+
+        self._harvester_thread = threading.Thread(target=_loop, name="SpoolHarvester", daemon=True)
+        self._harvester_thread.start()
+
+    def _stop_harvester_thread(self) -> None:
+        self._harvester_stop.set()
+        if self._harvester_thread is not None and self._harvester_thread.is_alive():
+            self._harvester_thread.join(timeout=2.0)
+        self._harvester_thread = None
+
+    def restart_harvester(self, *, silent: bool = False) -> None:
+        self._stop_tcp_receiver(close_logger=False)
+        self._stop_harvester_thread()
+        if hasattr(self._harvester, "reset"):
+            try:
+                self._harvester.reset()
+            except Exception:
+                pass
+        ok, _ = self._start_tcp_receiver()
+        self._start_harvester_thread()
+        if ok:
+            self.refresh_virtual_printer_status_async()
+        if not silent:
+            self.toast.info("本地 TCP 拦截接收器与后台监控已重启")
+
+    def _on_tcp_receiver_alert(self, message: str) -> None:
+        self.lbl_status_left.setText(f"本地 TCP 拦截通道告警：{message}")
+        self.toast.warning(message)
+        self.refresh_virtual_printer_status_async()
+
+    def _on_harvester_retention_alert(self, message: str) -> None:
+        self.lbl_status_left.setText("虚拟打印机「保留打印作业」被外部关闭，请点击修复")
+        self.toast.warning(message)
+        self.refresh_virtual_printer_status_async()
+
+    def _on_harvested_job(self, inbox_path_str: str, doc_name: str, capture_channel: str = "TCP 19000 自动收单") -> None:
+        self._received_job_count += 1
+        self.load_xps_files_async(
+            [Path(inbox_path_str)],
+            source_job=doc_name,
+            capture_channel=capture_channel or "TCP 19000 自动收单",
+        )
+
+    # ------------------------------------------------------------------
+    # 文件导入（异步为主 + 同步兼容接口）
+    # ------------------------------------------------------------------
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    p = Path(url.toLocalFile())
+                    if p.is_dir() or p.suffix.lower() in SUPPORTED_EXTENSIONS:
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasUrls():
+            paths = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
+            if paths:
+                self.load_xps_files_async(paths, capture_channel="拖拽导入")
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def _on_import_files_clicked(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "导入面单文件（XPS / OXPS / RAW）",
+            str(self.dirs["inbox"]),
+            "面单文件 (*.xps *.oxps *.spl *.raw *.prn *.zpl *.tspl);;所有文件 (*.*)",
+        )
+        if files:
+            self.load_xps_files_async([Path(f) for f in files], capture_channel="手动导入")
+
+    def load_xps_files_async(
+        self,
+        paths: Sequence[Path],
+        *,
+        source_job: str = "",
+        capture_channel: str = "手动导入",
+    ) -> str:
+        """后台异步解析文件并单事务入库，完成后通过 beginInsertRows 原地追加（零卡顿）。"""
+        self.lbl_status_left.setText("正在后台解析面单文件…")
+        return self.async_jobs.submit_import(
+            paths,
+            history_db=self.history_db,
+            existing_records=self.records,
+            active_session_hashes=self._active_session_hashes,
+            enable_ocr=self.print_settings_store.ocr_enabled,
+            defer_ocr=bool(self.print_settings_store.ocr_enabled),
+            source_job=source_job,
+            capture_channel=capture_channel,
+        )
+
+    def _on_async_import_finished(self, _job_id: str, res: dict[str, Any]) -> None:
+        if res.get("cancelled"):
+            self._set_ready_status_text("已取消后台面单解析")
+            return
+        new_recs: list[WaybillRecord] = list(res.get("records") or [])
+        errors: list[str] = list(res.get("errors") or [])
+        skipped: list[str] = list(res.get("skipped_files") or [])
+
+        for r in new_recs:
+            if r.file_sha256:
+                self._active_session_hashes.add(r.file_sha256)
+
+        if new_recs:
+            self.table_model.append_records(new_recs)
+            dup_cnt = sum(1 for r in new_recs if r.is_duplicate)
+            if dup_cnt > 0:
+                _play_alert_beep(self._prefs.get("duplicate_beep", True))
+                self.toast.warning(f"收到 {len(new_recs)} 张面单，其中 {dup_cnt} 张重复（已自动取消勾选）")
+            elif self.table_model.mutations_paused:
+                self.toast.info(f"后台收到 {len(new_recs)} 张新单，将在当前操作结束后平滑合入")
+            else:
+                self.toast.success(f"已合入 {len(new_recs)} 张面单")
+            self._set_ready_status_text(f"就绪 · 已合入 {len(new_recs)} 张面单（当前队列共 {len(self.records)} 张）")
+        elif skipped:
+            self.toast.info(f"跳过 {len(skipped)} 个当前队列已载入的文件")
+            self._set_ready_status_text(f"就绪 · 跳过 {len(skipped)} 个已载入文件")
+        elif errors:
+            self.lbl_status_left.setText(f"部分文件解析失败：{errors[0]}")
+        else:
+            self._set_ready_status_text()
+        if errors:
+            self.toast.error(f"部分文件解析失败：{errors[0]}")
+        # Stage 2：若有缺商品/缺省市且含位图或转曲字形的页面，自动走后台异步 ROI OCR 流水线无闪烁补全
+        ocr_pending: list[WaybillRecord] = list(res.get("ocr_pending_records") or [])
+        if ocr_pending and self.print_settings_store.ocr_enabled:
+            self.lbl_status_left.setText(f"已合入队列 · 后台正在为 {len(ocr_pending)} 张图片/混合面单补齐商品与省市…")
+            self.async_jobs.submit_ocr_backfill(
+                ocr_pending,
+                history_db=self.history_db,
+                existing_records=self.records,
+            )
+        self._update_counters_and_badges()
+        if self.page_stack.currentIndex() == 3:
+            self.page_settings.refresh_operation_logs()
+            self.page_settings.refresh_ocr_status()
+
+    def load_xps_files(
+        self,
+        paths: Sequence[Path],
+        *,
+        source_job: str = "",
+        allow_duplicate_prompt: bool = True,
+        capture_channel: str = "手动导入",
+    ) -> int:
+        """同步导入接口（保留与 M1 内核单测及 --import-file CLI 完全兼容）。"""
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        parsed: list[WaybillRecord] = []
+        files_to_register: list[tuple[str, str, str, str]] = []
+
+        for raw_p in paths:
+            fpath = Path(raw_p)
+            if not fpath.is_file():
+                continue
+            fhash = compute_file_sha256(fpath)
+            decision = self.history_db.check_source_file_load_status(
+                fhash, active_session_hashes=self._active_session_hashes
+            )
+            if decision.action == "skip_active":
+                continue
+
+            recs = parse_file(fpath, source_job=source_job, enable_ocr=self.print_settings_store.ocr_enabled)
+            for r in recs:
+                r.received_at = now_str
+                if decision.action == "reload_printed":
+                    r.is_archived_reloaded = True
+            parsed.extend(recs)
+            self._active_session_hashes.add(fhash)
+            stype = "raw" if recs and (recs[0].source_format or "").upper() == "RAW" else "xps"
+            files_to_register.append((fhash, fpath.name, str(fpath.resolve()), stype))
+
+        if not parsed:
+            return 0
+
+        hist_cache = self.history_db.query_tracking_summaries_bulk([r.tracking_no for r in parsed])
+        running = list(self.records)
+        base_order = max((r.orig_order for r in running), default=0)
+
+        for offset, rec in enumerate(parsed, start=1):
+            ensure_record_page_id(rec)
+            rec.orig_order = base_order + offset
+            rec.seq = len(running) + 1
+            is_dup, occ_n, dup_info, dup_kind = check_record_duplicate_detail(
+                rec.tracking_no,
+                existing_table_records=running,
+                history_db=self.history_db,
+                history_cache=hist_cache,
+                piece_index=rec.piece_index,
+                piece_total=rec.piece_total,
+            )
+            rec.is_duplicate = bool(is_dup)
+            rec.duplicate_count = int(occ_n)
+            rec.duplicate_info = dup_info if is_dup else (dup_info if rec.is_multi_piece else "")
+            rec.duplicate_kind = dup_kind
+            apply_safety_review_policy(rec)
+            running.append(rec)
+
+        with self.history_db.batch_transaction():
+            for fhash, fname, fpath_s, stype in files_to_register:
+                self.history_db.register_source_file(
+                    fhash, fname, fpath_s, received_at=now_str, source_type=stype
+                )
+            self.history_db.record_received_batch(parsed, received_at=now_str)
+            dup_n = sum(1 for r in parsed if r.is_duplicate)
+            rev_n = sum(1 for r in parsed if r.needs_review)
+            extra = []
+            if dup_n:
+                extra.append(f"重复 {dup_n} 单")
+            if rev_n:
+                extra.append(f"待核 {rev_n} 单")
+            extra_txt = f"（{'，'.join(extra)}）" if extra else ""
+            ch = (capture_channel or "手动导入").strip()
+            self.history_db.add_operation_log(
+                "capture",
+                item_count=len(parsed),
+                status="captured",
+                summary=f"通道：{ch} · 捕捉入库 {len(parsed)} 单（{len(files_to_register)} 个文件）{extra_txt}",
+                meta={
+                    "channel": ch,
+                    "file_count": len(files_to_register),
+                    "duplicate_count": dup_n,
+                    "needs_review_count": rev_n,
+                },
+                created_at=now_str,
+            )
+
+        self.table_model.append_records(parsed)
+        if allow_duplicate_prompt and any(r.is_duplicate for r in parsed):
+            _play_alert_beep(self._prefs.get("duplicate_beep", True))
+        self._update_counters_and_badges()
+        return len(parsed)
+
+    # ------------------------------------------------------------------
+    # 搜索、扫码定位、状态快筛与分组
+    # ------------------------------------------------------------------
+    def _focus_search_box(self) -> None:
+        self.switch_page(0)
+        self.edt_search.setFocus()
+        self.edt_search.selectAll()
+
+    def _on_search_escape_pressed(self) -> None:
+        if self.edt_search.text():
+            self.edt_search.clear()
+            self.flush_pending_search()
+        self.table_view.setFocus()
+
+    def _on_refresh_devices_shortcut(self) -> None:
+        self.refresh_virtual_printer_status_async()
+        self.refresh_target_printers_async()
+        self.toast.info("正在刷新虚拟打印网关与目标热敏机状态…")
+
+    def _on_search_user_edited(self, _text: str) -> None:
+        self._search_from_user_edit = True
+        self._search_debounce.start()
+
+    def _on_search_text_changed(self, text: str) -> None:
+        if self._search_from_user_edit:
+            self._search_from_user_edit = False
+            return
+        # 程序调用 setText(...) 时立即生效，避免单测或扫码脚本等待防抖
+        self._search_debounce.stop()
+        self.proxy_model.set_search_query(text)
+
+    def _apply_search_text_now(self) -> None:
+        self.proxy_model.set_search_query(self.edt_search.text())
+
+    def flush_pending_search(self) -> None:
+        if self._search_debounce.isActive():
+            self._search_debounce.stop()
+            self._apply_search_text_now()
+
+    def _on_search_return_pressed(self) -> None:
+        self.flush_pending_search()
+        code = self.edt_search.text().strip()
+        if code:
+            self.locate_by_scanner(code)
+
+    def locate_by_scanner(self, code: str) -> bool:
+        """扫码定位：查找全部重复匹配项并循环跳转，给出明确提示。"""
+        target = (code or "").strip()
+        if not target:
+            return False
+        qc = QueueController(self.records)
+        qc.search_query = self.proxy_model.search_query
+        lookup = qc.locate_all_by_barcode(target)
+        if not lookup.matched_page_ids:
+            self.toast.warning(f"未找到运单号：{target}")
+            return False
+
+        norm = target.upper()
+        if norm == self._last_scan_code:
+            self._last_scan_cursor = (self._last_scan_cursor + 1) % len(lookup.matched_page_ids)
+        else:
+            self._last_scan_code = norm
+            self._last_scan_cursor = 0
+
+        pid = lookup.matched_page_ids[self._last_scan_cursor]
+        # 若该命中在当前筛选下被隐藏，则重置筛选让其显现
+        if self.proxy_model.proxy_row_for_page_id(pid) < 0:
+            self.proxy_model.reset_filters()
+            self._sync_status_pills_ui("all")
+
+        found = self.table_view.select_page_id(pid, scroll=True)
+        if found:
+            pos_1 = self._last_scan_cursor + 1
+            if lookup.total_matches > 1:
+                self.toast.warning(
+                    f"扫码命中重复单号 {target}（第 {pos_1}/{lookup.total_matches} 条，再次回车切换下一条）"
+                )
+            else:
+                self.toast.info(f"已定位运单：{target}")
+        return found
+
+    def _on_status_pill_clicked(self, key: str) -> None:
+        self.proxy_model.set_status_filter(key)
+
+    def _sync_status_pills_ui(self, active_key: str) -> None:
+        btn = self._status_pills.get(active_key)
+        if btn is not None:
+            btn.setChecked(True)
+
+    def _on_group_carrier_toggled(self, checked: bool) -> None:
+        cur_pid = self.table_view.current_page_id()
+        self.table_model.set_grouped_by_carrier(checked)
+        if cur_pid:
+            self.table_view.select_page_id(cur_pid, scroll=False)
+        self.toast.info("已开启按快递分组视图" if checked else "已切换为自由排序视图")
+
+    def _on_alert_banner_clicked(self) -> None:
+        if self.pending_unknown_batches:
+            self.open_unknown_recovery_dialog(auto_exec=True)
+        else:
+            self._sync_status_pills_ui("duplicate")
+            self.proxy_model.set_status_filter("duplicate")
+
+    # ------------------------------------------------------------------
+    # 排序方案与外置规则（第 1 项恒为「同款SKU邻近优先（默认）」）
+    # ------------------------------------------------------------------
+    def _rebuild_quick_sort_combo(self) -> None:
+        self.cb_rules.blockSignals(True)
+        self.cb_rules.clear()
+
+        # 第 1 项固定为第一默认规则：同款 SKU 邻近匹配 + 短长与自然数字排序
+        self.cb_rules.addItem(DEFAULT_SKU_CLUSTER_RULE_NAME, ("builtin", DEFAULT_SKU_CLUSTER_RULE_ID))
+        self.cb_rules.setItemData(0, DEFAULT_SKU_CLUSTER_DESCRIPTION, Qt.ItemDataRole.ToolTipRole)
+
+        # 其余外置规则（去重已置顶的默认同款规则）
+        for r in self.external_rules:
+            if getattr(r, "strategy", "") == DEFAULT_SKU_CLUSTER_STRATEGY or r.name == DEFAULT_SKU_CLUSTER_RULE_NAME:
+                continue
+            tag = "PY" if r.kind == "python" else "规则"
+            idx = self.cb_rules.count()
+            self.cb_rules.addItem(f"{tag} · {r.name}", ("rule", r.name))
+            if r.description:
+                self.cb_rules.setItemData(idx, r.description, Qt.ItemDataRole.ToolTipRole)
+
+        # 内置 3 级排序方案
+        for p in self.presets:
+            self.cb_rules.addItem(f"方案 · {p.name}", ("preset", p.name))
+
+        # 按持久化的 default_sort_rule 选中对应项；缺失或老配置平滑升级选中第 1 默认规则
+        target_idx = 0
+        saved = (self.default_sort_rule or "").strip()
+        if saved and saved != DEFAULT_SKU_CLUSTER_RULE_ID:
+            for i in range(self.cb_rules.count()):
+                data = self.cb_rules.itemData(i)
+                if not isinstance(data, tuple) or len(data) != 2:
+                    continue
+                kind, name = data
+                if saved == f"{kind}:{name}" or saved == name:
+                    target_idx = i
+                    break
+        self.cb_rules.setCurrentIndex(target_idx)
+        cur_tip = self.cb_rules.itemData(target_idx, Qt.ItemDataRole.ToolTipRole)
+        self.cb_rules.setToolTip(
+            f"{self.cb_rules.currentText()}：{cur_tip}" if cur_tip else self.cb_rules.currentText()
+        )
+        self.cb_rules.blockSignals(False)
+
+    def reload_external_rules(self, *, show_errors: bool = False) -> None:
+        allow_py = bool(self._prefs.get("allow_python_plugins", False))
+        rules, errors = load_rules_from_dir(self.dirs["rules"], allow_python_plugins=allow_py)
+        skipped_py: list[str] = []
+        if not allow_py:
+            skipped_py = [p.name for p in list_python_rule_files(self.dirs["rules"])]
+        self.external_rules = rules
+        self.rule_load_errors = errors
+        self.page_rules.set_external_rules(rules, errors, skipped_py_files=skipped_py)
+        self._rebuild_quick_sort_combo()
+        self._update_counters_and_badges()
+        if show_errors and errors:
+            self.toast.warning(f"加载规则有 {len(errors)} 条告警，请到「排序与规则」查看")
+        elif show_errors:
+            self.toast.success(f"已热重载 {len(rules)} 条外部排序规则")
+
+    def _select_combo_rule(self, kind: str, name: str) -> None:
+        self.cb_rules.blockSignals(True)
+        for i in range(self.cb_rules.count()):
+            if self.cb_rules.itemData(i) == (kind, name):
+                self.cb_rules.setCurrentIndex(i)
+                tip = self.cb_rules.itemData(i, Qt.ItemDataRole.ToolTipRole)
+                self.cb_rules.setToolTip(f"{self.cb_rules.currentText()}：{tip}" if tip else self.cb_rules.currentText())
+                break
+        self.cb_rules.blockSignals(False)
+
+    def _on_quick_sort_activated(self, index: int) -> None:
+        data = self.cb_rules.itemData(index)
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        kind, name = data
+        if kind == "builtin" and name == DEFAULT_SKU_CLUSTER_RULE_ID:
+            self.apply_sku_cluster_default_sort(persist_default=True)
+        elif kind == "preset" and name:
+            self.apply_preset_by_name(name, persist_default=True)
+        elif kind == "rule" and name:
+            self.apply_rule_by_name(name, persist_default=True)
+
+    def apply_sku_cluster_default_sort(
+        self,
+        *,
+        persist_default: bool = True,
+        show_toast: bool = True,
+    ) -> bool:
+        """应用第一默认规则「同款SKU邻近优先（默认）」（自动兼容按快递分组/全表自由视图）。"""
+        cur_pid = self.table_view.current_page_id()
+        sorted_recs = sort_records_sku_cluster(self.records)
+        self.table_model.reorder_records(sorted_recs)
+        if cur_pid:
+            self.table_view.select_page_id(cur_pid, scroll=False)
+        if persist_default:
+            self.default_sort_rule = DEFAULT_SKU_CLUSTER_RULE_ID
+            save_default_sort_rule(self.settings_path, self.default_sort_rule)
+            self._select_combo_rule("builtin", DEFAULT_SKU_CLUSTER_RULE_ID)
+        self.switch_page(0)
+        if show_toast:
+            self.toast.success(f"已按「{DEFAULT_SKU_CLUSTER_RULE_NAME}」完成排序")
+        return True
+
+    def apply_default_sort_rule(self, *, show_toast: bool = True) -> bool:
+        """按当前生效的默认排序规则重排队列（默认即为同款SKU邻近优先）。"""
+        saved = (self.default_sort_rule or DEFAULT_SKU_CLUSTER_RULE_ID).strip()
+        if saved == DEFAULT_SKU_CLUSTER_RULE_ID:
+            return self.apply_sku_cluster_default_sort(persist_default=False, show_toast=show_toast)
+        if saved.startswith("preset:"):
+            if self.apply_preset_by_name(saved.removeprefix("preset:"), persist_default=False):
+                return True
+        elif saved.startswith("rule:"):
+            if self.apply_rule_by_name(saved.removeprefix("rule:"), persist_default=False):
+                return True
+        return self.apply_sku_cluster_default_sort(persist_default=False, show_toast=show_toast)
+
+    def _apply_custom_levels(self, levels: list[SortLevel], label: str) -> None:
+        if not self.records:
+            return
+        cur_pid = self.table_view.current_page_id()
+        sorted_recs = sort_records(self.records, levels)
+        self.table_model.reorder_records(sorted_recs)
+        if cur_pid:
+            self.table_view.select_page_id(cur_pid, scroll=False)
+        self.switch_page(0)
+        self.toast.success(f"已按「{label}」完成排序")
+
+    def apply_preset_by_name(self, name: str, *, persist_default: bool = False) -> bool:
+        for p in self.presets:
+            if p.name == name:
+                cur_pid = self.table_view.current_page_id()
+                sorted_recs = sort_records(self.records, p.levels)
+                self.table_model.reorder_records(sorted_recs)
+                if cur_pid:
+                    self.table_view.select_page_id(cur_pid, scroll=False)
+                if persist_default:
+                    self.default_sort_rule = f"preset:{p.name}"
+                    save_default_sort_rule(self.settings_path, self.default_sort_rule)
+                    self._select_combo_rule("preset", p.name)
+                self.toast.success(f"已应用排序方案：{p.name}")
+                return True
+        return False
+
+    def apply_rule_by_name(self, name: str, *, persist_default: bool = False) -> bool:
+        target = (name or "").strip().lower()
+        if target in (
+            DEFAULT_SKU_CLUSTER_RULE_NAME.lower(),
+            DEFAULT_SKU_CLUSTER_RULE_ID.lower(),
+            "00_sku_cluster_default",
+            "00_sku_cluster_default.json",
+            DEFAULT_SKU_CLUSTER_STRATEGY.lower(),
+        ):
+            return self.apply_sku_cluster_default_sort(persist_default=persist_default)
+        for r in self.external_rules:
+            if r.name.lower() == target or r.source_path.name.lower() == target or r.source_path.stem.lower() == target:
+                if getattr(r, "strategy", "") == DEFAULT_SKU_CLUSTER_STRATEGY:
+                    return self.apply_sku_cluster_default_sort(persist_default=persist_default)
+                cur_pid = self.table_view.current_page_id()
+                sorted_recs = r.apply(self.records)
+                self.table_model.reorder_records(sorted_recs)
+                if cur_pid:
+                    self.table_view.select_page_id(cur_pid, scroll=False)
+                if persist_default:
+                    self.default_sort_rule = f"rule:{r.name}"
+                    save_default_sort_rule(self.settings_path, self.default_sort_rule)
+                    self._select_combo_rule("rule", r.name)
+                self.switch_page(0)
+                self.toast.success(f"已应用外部规则：{r.name}")
+                return True
+        return False
+
+    def _on_presets_changed(self, new_presets: list[SortPreset]) -> None:
+        self.presets = list(new_presets)
+        save_presets(self.presets_path, self.presets)
+        self._rebuild_quick_sort_combo()
+        self.toast.success("排序方案已保存")
+
+    # ------------------------------------------------------------------
+    # 表格交互：勾选、调序、单页补识别、人工核正、移除、原单预览
+    # ------------------------------------------------------------------
+    def _on_header_toggle_select_safe(self) -> None:
+        self.table_view.toggle_select_all_visible()
+
+    def _on_header_select_all_applied(self, checked: bool, count: int) -> None:
+        self._update_counters_and_badges()
+        if count <= 0:
+            self.toast.info("当前可见范围内没有可勾选的面单")
+            return
+        if checked:
+            vis_recs = self.proxy_model.visible_records()
+            has_risk = any(not is_record_safe_printable(r) for r in vis_recs)
+            msg = (
+                f"已全选当前可见 {count} 张面单（打印确认时异常单仍默认拦截）"
+                if has_risk
+                else f"已全选当前可见 {count} 张面单"
+            )
+            self.toast.info(msg)
+            self.lbl_status_left.setText(f"已全选当前可见 {count} 张面单")
+        else:
+            self.toast.info(f"已取消勾选当前可见 {count} 张面单")
+            self.lbl_status_left.setText(f"已取消勾选当前可见 {count} 张面单")
+
+    def _on_table_status_hint(self, text: str) -> None:
+        if text:
+            self.lbl_status_left.setText(text)
+
+    def _on_table_column_layout_changed(self, col_cfg: TableColumnConfig) -> None:
+        self.table_column_config = col_cfg
+        save_table_column_config(self.settings_path, col_cfg)
+        self.page_settings.set_table_column_visibility(col_cfg.hidden)
+
+    def _on_settings_column_visibility_changed(self, logical_col: int, visible: bool) -> None:
+        self.table_view.set_column_visible(logical_col, visible)
+
+    def _on_reset_table_columns_requested(self) -> None:
+        self.table_view.reset_column_layout()
+        self.toast.info("已恢复主表格默认列显示与顺序")
+
+    def _on_tracking_copied(self, tracking_no: str) -> None:
+        self.toast.success(f"已复制运单号：{tracking_no}")
+
+    def _on_table_page_selected(self, page_id: str) -> None:
+        rec = self.table_model.get_record(page_id) if page_id else None
+        self.detail_drawer.set_record(rec)
+
+    def _on_table_drag_reordered(self, _src_pid: str, _dst_pid: str) -> None:
+        # 同步分组按钮态（若跨组拖拽自动退出了分组模式）
+        self.btn_group_carrier.blockSignals(True)
+        self.btn_group_carrier.setChecked(self.table_model.grouped_by_carrier)
+        self.btn_group_carrier.blockSignals(False)
+        self.toast.info("已更新面单打印顺序")
+
+    def _on_context_move_page(self, page_id: str, direction: str) -> None:
+        vis = self.proxy_model.visible_page_ids()
+        if page_id not in vis:
+            return
+        idx = vis.index(page_id)
+        if direction == "top":
+            delta = -idx
+        elif direction == "up":
+            delta = -1
+        elif direction == "down":
+            delta = 1
+        elif direction == "bottom":
+            delta = (len(vis) - 1) - idx
+        else:
+            return
+        if delta != 0 and self.proxy_model.move_visible_page(page_id, delta):
+            self.btn_group_carrier.blockSignals(True)
+            self.btn_group_carrier.setChecked(self.table_model.grouped_by_carrier)
+            self.btn_group_carrier.blockSignals(False)
+            self.table_view.select_page_id(page_id, scroll=True)
+
+    def reprocess_page_by_id(self, page_id: str) -> str | None:
+        rec = self.table_model.get_record(page_id)
+        if rec is None:
+            return None
+        self.lbl_status_left.setText(f"正在后台重新识别 {page_id}…")
+        return self.async_jobs.submit_reprocess(
+            rec,
+            history_db=self.history_db,
+            existing_records=self.records,
+            enable_ocr=self.print_settings_store.ocr_enabled,
+        )
+
+    def _on_async_reprocess_finished(self, _job_id: str, page_id: str, updated_rec: WaybillRecord) -> None:
+        self.table_model.update_record_in_place(updated_rec)
+        if self.table_view.current_page_id() == page_id:
+            self.detail_drawer.set_record(updated_rec, keep_preview_state=True)
+        self.toast.success(f"单页补识别完成：{updated_rec.carrier or '待确认'} {updated_rec.tracking_no or '缺单号'}")
+        self._set_ready_status_text(
+            f"就绪 · 单页补识别完成（{updated_rec.carrier or '待确认'} {updated_rec.tracking_no or '缺单号'}）"
+        )
+        self._update_counters_and_badges()
+
+    def _on_async_ocr_backfill_page_ready(self, _job_id: str, page_id: str, updated_rec: WaybillRecord) -> None:
+        self.table_model.update_record_in_place(updated_rec)
+        if self.table_view.current_page_id() == page_id:
+            self.detail_drawer.set_record(updated_rec, keep_preview_state=True)
+        self._update_counters_and_badges()
+
+    def _on_async_ocr_backfill_finished(self, _job_id: str, summary: dict[str, Any]) -> None:
+        updated = int(summary.get("updated", 0) or 0)
+        if updated > 0:
+            self._set_ready_status_text(f"就绪 · OCR 快识别已后台补全 {updated} 张面单信息")
+        else:
+            self._set_ready_status_text()
+        self.page_settings.refresh_ocr_status()
+        self._update_counters_and_badges()
+
+    def open_manual_override_dialog(self, page_id: str) -> None:
+        rec = self.table_model.get_record(page_id)
+        if rec is None:
+            return
+        self.table_model.set_mutations_paused(True)
+        try:
+            dlg = ManualOverrideDialog(
+                rec,
+                history_db=self.history_db,
+                existing_records=self.records,
+                parent=self,
+            )
+            if dlg.exec() == ManualOverrideDialog.DialogCode.Accepted and dlg.updated_record is not None:
+                self.table_model.update_record_in_place(dlg.updated_record, _bypass_pause=True)
+                self.detail_drawer.set_record(dlg.updated_record, keep_preview_state=True)
+                self.toast.success("人工核正已保存并同步重算校验")
+        finally:
+            self.table_model.set_mutations_paused(False)
+        self._update_counters_and_badges()
+
+    def request_preview_for_page(self, page_id: str) -> tuple[str, int] | None:
+        rec = self.table_model.get_record(page_id)
+        if rec is None:
+            return None
+        if (rec.source_format or "XPS").upper() == "RAW":
+            self.detail_drawer.show_raw_preview_summary(page_id, rec)
+            return None
+        if not rec.source_path:
+            self.detail_drawer.show_preview_png(page_id, None, error="缺少原件路径")
+            return None
+
+        # 兼容测试对 render_xps_file_page_png 的 mock
+        compat_mod = sys.modules.get("src.main_window")
+        custom_render = None
+        if compat_mod is not None and getattr(compat_mod, "render_xps_file_page_png", render_xps_file_page_png) is not render_xps_file_page_png:
+            mock_fn = getattr(compat_mod, "render_xps_file_page_png")
+
+            def _wrapped_render(src_path, page_idx, *, page_id="", dpi=150, max_width=720):
+                png = mock_fn(src_path, page_idx, dpi=dpi, max_width=max_width)
+                return PreviewRenderResult(
+                    ok=bool(png),
+                    png_bytes=png,
+                    cache_hit=False,
+                    error="" if png else "无预览图",
+                )
+
+            custom_render = _wrapped_render
+
+        return self.async_jobs.submit_preview(
+            rec.source_path,
+            rec.page_index,
+            page_id=page_id,
+            dpi=150,
+            max_width=720,
+            render_fn=custom_render,
+        )
+
+    def _on_async_preview_ready(self, key: str, _gen: int, result: PreviewRenderResult) -> None:
+        if result.ok and result.png_bytes:
+            self.detail_drawer.show_preview_png(key, result.png_bytes)
+        else:
+            self.detail_drawer.show_preview_png(key, None, error=result.error or "预览渲染失败")
+
+    def _on_context_preview_hd(self, page_id: str) -> None:
+        self.set_drawer_visible(True)
+        self.table_view.select_page_id(page_id, scroll=False)
+        rec = self.table_model.get_record(page_id)
+        if rec is not None:
+            self.detail_drawer.set_record(rec)
+            self.detail_drawer.request_hd_preview(skip_confirm=False)
+
+    def _on_full_preview_requested(self, title: str, png_bytes: bytes) -> None:
+        dlg = FullPreviewDialog(title, png_bytes, parent=self)
+        dlg.exec()
+
+    def _on_remove_single_page(self, page_id: str) -> None:
+        removed = self.table_model.remove_page(page_id)
+        if removed is None:
+            return
+        with self.history_db.batch_transaction() as conn:
+            conn.execute("UPDATE pages SET is_active = 0 WHERE page_id = ?", (page_id,))
+        self._refresh_current_drawer()
+        self.toast.info(f"已从当前队列移除：{removed.tracking_no or page_id}")
+
+    def _on_clear_all(self) -> None:
+        """清空当前工作台队列（释放未打印原件哈希，保留历史记录，绝不锁死重导）。"""
+        hashes = list({r.file_sha256 for r in self.records if r.file_sha256} | set(self._active_session_hashes))
+        self.history_db.clear_active_pages()
+        self.history_db.mark_unprinted_source_files_cleared(hashes)
+        self._active_session_hashes.clear()
+        self.table_model.clear()
+        self.detail_drawer.set_record(None)
+        self._update_counters_and_badges()
+        self.lbl_status_left.setText("已清空当前工作台队列（历史打印记录已保留）")
+
+    # ------------------------------------------------------------------
+    # 安全打印流程（严格仅打印当前筛选可见已勾选页 + 异常默认跳过）
+    # ------------------------------------------------------------------
+    def get_selected_printable_records(self, *, visible_only: bool = True) -> list[WaybillRecord]:
+        self.flush_pending_search()
+        if visible_only:
+            recs, _ = self.proxy_model.visible_selected_records()
+            return recs
+        return [r for r in self.records if r.selected and r.is_printable]
+
+    def _get_current_print_settings(self, printer_name: str = "") -> PrinterPrintSettings:
+        pname = (printer_name or self.cb_printer.currentText() or "").strip()
+        return self.print_settings_store.get(pname)
+
+    def _preflight_physical_printer(self, printer_name: str) -> bool:
+        """打印前实时体检物理热敏机状态（缺纸/开盖/卡纸/离线/暂停等），发现异常清晰拦截并提供重试或强制继续。"""
+        inspect_fn = _compat_symbol("inspect_physical_printer_status", inspect_physical_printer_status)
+        while True:
+            try:
+                status: PhysicalPrinterStatus = inspect_fn(printer_name)
+            except Exception:
+                return True
+            if not status.has_fault:
+                return True
+
+            if self._is_headless:
+                return False
+
+            fault_desc = "、".join(status.fault_labels) if status.fault_labels else status.detail
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("目标热敏机状态异常预警")
+            box.setText(f"目标打印机「{printer_name}」当前处于异常状态，建议处理后再出纸：")
+            box.setInformativeText(
+                f"检测到状态：{fault_desc}\n"
+                f"详细信息：{status.detail}\n\n"
+                "为避免整批已排好序的面单积压进缺纸或开盖队列，系统已暂停提交。"
+            )
+            btn_retry = box.addButton("重试检测", QMessageBox.ButtonRole.ActionRole)
+            btn_cancel = box.addButton("取消打印", QMessageBox.ButtonRole.RejectRole)
+            btn_force = box.addButton("强制继续打印", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(btn_cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_retry:
+                continue
+            if clicked is btn_force:
+                return True
+            return False
+
+    def _on_confirm_print_clicked(self) -> None:
+        self.flush_pending_search()
+        printer_name = self.cb_printer.currentText().strip()
+        if not printer_name:
+            QMessageBox.warning(self, "未选择目标打印机", "请先在右上角选择一台真实热敏打印机。")
+            return
+
+        selected_vis, hidden_cnt = self.proxy_model.visible_selected_records()
+        if not selected_vis:
+            msg = "当前筛选可见范围内没有已勾选的可打印面单。"
+            if hidden_cnt > 0:
+                msg += f"\n（另有 {hidden_cnt} 张已勾选面单正被当前筛选隐藏，为防误打已被拦截。）"
+            QMessageBox.information(self, "无可打印面单", msg)
+            return
+
+        cfg = self._get_current_print_settings(printer_name)
+        self.table_model.set_mutations_paused(True)
+        confirmed: list[WaybillRecord] = []
+        is_reprint = False
+        accepted = False
+        try:
+            dlg = BatchPrintConfirmDialog(
+                selected_vis,
+                printer_name,
+                cfg,
+                hidden_selected_count=hidden_cnt,
+                parent=self,
+            )
+            if dlg.exec() == BatchPrintConfirmDialog.DialogCode.Accepted:
+                accepted = True
+                confirmed = dlg.get_confirmed_records()
+                is_reprint = dlg.has_reprint_override()
+        finally:
+            self.table_model.set_mutations_paused(False)
+
+        if not accepted or not confirmed:
+            return
+
+        if not self._preflight_physical_printer(printer_name):
+            self.lbl_status_left.setText(f"已取消提交：目标打印机「{printer_name}」物理状态异常")
+            return
+
+        self.lbl_status_left.setText(f"正在后台渲染并打印 {len(confirmed)} 张面单至「{printer_name}」…")
+        self.async_jobs.submit_print(
+            confirmed,
+            printer_name,
+            print_settings=cfg,
+            log_path=self.log_path,
+            history_db=self.history_db,
+            is_reprint=is_reprint,
+            verify_spooler=True,
+        )
+
+    def _on_async_print_finished(self, _job_id: str, res: dict[str, Any]) -> None:
+        batch_id = str(res.get("batch_id") or "")
+        printer_name = str(res.get("printer_name") or self.cb_printer.currentText().strip())
+        completed_task_ids: list[int] = list(res.get("completed_task_ids") or [])
+        verification: dict[str, Any] = dict(res.get("verification") or {})
+        verified_ok = bool(res.get("ok")) and bool(verification.get("ok", True))
+        verify_detail = str(verification.get("detail") or res.get("error") or "")
+
+        # 刷新全部已更新批次状态的记录
+        for rec in self.records:
+            if rec.last_batch_id and rec.last_batch_id == batch_id:
+                self.table_model.update_record_in_place(rec)
+        if batch_id:
+            self._latest_batch_id = batch_id
+
+        # 打印台账右键重打分支：成功则累加 print_count 并刷新台账与操作日志
+        if completed_task_ids:
+            if verified_ok:
+                self.history_db.increment_completed_task_print_count(
+                    completed_task_ids,
+                    printer_name=printer_name,
+                    batch_id=batch_id,
+                )
+                self._sync_ledger_page()
+                self.page_settings.refresh_operation_logs()
+                self.toast.success(
+                    f"已完成 {len(completed_task_ids)} 张台账面单重新打印（打印机：{printer_name}，打印次数已累加）"
+                )
+                self._set_ready_status_text(f"就绪 · 台账重打完成（批次 {batch_id} · {len(completed_task_ids)} 单）")
+            else:
+                self.page_settings.refresh_operation_logs()
+                self.toast.error(f"台账面单重打核验未通过：{verify_detail or res.get('error', '')}")
+                self.lbl_status_left.setText(f"台账重打失败：{verify_detail or res.get('error', '')}")
+            self._update_counters_and_badges()
+            return
+
+        self._update_counters_and_badges()
+        self._sync_ledger_page()
+        self.page_settings.refresh_operation_logs()
+        self._refresh_current_drawer()
+
+        segs = res.get("segments") or []
+        used_gdi_fallback = bool(res.get("auto_prefer_gdi")) or any(
+            isinstance(s, dict) and s.get("channel") == "GDI(回退)" for s in segs
+        )
+        if verified_ok:
+            if used_gdi_fallback:
+                if printer_name:
+                    reason = str(res.get("auto_prefer_gdi_reason") or "XPS 失败自动回退 GDI")
+                    updated_cfg = self.print_settings_store.remember_gdi_preferred(
+                        printer_name, reason=reason
+                    )
+                    if self.page_settings.cb_printer.currentText().strip() == printer_name:
+                        self.page_settings.load_printer_settings(
+                            updated_cfg, ocr_enabled=self.print_settings_store.ocr_enabled
+                        )
+                self.toast.success(
+                    f"已通过 GDI 自动回退打印并完成核验（{batch_id}），已为「{printer_name}」记住优先走 GDI 兼容通道"
+                )
+            else:
+                self.toast.success(f"批次 {batch_id} 渲染与打印核验完成（已更新为「已打印」）")
+            self._set_ready_status_text(f"就绪 · 批次 {batch_id} 已打印并核验完成")
+        elif res.get("partial_ok"):
+            self.toast.warning(f"批次部分分段异常：{verify_detail or res.get('error', '')}")
+            self.lbl_status_left.setText(f"打印批次部分分段异常：{verify_detail or res.get('error', '')}")
+        else:
+            self.toast.error(f"打印核验未通过：{verify_detail or res.get('error', '')}")
+            self.lbl_status_left.setText(f"打印核验未通过：{verify_detail or res.get('error', '')}")
+
+        # 弹窗询问是否移动至「完成任务（打印台账）」或处理异常
+        if self._auto_show_print_verify_dialog and batch_id:
+            self.show_print_verification_dialog(res)
+
+    def show_print_verification_dialog(self, res: dict[str, Any]) -> str:
+        """展示渲染打印核验后弹窗并执行用户选择，返回用户所选动作。"""
+        batch_id = str(res.get("batch_id") or "")
+        printer_name = str(res.get("printer_name") or self.cb_printer.currentText().strip())
+        locked_recs: list[WaybillRecord] = list(res.get("locked_records") or [])
+        page_count = int(res.get("page_count") or len(locked_recs) or 0)
+        verification: dict[str, Any] = dict(res.get("verification") or {})
+        verified_ok = bool(res.get("ok")) and bool(verification.get("ok", True))
+        verify_detail = str(verification.get("detail") or res.get("error") or "")
+        spool_job_ids = list(res.get("spool_job_ids") or verification.get("spool_job_ids") or [])
+        segs = res.get("segments") or []
+        channel = str(segs[0].get("channel") or "") if segs and isinstance(segs[0], dict) else ""
+
+        self.table_model.set_mutations_paused(True)
+        try:
+            dlg = PrintVerificationDialog(
+                batch_id=batch_id,
+                printer_name=printer_name,
+                page_count=page_count,
+                verified_ok=verified_ok,
+                verify_detail=verify_detail,
+                channel=channel,
+                spool_job_ids=spool_job_ids,
+                parent=self,
+            )
+            dlg.exec()
+            choice = dlg.action_choice
+        finally:
+            self.table_model.set_mutations_paused(False)
+
+        self.handle_print_verification_choice(choice, res)
+        return choice
+
+    def handle_print_verification_choice(self, choice: str, res: dict[str, Any]) -> None:
+        """处理打印核验弹窗选择（纯逻辑可被自动化测试直接驱动）。"""
+        batch_id = str(res.get("batch_id") or "")
+        printer_name = str(res.get("printer_name") or self.cb_printer.currentText().strip())
+        locked_recs: list[WaybillRecord] = list(res.get("locked_records") or [])
+        if not locked_recs and batch_id:
+            locked_recs = [r for r in self.records if r.last_batch_id == batch_id]
+        if not locked_recs and batch_id:
+            locked_recs = self.history_db.get_batch_records(batch_id)
+
+        if choice == "archive":
+            self.archive_batch_to_completed(batch_id, locked_recs, printer_name)
+        elif choice == "keep":
+            self.toast.info(f"已暂留在工作台（共 {len(locked_recs)} 单，状态：已打印；右键可随时补移至完成任务）")
+        elif choice == "misprint" and batch_id:
+            self.open_misprint_recovery_dialog(batch_id)
+        elif choice == "revert" and batch_id:
+            self.revert_batch_as_misprint(batch_id)
+        elif choice == "reprint" and batch_id:
+            self.open_reprint_batch_dialog(batch_id)
+
+    def archive_batch_to_completed(
+        self,
+        batch_id: str,
+        records: Sequence[WaybillRecord],
+        printer_name: str = "",
+    ) -> list[dict[str, Any]]:
+        """将已打印面单归档至「完成任务（打印台账）」并从待打工作台移出。"""
+        recs = list(records)
+        if not recs:
+            return []
+        archived = self.history_db.archive_pages_to_completed(
+            recs,
+            batch_id=batch_id,
+            printer_name=printer_name,
+        )
+        pids = [ensure_record_page_id(r) for r in recs]
+        self.table_model.remove_pages(pids, emit_order=False)
+        self._sync_ledger_page()
+        self.page_settings.refresh_operation_logs()
+        self._update_counters_and_badges()
+        self._refresh_current_drawer()
+        self.toast.success(f"已将 {len(archived)} 张面单移动至「完成任务」（打印台账）")
+        self._set_ready_status_text(f"就绪 · 已归档 {len(archived)} 张面单至打印台账")
+        return archived
+
+    def _on_archive_single_page_requested(self, page_id: str) -> None:
+        rec = self.table_model.get_record(page_id)
+        if rec is None:
+            return
+        pname = self.cb_printer.currentText().strip()
+        if rec.last_batch_id:
+            b = self.history_db.get_print_batch(rec.last_batch_id)
+            if b and b.get("printer_name"):
+                pname = str(b["printer_name"])
+        self.archive_batch_to_completed(rec.last_batch_id or "", [rec], pname)
+
+    def _on_recent_misprint_clicked(self) -> None:
+        bid = self._latest_batch_id
+        if not bid:
+            latest = self.history_db.get_latest_printable_batch(exclude_reverted=True)
+            if latest:
+                bid = str(latest.get("batch_id") or "")
+        if not bid:
+            self.toast.info("暂无可处理的最近打印批次")
+            return
+        self.open_misprint_recovery_dialog(bid)
+
+    def open_misprint_recovery_dialog(self, batch_id: str) -> str:
+        """打开错打批次双选项应急恢复弹窗（这次打印不算回退 / 重新打印本批次）。"""
+        batch = self.history_db.get_print_batch(batch_id)
+        if batch is None:
+            self.toast.warning(f"未找到打印批次：{batch_id}")
+            return ""
+        self.table_model.set_mutations_paused(True)
+        try:
+            dlg = MisprintRecoveryDialog(batch, parent=self)
+            accepted = dlg.exec() == MisprintRecoveryDialog.DialogCode.Accepted
+            choice = dlg.choice if accepted else ""
+        finally:
+            self.table_model.set_mutations_paused(False)
+
+        if choice == "revert":
+            self.revert_batch_as_misprint(batch_id)
+        elif choice == "reprint":
+            self.open_reprint_batch_dialog(batch_id)
+        return choice
+
+    def revert_batch_as_misprint(self, batch_id: str) -> dict[str, Any]:
+        """执行「这次打印不算」完整无损回退（取消残留队列 + 拉回工作台 + 还原状态顺序 + 回滚查重）。"""
+        batch = self.history_db.get_print_batch(batch_id)
+        if batch is None:
+            self.toast.warning(f"未找到打印批次：{batch_id}")
+            return {"ok": False, "error": "未找到打印批次"}
+
+        pname = str(batch.get("printer_name") or "")
+        spool_jids = list(batch.get("spool_job_ids") or [])
+        if not spool_jids:
+            for att in batch.get("attempts") or []:
+                raw_jid = str(att.get("spool_job_id") or "").strip()
+                if raw_jid.isdigit():
+                    ival = int(raw_jid)
+                    if ival > 0 and ival not in spool_jids:
+                        spool_jids.append(ival)
+
+        cancel_fn = _compat_symbol("cancel_batch_spool_jobs", cancel_batch_spool_jobs)
+        try:
+            cancel_res = cancel_fn(pname, spool_jids)
+        except Exception:
+            cancel_res = {"cancelled": []}
+        cancelled_jobs = list((cancel_res or {}).get("cancelled") or [])
+
+        res = self.history_db.revert_print_batch(batch_id, cancelled_spool_jobs=cancelled_jobs)
+        if res.get("already_reverted"):
+            self.toast.info(f"批次 {batch_id} 已执行过「这次打印不算」回退")
+            return res
+
+        # 重新从数据库按原始 sort_order 加载活跃工作台队列，确保已归档面单完整迁回并恢复原序
+        active_pages = self.history_db.load_active_pages()
+        self._active_session_hashes = {r.file_sha256 for r in active_pages if r.file_sha256}
+        self.table_model.set_records(active_pages)
+
+        latest = self.history_db.get_latest_printable_batch(exclude_reverted=True)
+        self._latest_batch_id = str(latest.get("batch_id") or "") if latest else ""
+
+        self._sync_ledger_page()
+        self.page_settings.refresh_operation_logs()
+        self._update_counters_and_badges()
+        self._refresh_current_drawer()
+
+        cnt = int(res.get("reverted_count") or 0)
+        from_ct = int(res.get("restored_from_completed_count") or 0)
+        extra = f"（含从打印台账迁回 {from_ct} 单）" if from_ct else ""
+        self.toast.success(f"「这次打印不算」回退完成：已还原 {cnt} 张面单至打印前状态{extra}")
+        self._set_ready_status_text(f"就绪 · 批次 {batch_id} 已无损回退至打印前（{cnt} 单）")
+        return res
+
+    def open_reprint_batch_dialog(self, batch_id: str) -> bool:
+        """打开「重新打印本批次」选机 + 打字输入「确认」弹窗并按原序重新打印。"""
+        batch = self.history_db.get_print_batch(batch_id)
+        if batch is None:
+            self.toast.warning(f"未找到打印批次：{batch_id}")
+            return False
+        records = self.history_db.get_batch_records(batch_id)
+        if not records:
+            self.toast.warning(f"批次 {batch_id} 没有可恢复的面单记录")
+            return False
+
+        printable_recs: list[WaybillRecord] = []
+        missing_cnt = 0
+        for rec in records:
+            if (rec.source_format or "XPS").upper() == "RAW":
+                if rec.raw_payload or (rec.source_path and Path(rec.source_path).is_file()):
+                    printable_recs.append(rec)
+                else:
+                    missing_cnt += 1
+            else:
+                if rec.source_path and Path(rec.source_path).is_file():
+                    printable_recs.append(rec)
+                else:
+                    missing_cnt += 1
+
+        if not printable_recs:
+            QMessageBox.warning(
+                self,
+                "归档原件已清理",
+                f"批次 {batch_id} 的全部 {len(records)} 张面单原件均已被清理或不存在，无法重新打印。",
+            )
+            return False
+
+        printers = self._resolve_list_printers()
+        orig_printer = str(batch.get("printer_name") or "")
+        inspect_fn = _compat_symbol("inspect_physical_printer_status", inspect_physical_printer_status)
+
+        self.table_model.set_mutations_paused(True)
+        target_printer = ""
+        accepted = False
+        try:
+            dlg = ReprintConfirmDialog(
+                printers=printers,
+                default_printer=orig_printer,
+                page_count=len(records),
+                batch_id=batch_id,
+                tracking_preview=[r.tracking_no or r.page_id for r in records],
+                missing_original_count=missing_cnt,
+                title="重新打印本批次确认",
+                prompt_subject="本批次",
+                inspect_printer_fn=inspect_fn,
+                parent=self,
+            )
+            if dlg.exec() == ReprintConfirmDialog.DialogCode.Accepted:
+                accepted = True
+                target_printer = dlg.selected_printer()
+        finally:
+            self.table_model.set_mutations_paused(False)
+
+        if not accepted or not target_printer:
+            return False
+
+        self.execute_reprint_records(
+            printable_recs,
+            target_printer,
+            reprint_of_batch_id=batch_id,
+        )
+        return True
+
+    def execute_reprint_records(
+        self,
+        records: Sequence[WaybillRecord],
+        target_printer: str,
+        *,
+        reprint_of_batch_id: str = "",
+        completed_task_ids: Sequence[int] | None = None,
+    ) -> str:
+        """按锁定原序发起后台重打并走完整渲染打印核验流程。"""
+        cfg = self._get_current_print_settings(target_printer)
+        self.lbl_status_left.setText(f"正在后台重新打印 {len(records)} 张面单至「{target_printer}」…")
+        return self.async_jobs.submit_print(
+            list(records),
+            target_printer,
+            print_settings=cfg,
+            log_path=self.log_path,
+            history_db=self.history_db,
+            is_reprint=True,
+            reprint_of_batch_id=reprint_of_batch_id,
+            completed_task_ids=completed_task_ids,
+            verify_spooler=True,
+        )
+
+    def _on_reprint_completed_tasks_requested(self, task_ids: list[int]) -> None:
+        """打印台账右键重打（兼容单选与多选）：弹出选机 + 打字输入「确认」对话框并从归档原件重打。"""
+        tasks = self.history_db.get_completed_tasks_by_ids(task_ids)
+        if not tasks:
+            return
+
+        printable_recs: list[WaybillRecord] = []
+        printable_ids: list[int] = []
+        missing_cnt = 0
+        for idx, t in enumerate(tasks, start=1):
+            if not bool(t.get("original_exists")):
+                missing_cnt += 1
+                continue
+            rec = self.history_db.completed_task_to_waybill_record(t, seq=idx)
+            printable_recs.append(rec)
+            printable_ids.append(int(t["id"]))
+
+        if not printable_recs:
+            QMessageBox.warning(
+                self,
+                "归档原件已清理，无法重打",
+                "所选已完成面单的归档原件文件已被按保留天数清理或不存在，无法发起重新打印。",
+            )
+            return
+
+        printers = self._resolve_list_printers()
+        default_pr = str(tasks[0].get("printer_name") or self.cb_printer.currentText().strip())
+        inspect_fn = _compat_symbol("inspect_physical_printer_status", inspect_physical_printer_status)
+        subject = f"选中的 {len(tasks)} 张已完成面单" if len(tasks) > 1 else "此已完成面单"
+
+        dlg = ReprintConfirmDialog(
+            printers=printers,
+            default_printer=default_pr,
+            page_count=len(tasks),
+            batch_id=str(tasks[0].get("batch_id") or "") if len(tasks) == 1 else "",
+            tracking_preview=[str(t.get("tracking_no") or t.get("page_id") or "") for t in tasks],
+            missing_original_count=missing_cnt,
+            title="重新打印已完成面单确认",
+            prompt_subject=subject,
+            inspect_printer_fn=inspect_fn,
+            parent=self,
+        )
+        if dlg.exec() != ReprintConfirmDialog.DialogCode.Accepted:
+            return
+        target_printer = dlg.selected_printer()
+        if not target_printer:
+            return
+
+        self.execute_reprint_records(
+            printable_recs,
+            target_printer,
+            reprint_of_batch_id=str(tasks[0].get("batch_id") or "") if len(tasks) == 1 else "",
+            completed_task_ids=printable_ids,
+        )
+
+    def _on_restore_completed_tasks_requested(self, task_ids: list[int]) -> None:
+        restored = self.history_db.restore_completed_tasks_to_workbench(task_ids)
+        if not restored:
+            return
+        active_pages = self.history_db.load_active_pages()
+        self._active_session_hashes = {r.file_sha256 for r in active_pages if r.file_sha256}
+        self.table_model.set_records(active_pages)
+        self._sync_ledger_page()
+        self.page_settings.refresh_operation_logs()
+        self._update_counters_and_badges()
+        self.toast.success(f"已将 {len(restored)} 张已完成面单移回待打工作台")
+
+    def _open_cleanup_rule_settings(self) -> None:
+        self.switch_page(3)
+        self.page_settings.switch_tab(0)
+
+    def _on_refresh_batch_reconcile_clicked(self, batch_id: str) -> None:
+        batch = self.history_db.get_print_batch(batch_id)
+        if batch is None:
+            self.toast.warning(f"未找到批次：{batch_id}")
+            return
+        pname = str(batch.get("printer_name") or "")
+        spool_jids = list(batch.get("spool_job_ids") or [])
+        verify_fn = _compat_symbol("verify_spool_jobs_completion", verify_spool_jobs_completion)
+
+        def _do_reconcile() -> dict[str, Any]:
+            vres = verify_fn(pname, spool_jids, timeout_sec=0.3)
+            vdict = vres.to_dict() if hasattr(vres, "to_dict") else dict(vres)
+            v_ok = bool(vdict.get("ok"))
+            v_state = str(vdict.get("state") or ("verified" if v_ok else "verify_failed"))
+            v_detail = str(vdict.get("detail") or "")
+            self.history_db.update_batch_verification(
+                batch_id,
+                verify_status="verified" if v_ok else v_state,
+                verify_detail=f"手动刷新对账：{v_detail}",
+                spool_job_ids=spool_jids,
+                log_event=True,
+            )
+            return {"batch_id": batch_id, "ok": v_ok, "detail": v_detail}
+
+        self.async_jobs.submit_printer_task("refresh_reconcile", task_fn=_do_reconcile)
+
+    def print_selected_to(
+        self,
+        printer_name: str,
+        *,
+        silent: bool = False,
+        duplicate_policy: str = "block",
+    ) -> dict[str, Any]:
+        """兼容 app.py 自动化验收与测试调用的同步打印入口（严格遵循可见优先策略）。"""
+        selected = self.get_selected_printable_records(visible_only=True)
+        if not selected:
+            return {"ok": False, "status": "无记录", "error": "没有勾选任何可见可打印面单"}
+
+        dups = [r for r in selected if r.is_duplicate or r.duplicate_kind != DUPLICATE_KIND_NONE]
+        is_reprint = False
+        if dups:
+            if duplicate_policy == "block":
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "status": "已拦截",
+                    "duplicate_count": len(dups),
+                    "error": f"检测到 {len(dups)} 张重复运单，已被安全策略拦截",
+                }
+            if duplicate_policy == "skip":
+                selected = [r for r in selected if not (r.is_duplicate or r.duplicate_kind != DUPLICATE_KIND_NONE)]
+                if not selected:
+                    return {"ok": False, "status": "已全部跳过", "error": "跳过重复后无可打印面单"}
+            elif duplicate_policy == "reprint":
+                is_reprint = True
+
+        cfg = self._get_current_print_settings(printer_name)
+        res = execute_batch_print(
+            selected,
+            printer_name,
+            print_settings=cfg,
+            print_settings_store=self.print_settings_store,
+            log_path=self.log_path,
+            history_db=self.history_db,
+            is_reprint=is_reprint,
+        )
+        for rec in selected:
+            self.table_model.update_record_in_place(rec)
+        self._update_counters_and_badges()
+        if not silent:
+            if res.get("ok"):
+                self.toast.success("打印任务已完成（状态：已打印）")
+            else:
+                self.toast.error(f"打印失败：{res.get('error', '')}")
+        return res
+
+    def print_calibration_page(
+        self,
+        printer_name: str,
+        settings: PrinterPrintSettings,
+        *,
+        silent: bool = False,
+    ) -> dict[str, Any]:
+        """打印 10mm 校准页（GDI 通道下严格传 apply_geometry=False，绝不双重偏移）。"""
+        pname = (printer_name or self.cb_printer.currentText() or "").strip()
+        if not pname:
+            return {"ok": False, "status": "失败", "error": "未指定目标打印机"}
+
+        if settings.compat_gdi:
+            cal_xps = build_calibration_xps_bytes(settings, printer_name=pname, apply_geometry=False)
+            gdi_fn = _compat_symbol("print_xps_via_gdi", print_xps_via_gdi)
+            res = gdi_fn(cal_xps, pname, settings=settings, job_name="顺单聚合打印台_校准页")
+        else:
+            cal_xps = build_calibration_xps_bytes(settings, printer_name=pname, apply_geometry=True)
+            xps_fn = _compat_symbol("print_xps_bytes", print_xps_bytes)
+            res = xps_fn(cal_xps, pname, job_name="顺单聚合打印台_校准页")
+
+        if not silent:
+            if res.get("ok"):
+                self.toast.success(f"已向「{pname}」发送 10mm 校准页")
+            else:
+                self.toast.error(f"校准页打印失败：{res.get('error', '')}")
+        return res
+
+    # ------------------------------------------------------------------
+    # 数据与文件保存目录管理 & 默认导出目录
+    # ------------------------------------------------------------------
+    def get_exports_dir(self) -> Path:
+        """返回默认导出目录（<数据根目录>\\exports\\，自动创建，绝不落到 C 盘桌面或文档）。"""
+        exp_dir = Path(self.dirs["exports"]).resolve()
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        return exp_dir
+
+    def _refresh_storage_location_card(self) -> None:
+        if not hasattr(self, "page_settings"):
+            return
+        active_or_pending = self._pending_storage_root or self.base_dir
+        configured = load_storage_root(self._storage_app_dir)
+        is_custom = bool(
+            configured
+            and os.path.normcase(str(Path(configured).resolve()))
+            != os.path.normcase(str(self._storage_app_dir.resolve()))
+        )
+        info = get_drive_free_space_info(active_or_pending)
+        self.page_settings.set_storage_location(
+            self.base_dir,
+            self._storage_app_dir,
+            is_custom=is_custom,
+            drive_label=str(info["drive"]),
+            free_gb=float(info["free_gb"]),
+            is_c_drive=bool(info["is_c_drive"]),
+            pending_restart_dir=self._pending_storage_root,
+        )
+
+    def _on_open_storage_dir_clicked(self) -> None:
+        target = self._pending_storage_root or self.base_dir
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(target))
+        except OSError as exc:
+            self.toast.warning(f"无法打开保存目录：{exc}")
+
+    def _on_change_storage_dir_clicked(self, migrate_existing: bool) -> None:
+        start_dir = str(self._pending_storage_root or self.base_dir)
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "选择数据与文件保存目录（建议选择 D: / G: / H: 等非 C 盘目录）",
+            start_dir,
+        )
+        if not chosen:
+            return
+        self.change_storage_root(Path(chosen), migrate_existing=bool(migrate_existing), interactive=True)
+
+    def _on_reset_storage_dir_clicked(self, migrate_existing: bool) -> None:
+        self.reset_storage_root(migrate_existing=bool(migrate_existing), interactive=True)
+
+    def change_storage_root(
+        self,
+        target_dir: Path,
+        *,
+        migrate_existing: bool = True,
+        interactive: bool = True,
+    ) -> dict[str, Any]:
+        """切换并持久化数据保存根目录（校验可写性、误选 C 盘警告、可选安全复制迁移并立即切导出/临时区）。"""
+        target = Path(target_dir).resolve()
+        current_effective = (self._pending_storage_root or self.base_dir).resolve()
+        if os.path.normcase(str(target)) == os.path.normcase(str(current_effective)):
+            if interactive:
+                self.toast.info("所选目录已是当前数据保存目录")
+            return {"ok": True, "changed": False, "target": str(target)}
+
+        ok, err = validate_storage_dir(target)
+        if not ok:
+            if interactive:
+                QMessageBox.warning(self, "目标目录不可用", f"无法切换至所选目录：\n{target}\n\n原因：{err}")
+            return {"ok": False, "changed": False, "error": err}
+
+        if is_system_c_drive(target) and interactive:
+            c_info = get_drive_free_space_info(target)
+            ans = QMessageBox.warning(
+                self,
+                "系统盘（C 盘）空间警告",
+                f"检测到您选择了系统盘目录：\n{target}\n\n"
+                f"当前 C: 盘可用空间仅剩 {c_info['free_gb']:.1f} GB。\n"
+                "将面单原件、历史库与临时缓存放在 C: 盘极易导致系统盘告急并引发打印假脱机失败（Win32=112）。\n\n"
+                "强烈建议改为选择 D: / G: / H: 等非系统盘目录。\n是否仍坚持切换至 C: 盘？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return {"ok": False, "changed": False, "cancelled": True, "c_drive_warning": True}
+
+        migration_res: dict[str, Any] = {"copied_files": 0, "copied_bytes": 0, "skipped_files": 0, "errors": []}
+        if migrate_existing:
+            migration_res = migrate_storage_data(self.base_dir, target)
+
+        save_storage_root(target, app_dir=self._storage_app_dir)
+        ensure_default_external_files(target)
+        new_dirs = ensure_app_dirs(target)
+        # 立即将导出默认目录与运行时临时缓存切至新目录（零 C 盘即时生效）
+        self.dirs["exports"] = new_dirs["exports"]
+        self.dirs["tmp"] = new_dirs["tmp"]
+        configure_runtime_temp_dir(target)
+
+        if os.path.normcase(str(target)) == os.path.normcase(str(self.base_dir.resolve())):
+            self._pending_storage_root = None
+        else:
+            self._pending_storage_root = target
+
+        self._refresh_storage_location_card()
+        try:
+            self.history_db.add_operation_log(
+                "maintenance",
+                item_count=int(migration_res.get("copied_files") or 0),
+                status="ok",
+                summary=(
+                    f"切换数据保存目录至 {target}"
+                    + (
+                        f"（已复制迁移 {migration_res['copied_files']} 个文件）"
+                        if migrate_existing
+                        else "（未迁移旧文件）"
+                    )
+                ),
+                meta={"target": str(target), "migrate_existing": bool(migrate_existing)},
+            )
+            self.page_settings.refresh_operation_logs()
+        except Exception:
+            pass
+
+        if interactive:
+            mig_line = (
+                f"\n已安全复制迁移 {migration_res['copied_files']} 个文件"
+                f"（{migration_res['copied_bytes'] / (1024 * 1024):.2f} MB，原目录文件保留未删除）。"
+                if migrate_existing
+                else ""
+            )
+            QMessageBox.information(
+                self,
+                "保存目录已更新",
+                f"新的数据与文件保存目录已生效配置：\n{target}{mig_line}\n\n"
+                "• 导出默认目录 (exports) 与临时缓存 (tmp) 已立即切换；\n"
+                "• 请退出并重新启动「顺单聚合打印台」，使面单收单 (inbox) 与历史库 (data) 完全切换至新目录。",
+            )
+        else:
+            self.toast.success(f"数据保存目录已切换至 {target}")
+
+        return {
+            "ok": True,
+            "changed": True,
+            "target": str(target),
+            "migration": migration_res,
+            "restart_recommended": self._pending_storage_root is not None,
+        }
+
+    def reset_storage_root(
+        self,
+        *,
+        migrate_existing: bool = False,
+        interactive: bool = True,
+    ) -> dict[str, Any]:
+        """恢复默认数据保存目录（程序所在盘目录）。"""
+        return self.change_storage_root(
+            self._storage_app_dir,
+            migrate_existing=migrate_existing,
+            interactive=interactive,
+        )
+
+    # ------------------------------------------------------------------
+    # Excel 导出（屏序明细 & 台账）、排序 XPS 导出、ERP 导入、样本包导出
+    # ------------------------------------------------------------------
+    def _on_export_xlsx_clicked(self) -> None:
+        self.flush_pending_search()
+        vis = self.proxy_model.visible_records()
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_path = str(self.get_exports_dir() / f"顺单屏序明细_{ts}.xlsx")
+        out_file, _ = QFileDialog.getSaveFileName(
+            self,
+            f"导出当前筛选与屏序 Excel（共 {len(vis)} 页）",
+            default_path,
+            "Excel 工作簿 (*.xlsx)",
+        )
+        if out_file:
+            self.export_current_view_xlsx_async(Path(out_file))
+
+    def export_current_view_xlsx_async(
+        self,
+        output_path: Path,
+        *,
+        include_review: bool = True,
+        redact_pii: bool | None = None,
+    ) -> str:
+        """按当前筛选结果与屏幕顺序异步导出严格文本单元格 .xlsx。"""
+        self.flush_pending_search()
+        visible_recs = self.proxy_model.visible_records()
+        use_redact = self._prefs.get("privacy_redacted", True) if redact_pii is None else bool(redact_pii)
+        filters_summary = self.proxy_model.filters_summary_dict()
+        self.lbl_status_left.setText(f"正在后台导出 {len(visible_recs)} 页屏序 Excel…")
+        return self.async_jobs.submit_export_xlsx(
+            visible_recs,
+            output_path,
+            include_review=include_review,
+            redact_pii=use_redact,
+            filters_summary=filters_summary,
+        )
+
+    def _on_async_export_finished(self, _job_id: str, res: dict[str, Any]) -> None:
+        out_p = str(res.get("output_path") or "")
+        rows = int(res.get("total_rows") or 0)
+        pages = int(res.get("total_pages") or 0)
+        self.toast.success(f"导出完成：{pages} 页（{rows} 条明细）→ {Path(out_p).name}")
+        self.lbl_status_left.setText(f"Excel 已导出：{out_p}")
+
+    def _on_export_completed_ledger_clicked(self) -> None:
+        tasks = self.page_ledger.current_tasks()
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_path = str(self.get_exports_dir() / f"顺单已完成台账_{ts}.xlsx")
+        out_file, _ = QFileDialog.getSaveFileName(
+            self,
+            f"导出打印台账已完成面单 Excel（共 {len(tasks)} 张）",
+            default_path,
+            "Excel 工作簿 (*.xlsx)",
+        )
+        if not out_file:
+            return
+        self.async_jobs.submit_printer_task(
+            "export_ledger",
+            task_fn=lambda: export_completed_tasks_xlsx(tasks, Path(out_file)),
+        )
+
+    # ------------------------------------------------------------------
+    # 自定义导出规则（≤2套，≤5字）：原界面按钮同步、单/多发货簿合并导出与日志留痕
+    # ------------------------------------------------------------------
+    def _rebuild_workbench_export_buttons(self) -> None:
+        while self._workbench_export_btn_layout.count():
+            item = self._workbench_export_btn_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self.workbench_export_rule_buttons.clear()
+
+        enabled_rules = [r for r in self.export_rules if r.enabled]
+        for rule in enabled_rules:
+            fields_desc = "、".join(EXPORT_FIELD_LABEL_MAP.get(f, f) for f in (rule.fields or []))
+            btn = QPushButton(f"导出·{rule.name}")
+            btn.setFixedHeight(28)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(f"按自定义规则「{rule.name}」导出当前工作台可见面单（字段：{fields_desc}）")
+            btn.clicked.connect(lambda _=False, rid=rule.id: self._on_workbench_custom_export_clicked(rid))
+            self._workbench_export_btn_layout.addWidget(btn)
+            self.workbench_export_rule_buttons.append(btn)
+
+        self.btn_export_xlsx.setVisible(len(enabled_rules) == 0)
+
+    def _find_export_rule(self, rule_id: str) -> ExportRule | None:
+        for r in self.export_rules:
+            if r.id == rule_id:
+                return r
+        return None
+
+    def _on_export_rules_changed(self, new_rules: list[ExportRule]) -> None:
+        try:
+            saved = save_export_rules(self.settings_path, new_rules)
+        except ValueError as exc:
+            self.toast.warning(str(exc))
+            return
+        self.export_rules = saved
+        self._rebuild_workbench_export_buttons()
+        self.page_ledger.set_export_rules(self.export_rules)
+        self.page_settings.set_export_rules(self.export_rules)
+
+        if saved:
+            parts = []
+            for r in saved:
+                flabels = "、".join(EXPORT_FIELD_LABEL_MAP.get(f, f) for f in r.fields)
+                st_tag = "启用" if r.enabled else "停用"
+                parts.append(f"「{r.name}」({st_tag}: {flabels})")
+            summary = f"更新自定义导出规则（共 {len(saved)} 套）：" + "；".join(parts)
+        else:
+            summary = "已清空自定义导出规则配置（当前 0 套）"
+
+        self.history_db.add_operation_log(
+            "export_rule",
+            item_count=len(saved),
+            status="ok",
+            summary=summary,
+            meta={"rules": [r.to_dict() for r in saved]},
+        )
+        self.page_settings.refresh_operation_logs()
+        self.toast.success(f"导出规则已保存并同步至工作台与打印台账（{len(saved)} 套）")
+
+    def _on_workbench_custom_export_clicked(self, rule_id: str) -> None:
+        rule = self._find_export_rule(rule_id)
+        if rule is None:
+            return
+        self.flush_pending_search()
+        vis = self.proxy_model.visible_records()
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_path = str(self.get_exports_dir() / f"{rule.name}_{ts}.xlsx")
+        out_file, _ = QFileDialog.getSaveFileName(
+            self,
+            f"按规则「{rule.name}」导出工作台面单（共 {len(vis)} 单）",
+            default_path,
+            "Excel 工作簿 (*.xlsx)",
+        )
+        if out_file:
+            self.export_workbench_with_rule(rule, Path(out_file))
+
+    def export_workbench_with_rule(self, rule: ExportRule, output_path: Path) -> dict[str, Any]:
+        """按自定义导出规则导出当前工作台筛选屏序面单并记入操作日志。"""
+        self.flush_pending_search()
+        vis = self.proxy_model.visible_records()
+        res = export_by_custom_rule_xlsx(vis, rule, output_path, source_label="面单工作台")
+        fields_desc = "、".join(EXPORT_FIELD_LABEL_MAP.get(f, f) for f in rule.fields)
+        self.history_db.add_operation_log(
+            "export_data",
+            item_count=int(res.get("total_orders") or 0),
+            status="ok",
+            summary=f"工作台按规则「{rule.name}」导出 {res['total_orders']} 单（{res['total_rows']} 行，字段：{fields_desc}）",
+            meta={
+                "source": "workbench",
+                "rule_id": rule.id,
+                "rule_name": rule.name,
+                "total_orders": res["total_orders"],
+                "total_rows": res["total_rows"],
+            },
+        )
+        self.page_settings.refresh_operation_logs()
+        self.toast.success(f"已按「{rule.name}」导出 {res['total_orders']} 单 → {Path(output_path).name}")
+        self._set_ready_status_text(f"就绪 · 已按「{rule.name}」导出 {res['total_orders']} 单")
+        return res
+
+    def _on_export_shipping_books_with_rule(self, rule_id: str, book_keys: list) -> None:
+        rule = self._find_export_rule(rule_id)
+        if rule is None:
+            return
+        norm_keys = [(str(k[0]), str(k[1])) for k in book_keys if isinstance(k, (tuple, list)) and len(k) == 2]
+        if not norm_keys:
+            return
+        tasks = self.history_db.get_tasks_for_shipping_books(norm_keys)
+        if not tasks:
+            self.toast.warning("所选发货簿中没有可导出的面单数据")
+            return
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        batch_tag = f"合并{len(norm_keys)}批" if len(norm_keys) > 1 else "单批"
+        default_path = str(self.get_exports_dir() / f"{rule.name}_{batch_tag}_{ts}.xlsx")
+        out_file, _ = QFileDialog.getSaveFileName(
+            self,
+            f"按规则「{rule.name}」导出（{len(norm_keys)} 个发货簿 · 共 {len(tasks)} 单）",
+            default_path,
+            "Excel 工作簿 (*.xlsx)",
+        )
+        if out_file:
+            self.export_shipping_books_with_rule(rule, norm_keys, Path(out_file))
+
+    def export_shipping_books_with_rule(
+        self,
+        rule: ExportRule,
+        book_keys: Sequence[tuple[str, str]],
+        output_path: Path,
+    ) -> dict[str, Any]:
+        """按自定义导出规则合并导出 1 个或多个发货簿时间节点到同一张 .xlsx 表格并记入操作日志。"""
+        tasks = self.history_db.get_tasks_for_shipping_books(book_keys)
+        res = export_by_custom_rule_xlsx(
+            tasks,
+            rule,
+            output_path,
+            source_label="打印台账发货簿",
+            batch_count=len(book_keys),
+        )
+        batch_desc = f"合并 {len(book_keys)} 个发货簿时间节点" if len(book_keys) > 1 else f"发货簿 {book_keys[0][0] if book_keys else ''}"
+        fields_desc = "、".join(EXPORT_FIELD_LABEL_MAP.get(f, f) for f in rule.fields)
+        self.history_db.add_operation_log(
+            "export_data",
+            item_count=int(res.get("total_orders") or 0),
+            batch_id=str(book_keys[0][1]) if len(book_keys) == 1 else "",
+            status="ok",
+            summary=f"打印台账按规则「{rule.name}」导出（{batch_desc}，共 {res['total_orders']} 单 / {res['total_rows']} 行，字段：{fields_desc}）",
+            meta={
+                "source": "print_ledger",
+                "rule_id": rule.id,
+                "rule_name": rule.name,
+                "batch_count": len(book_keys),
+                "total_orders": res["total_orders"],
+                "total_rows": res["total_rows"],
+            },
+        )
+        self.page_settings.refresh_operation_logs()
+        self.toast.success(
+            f"已按「{rule.name}」导出 {len(book_keys)} 个发货簿共 {res['total_orders']} 单 → {Path(output_path).name}"
+        )
+        self._set_ready_status_text(
+            f"就绪 · 已按「{rule.name}」合并导出 {len(book_keys)} 个发货簿（{res['total_orders']} 单）"
+        )
+        return res
+
+    def _on_export_ledger_clicked(self) -> None:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_path = str(self.get_exports_dir() / f"顺单批次对账台账_{ts}.xlsx")
+        out_file, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出批次对账台账 Excel",
+            default_path,
+            "Excel 工作簿 (*.xlsx)",
+        )
+        if not out_file:
+            return
+        batches = self.history_db.list_print_batches(limit=1000)
+        attempts = self.history_db.list_print_attempts(limit=10000)
+        tn_map = {ensure_record_page_id(r): r.tracking_no for r in self.records}
+        car_map = {ensure_record_page_id(r): r.carrier for r in self.records}
+        self.async_jobs.submit_printer_task(
+            "export_ledger",
+            task_fn=lambda: export_print_ledger_xlsx(
+                batches,
+                attempts,
+                Path(out_file),
+                page_tracking_map=tn_map,
+                page_carrier_map=car_map,
+            ),
+        )
+
+    def export_sorted_xps_to(
+        self,
+        output_path: Path,
+        *,
+        print_settings: PrinterPrintSettings | None = None,
+        apply_geometry: bool = False,
+    ) -> int:
+        selected = [r for r in self.get_selected_printable_records(visible_only=True) if (r.source_format or "XPS").upper() == "XPS"]
+        if not selected:
+            return 0
+        specs = [PageSpec(r.source_path, r.page_index) for r in selected]
+        build_reordered_xps_file(
+            specs,
+            output_path,
+            print_settings=print_settings,
+            apply_geometry=apply_geometry,
+        )
+        return len(specs)
+
+    def _on_import_erp_clicked(self) -> None:
+        fpath, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 ERP 订单表（CSV / Excel）",
+            str(self.dirs["base"]),
+            "表格文件 (*.xlsx *.xlsm *.csv);;所有文件 (*.*)",
+        )
+        if fpath:
+            self.import_erp_file(Path(fpath), interactive=True)
+
+    def import_erp_file(self, path: Path, *, interactive: bool = True) -> tuple[int, int]:
+        headers, rows = read_tabular_file(path)
+        if not headers:
+            if interactive:
+                self.toast.warning("ERP 文件为空或未读取到表头")
+            return 0, 0
+        mapping = guess_column_mapping(headers)
+        if interactive:
+            dlg = ErpImportDialog(path.name, headers, rows[:5], mapping, parent=self)
+            if dlg.exec() != ErpImportDialog.DialogCode.Accepted:
+                return 0, 0
+            mapping = dlg.get_mapping()
+            if not mapping.tracking_col:
+                self.toast.warning("未指定运单号列，已取消合并")
+                return 0, 0
+
+        matched, indexed = merge_erp_into_records(self.records, rows, mapping)
+        if matched > 0:
+            self.history_db.upsert_pages_batch(self.records, is_active=True)
+            for rec in self.records:
+                self.table_model.update_record_in_place(rec)
+            self._refresh_current_drawer()
+        if interactive:
+            self.toast.success(f"ERP 合并完成：命中 {matched} 张面单（表内 {indexed} 个单号）")
+        return matched, indexed
+
+    def _on_export_sample_pack_clicked(self) -> None:
+        targets = [r for r in self.records if r.needs_review or r.is_duplicate]
+        if not targets:
+            pid = self.table_view.current_page_id()
+            rec = self.table_model.get_record(pid) if pid else None
+            if rec is not None:
+                targets = [rec]
+        if not targets:
+            self.toast.info("当前没有待核/疑难面单或选中页可供打包")
+            return
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_zip, _ = QFileDialog.getSaveFileName(
+            self,
+            f"导出疑难样本包（{len(targets)} 页）",
+            str(self.get_exports_dir() / f"疑难样本包_{ts}.zip"),
+            "ZIP 压缩包 (*.zip)",
+        )
+        if not out_zip:
+            return
+        try:
+            zip_p, cnt = export_sample_package(targets, Path(out_zip))
+            self.toast.success(f"已导出 {cnt} 页疑难样本至 {zip_p.name}")
+        except Exception as exc:  # noqa: BLE001
+            self.toast.error(f"导出样本包失败：{exc}")
+
+    def _on_context_export_sample(self, page_id: str) -> None:
+        rec = self.table_model.get_record(page_id)
+        if rec is None:
+            return
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_zip, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出单页疑难样本包",
+            str(self.get_exports_dir() / f"样本_{rec.tracking_no or page_id}_{ts}.zip"),
+            "ZIP 压缩包 (*.zip)",
+        )
+        if not out_zip:
+            return
+        try:
+            zip_p, cnt = export_sample_package([rec], Path(out_zip))
+            self.toast.success(f"已导出 {cnt} 页样本至 {zip_p.name}")
+        except Exception as exc:  # noqa: BLE001
+            self.toast.error(f"导出失败：{exc}")
+
+    def _show_more_queue_menu(self) -> None:
+        menu = QMenu(self)
+        act_erp = QAction("导入 ERP 订单表补全商品/SKU…", menu)
+        act_erp.triggered.connect(self._on_import_erp_clicked)
+        menu.addAction(act_erp)
+
+        act_full_xlsx = QAction("导出全字段屏序明细 Excel…", menu)
+        act_full_xlsx.triggered.connect(self._on_export_xlsx_clicked)
+        menu.addAction(act_full_xlsx)
+
+        act_xps = QAction("导出当前已选排序 XPS…", menu)
+        act_xps.triggered.connect(self._on_export_sorted_xps_clicked)
+        menu.addAction(act_xps)
+
+        act_sample = QAction("导出待核疑难样本包 (.zip)…", menu)
+        act_sample.triggered.connect(self._on_export_sample_pack_clicked)
+        menu.addAction(act_sample)
+
+        if self._latest_batch_id:
+            menu.addSeparator()
+            act_misprint = QAction(f"最近批次错打处理（{self._latest_batch_id}）…", menu)
+            act_misprint.triggered.connect(self._on_recent_misprint_clicked)
+            menu.addAction(act_misprint)
+
+        menu.addSeparator()
+
+        act_clear = QAction("清空当前工作台队列", menu)
+        act_clear.triggered.connect(self._on_clear_all_confirmed)
+        menu.addAction(act_clear)
+
+        menu.exec(self.btn_more.mapToGlobal(self.btn_more.rect().bottomLeft()))
+
+    def _on_export_sorted_xps_clicked(self) -> None:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_p, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出排序后 XPS",
+            str(self.get_exports_dir() / f"顺单聚合_{ts}.xps"),
+            "XPS 文档 (*.xps)",
+        )
+        if not out_p:
+            return
+        cnt = self.export_sorted_xps_to(Path(out_p))
+        if cnt:
+            self.toast.success(f"已导出 {cnt} 页排序 XPS")
+        else:
+            self.toast.warning("没有可导出的可见已选 XPS 面单")
+
+    def _on_clear_all_confirmed(self) -> None:
+        if not self.records:
+            return
+        ans = QMessageBox.question(
+            self,
+            "清空当前工作台队列",
+            f"确定清空当前工作台中的 {len(self.records)} 张面单？\n"
+            "（历史打印记录与原件文件不会删除，未打印文件清空后可重新导入。）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._on_clear_all()
+            self.toast.info("工作台队列已清空")
+
+    # ------------------------------------------------------------------
+    # 打印台账与设置页联动
+    # ------------------------------------------------------------------
+    def _sync_ledger_page(self) -> None:
+        tn_map = {ensure_record_page_id(r): r.tracking_no for r in self.records}
+        car_map = {ensure_record_page_id(r): r.carrier for r in self.records}
+        self.page_ledger.update_page_lookup_maps(tn_map, car_map)
+        self.page_ledger.refresh()
+
+    def _on_confirm_batch_printed(self, batch_id: str) -> None:
+        try:
+            self.history_db.reconcile_batch(batch_id, "confirmed")
+        except Exception as exc:  # noqa: BLE001
+            self.toast.error(f"确认出纸失败：{exc}")
+            return
+        for rec in self.records:
+            if rec.last_batch_id == batch_id:
+                rec.batch_state = BATCH_STATE_CONFIRMED
+                rec.print_status = "已确认出纸"
+                rec.selected = False
+                self.table_model.update_record_in_place(rec)
+        self._sync_ledger_page()
+        self._update_counters_and_badges()
+        self._refresh_current_drawer()
+        self.toast.success(f"批次 {batch_id} 已确认出纸")
+
+    def _on_workbench_printer_changed(self, printer_name: str) -> None:
+        self.cb_printer.setToolTip((printer_name or "").strip())
+        if self._syncing_printers:
+            return
+        self._syncing_printers = True
+        try:
+            idx = self.page_settings.cb_printer.findText(printer_name)
+            if idx >= 0:
+                self.page_settings.cb_printer.setCurrentIndex(idx)
+            self._sync_settings_printer_form()
+        finally:
+            self._syncing_printers = False
+
+    def _on_settings_printer_changed(self, printer_name: str) -> None:
+        if self._syncing_printers:
+            return
+        self._syncing_printers = True
+        try:
+            idx = self.cb_printer.findText(printer_name)
+            if idx >= 0:
+                self.cb_printer.setCurrentIndex(idx)
+            self._sync_settings_printer_form()
+        finally:
+            self._syncing_printers = False
+
+    def _sync_settings_printer_form(self) -> None:
+        pname = self.page_settings.cb_printer.currentText().strip() or self.cb_printer.currentText().strip()
+        cfg = self.print_settings_store.get(pname)
+        self.page_settings.load_printer_settings(cfg, ocr_enabled=self.print_settings_store.ocr_enabled)
+
+    def _on_save_printer_settings(self, printer_name: str, cfg: PrinterPrintSettings, ocr_enabled: bool) -> None:
+        self.print_settings_store.ocr_enabled = bool(ocr_enabled)
+        if printer_name:
+            self.print_settings_store.set(printer_name, cfg)
+        else:
+            self.print_settings_store.save()
+        self.toast.success(f"已保存打印参数（{printer_name or '全局'}）")
+
+    def _on_print_calibration_from_settings(self, printer_name: str, cfg: PrinterPrintSettings) -> None:
+        self.print_calibration_page(printer_name, cfg, silent=False)
+
+    def _on_preferences_changed(self, prefs: dict[str, Any]) -> None:
+        prev_allow_py = bool(self._prefs.get("allow_python_plugins", False))
+        self._prefs.update(prefs)
+        self._save_ui_prefs()
+        self.detail_drawer.set_privacy_redacted(bool(self._prefs.get("privacy_redacted", True)))
+        if bool(self._prefs.get("allow_python_plugins", False)) != prev_allow_py:
+            self.reload_external_rules(show_errors=True)
+        self.toast.info("系统偏好已保存")
+
+    def _on_check_printer_status_clicked(self, printer_name: str) -> None:
+        pname = (printer_name or "").strip()
+        if not pname:
+            self.toast.warning("请先选择一台目标热敏打印机")
+            return
+        inspect_fn = _compat_symbol("inspect_physical_printer_status", inspect_physical_printer_status)
+        self.page_settings.set_printer_health_text(f"正在检测「{pname}」实时状态…", ok=True)
+        self.async_jobs.submit_printer_task(
+            "check_physical_printer",
+            task_fn=lambda: inspect_fn(pname),
+        )
+
+    def _on_probe_ocr_clicked(self) -> None:
+        self.page_settings.lbl_ocr_status.setText("正在检测本地 OCR 增强包与引擎状态…")
+        self.async_jobs.submit_printer_task(
+            "probe_ocr",
+            task_fn=probe_ocr_engine,
+        )
+
+    def _on_autostart_toggled(self, enabled: bool) -> None:
+        ok, msg = set_autostart_enabled(bool(enabled), minimized=True)
+        if ok:
+            self.toast.success("已开启开机自启动并最小化到托盘" if enabled else "已关闭开机自启动")
+        else:
+            self.page_settings.set_autostart_checked(not enabled)
+            self.toast.error(msg)
+
+    def _run_auto_cleanup_if_enabled(self) -> None:
+        if not self._prefs.get("auto_cleanup_enabled", False):
+            return
+        days = max(1, int(self._prefs.get("auto_cleanup_days", 14) or 14))
+        self.async_jobs.submit_printer_task(
+            "auto_cleanup",
+            task_fn=lambda: self.history_db.cleanup_completed_tasks_and_originals(
+                self.dirs["inbox"], days, dry_run=False
+            ),
+        )
+
+    def _on_cleanup_originals_clicked(self, retention_days: int) -> None:
+        days = max(1, int(retention_days or 14))
+        preview = self.history_db.cleanup_completed_tasks_and_originals(
+            self.dirs["inbox"], days, dry_run=True
+        )
+        task_cnt = int(preview["expired_task_count"])
+        file_cnt = int(preview["candidate_file_count"])
+        freed_mb = int(preview["freed_bytes"]) / (1024 * 1024)
+        if task_cnt <= 0 and file_cnt <= 0:
+            QMessageBox.information(
+                self,
+                "无需清理",
+                f"未发现超过 {days} 天的超期已完成任务记录或可安全清理的原件文件。\n"
+                f"（所有待打工作台中的活跃/未完成/已打印暂留/待核面单及其原件均受到严格保护，绝不会被删除。）",
+            )
+            return
+
+        dlg = CleanupConfirmDialog(
+            title=f"确认按规则清理超期已完成任务（超过 {days} 天）",
+            summary_lines=[
+                f"• 超期已完成任务面单记录：{task_cnt} 条",
+                f"• 不再被工作台引用的归档原件：{file_cnt} 个（预计释放 {freed_mb:.2f} MB）",
+            ],
+            warning_text="清理绝不触碰待打工作台中的活跃/未完成/待核面单，清理结果将记入操作日志。",
+            confirm_button_text="确认清理",
+            parent=self,
+        )
+        if dlg.exec() != CleanupConfirmDialog.DialogCode.Accepted:
+            return
+
+        res = self.history_db.cleanup_completed_tasks_and_originals(
+            self.dirs["inbox"], days, dry_run=False
+        )
+        del_tasks = int(res["deleted_task_count"])
+        del_files = int(res["deleted_file_count"])
+        real_mb = int(res["freed_bytes"]) / (1024 * 1024)
+        self._sync_ledger_page()
+        self.page_settings.refresh_operation_logs()
+        self._update_counters_and_badges()
+        if res["errors"]:
+            self.toast.warning(
+                f"已清理 {del_tasks} 条已完成面单与 {del_files} 个原件（释放 {real_mb:.2f} MB），{len(res['errors'])} 个文件被占用跳过"
+            )
+        else:
+            self.toast.success(f"清理完成：删除 {del_tasks} 条超期已完成面单与 {del_files} 个关联原件，释放 {real_mb:.2f} MB")
+        self._set_ready_status_text(f"就绪 · 已按规则清理 {del_tasks} 条已完成任务与 {del_files} 个原件")
+
+    def _on_cleanup_all_history_clicked(self) -> None:
+        """确认清理之前的全部历史记录（必须输入「确认」二次确认；严格保护活跃工作台待打面单）。"""
+        preview = self.history_db.cleanup_all_history_records(
+            self.dirs["inbox"], log_path=self.log_path, dry_run=True
+        )
+        total_rec = int(preview["total_record_count"])
+        file_cnt = int(preview["candidate_file_count"])
+        freed_mb = int(preview["freed_bytes"]) / (1024 * 1024)
+        if total_rec <= 0 and file_cnt <= 0:
+            QMessageBox.information(
+                self,
+                "无需清理",
+                "当前没有可清理的历史记录（已完成台账、历史批次、操作日志、查重历史与归档原件均为空）。\n"
+                "（待打工作台中的活跃面单受到保护，不会被此操作删除。）",
+            )
+            return
+
+        dlg = CleanupConfirmDialog(
+            title="确认清理全部历史记录",
+            summary_lines=[
+                f"• 已完成任务（打印台账）记录：{int(preview['completed_task_count'])} 条",
+                f"• 历史打印批次与明细：{int(preview['batch_count'])} 个批次 / {int(preview['attempt_count'])} 条明细",
+                f"• 历史操作日志：{int(preview['operation_log_count'])} 条",
+                f"• 历史已打查重记录：{int(preview['history_count'])} 条",
+                f"• 不再被待打工作台引用的归档原件：{file_cnt} 个（预计释放 {freed_mb:.2f} MB）",
+            ],
+            warning_text="此操作将彻底清空之前的所有历史记录且不可撤销；待打工作台中的当前活跃面单及其原件将完整保留。",
+            confirm_button_text="确认清理全部历史",
+            parent=self,
+        )
+        if dlg.exec() != CleanupConfirmDialog.DialogCode.Accepted:
+            return
+
+        res = self.history_db.cleanup_all_history_records(
+            self.dirs["inbox"], log_path=self.log_path, dry_run=False
+        )
+        self._latest_batch_id = ""
+        del_tasks = int(res["completed_task_count"])
+        del_batches = int(res["batch_count"])
+        del_logs = int(res["operation_log_count"])
+        del_files = int(res["deleted_file_count"])
+        real_mb = int(res["freed_bytes"]) / (1024 * 1024)
+        self._sync_ledger_page()
+        self.page_settings.refresh_operation_logs()
+        self._update_counters_and_badges()
+        if res["errors"]:
+            self.toast.warning(
+                f"已清理全部历史记录（台账 {del_tasks} 条、批次 {del_batches} 条、日志 {del_logs} 条、原件 {del_files} 个，释放 {real_mb:.2f} MB），{len(res['errors'])} 个文件被占用跳过"
+            )
+        else:
+            self.toast.success(
+                f"已清理全部历史记录：台账 {del_tasks} 条、批次 {del_batches} 条、日志 {del_logs} 条、原件 {del_files} 个（释放 {real_mb:.2f} MB）"
+            )
+        self._set_ready_status_text(
+            f"就绪 · 已清理全部历史记录（台账 {del_tasks} / 批次 {del_batches} / 日志 {del_logs} / 原件 {del_files}）"
+        )
+
+    # ------------------------------------------------------------------
+    # 状态计数、导航徽标与持久化排序位
+    # ------------------------------------------------------------------
+    def _persist_sort_orders(self, ordered_ids: list[str]) -> None:
+        if ordered_ids:
+            try:
+                self.history_db.update_page_sort_orders(ordered_ids)
+            except Exception:
+                pass
+
+    def _on_pending_mutations_flushed(self, appended: int, updated: int) -> None:
+        parts = []
+        if appended:
+            parts.append(f"合入 {appended} 张新单")
+        if updated:
+            parts.append(f"更新 {updated} 张识别结果")
+        if parts:
+            self.toast.info("后台变更已平滑合入：" + "、".join(parts))
+
+    def _on_model_changed(self) -> None:
+        self._update_counters_and_badges()
+        self._refresh_current_drawer()
+
+    def _refresh_current_drawer(self) -> None:
+        pid = self.table_view.current_page_id()
+        rec = self.table_model.get_record(pid) if pid else None
+        self.detail_drawer.set_record(rec, keep_preview_state=True)
+
+    def _update_counters_and_badges(self) -> None:
+        recs = self.records
+        total = len(recs)
+        safe_cnt = sum(1 for r in recs if is_record_safe_printable(r) and r.batch_state != BATCH_STATE_CONFIRMED)
+        review_cnt = sum(1 for r in recs if r.needs_review)
+        dup_cnt = sum(1 for r in recs if r.is_duplicate or r.duplicate_kind != DUPLICATE_KIND_NONE)
+        unk_cnt = sum(1 for r in recs if r.batch_state == BATCH_STATE_UNKNOWN)
+
+        self.badge_total.setText(f"总计 {total}")
+        self.badge_safe.setText(f"可打 {safe_cnt}")
+        self.badge_review.setText(f"待核 {review_cnt}")
+        self.badge_dup.setText(f"重复 {dup_cnt}")
+
+        self._status_pills["unknown"].setVisible(unk_cnt > 0 or bool(self.pending_unknown_batches))
+
+        # 仅当存在重复或 unknown 时显示紧凑告警胶囊（窄屏 <1180px 自动切换紧凑文案防截断）
+        alerts_full: list[str] = []
+        alerts_compact: list[str] = []
+        unk_total = max(unk_cnt, len(self.pending_unknown_batches))
+        if unk_total > 0:
+            alerts_full.append(f"中断未知 {unk_total} 项待核对")
+            alerts_compact.append(f"未知 {unk_total}")
+        if dup_cnt > 0:
+            alerts_full.append(f"重复 {dup_cnt} 单已拦截")
+            alerts_compact.append(f"重复 {dup_cnt}")
+        if alerts_full:
+            self._alert_full_text = " · ".join(alerts_full)
+            self._alert_compact_text = " · ".join(alerts_compact)
+            self.alert_banner.setToolTip(self._alert_full_text)
+            self.lbl_alert.setText(self._alert_compact_text if self.width() < 1180 else self._alert_full_text)
+            self.alert_banner.show()
+        else:
+            self._alert_full_text = ""
+            self._alert_compact_text = ""
+            self.alert_banner.setToolTip("")
+            self.lbl_alert.setText("")
+            self.alert_banner.hide()
+
+        # 侧栏实时数字徽标
+        self.nav_btn_workbench.setText(f"面单工作台  ({total})" if total else "面单工作台")
+        r_cnt = len(self.external_rules)
+        self.nav_btn_rules.setText(f"排序与规则  ({r_cnt})" if r_cnt else "排序与规则")
+        ct_cnt = self.history_db.count_completed_tasks()
+        self.nav_btn_ledger.setText(f"打印台账  ({ct_cnt})" if ct_cnt else "打印台账")
+        unk_batches = len(self.pending_unknown_batches)
+        if unk_batches:
+            self.nav_btn_settings.setText(f"设备与设置  (!{unk_batches})")
+        else:
+            self.nav_btn_settings.setText("设备与设置")
+
+        # 最近批次错打处理快捷入口
+        if not self._latest_batch_id:
+            latest = self.history_db.get_latest_printable_batch(exclude_reverted=True)
+            if latest:
+                self._latest_batch_id = str(latest.get("batch_id") or "")
+        if hasattr(self, "btn_recent_misprint"):
+            has_recent = bool(self._latest_batch_id)
+            self.btn_recent_misprint.setVisible(has_recent)
+            if has_recent:
+                self.btn_recent_misprint.setToolTip(
+                    f"最近打印批次 {self._latest_batch_id} 错打处理（「这次打印不算」回退 / 换机打字确认重打）"
+                )
+
+        # 同步表头三态全选复选框与底部右侧已选计数
+        self.table_view.sync_header_check_state()
+        vis_recs = self.proxy_model.visible_records()
+        vis_total = len(vis_recs)
+        vis_checked = sum(1 for r in vis_recs if r.selected)
+
+        # 主 CTA 按钮动态计数
+        vis_sel, hidden_sel = self.proxy_model.visible_selected_records()
+        if vis_sel:
+            self.btn_print.setText(f"确认打印 ({len(vis_sel)})")
+        else:
+            self.btn_print.setText("确认打印")
+        self.btn_print.setToolTip(
+            f"当前可见已勾选 {len(vis_sel)} 张"
+            + (f"（另有 {hidden_sel} 张被筛选隐藏，不会误打）" if hidden_sel else "")
+        )
+        if hasattr(self, "lbl_status_right"):
+            if vis_total > 0:
+                self.lbl_status_right.setText(f"已选 {vis_checked}/{vis_total} 单 · 零卡顿 Model/View")
+            else:
+                self.lbl_status_right.setText("零卡顿 Model/View")

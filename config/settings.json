@@ -1,0 +1,5 @@
+{
+  "tcp_host": "127.0.0.1",
+  "tcp_port": 19000,
+  "default_sort_rule": "builtin:sku_cluster_default"
+}

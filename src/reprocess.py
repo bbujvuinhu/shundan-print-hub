@@ -1,0 +1,467 @@
+"""单页补识别与人工核正持久化服务。
+
+提供：
+1. reprocess_page(record, history_db, ...): 基于原件 (source_path, page_index) 重跑完整解析管线
+   （XPS 文字层 + zxing-cpp 多角度条码 + 可选 OCR / RAW 重解析），保持不可变 page_id、orig_order
+   与排序位不变，原地更新记录并写回 SQLite pages 与重复/待核状态；
+2. apply_manual_override(record, overrides, history_db, ...): 支持人工核正 carrier / tracking_no /
+   three_seg_code / product_info / items / order_remark，写回 SQLite 持久化并标记人工已核正，
+   即时重算真实运单号重复校验与 needs_review / review_reasons / duplicate_kind。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from .carriers import CarrierRule, is_valid_tracking_no
+from .history_db import HistoryDB, check_record_duplicate_detail
+from .image_xps import enrich_xps_page_with_roi_ocr, fallback_parse_image_xps_page
+from .mdparse import (
+    UnsupportedFormatError,
+    extract_page_glyphs_and_size,
+    load_xps_pages_with_parts,
+    parse_page,
+    parse_product_items,
+    read_file_shared,
+)
+from .models import (
+    DUPLICATE_KIND_NONE,
+    UNCONFIRMED_CARRIERS,
+    ProductItem,
+    WaybillRecord,
+    apply_safety_review_policy,
+    ensure_record_page_id,
+)
+
+SUPPORTED_OVERRIDE_FIELDS = {
+    "carrier",
+    "tracking_no",
+    "three_seg_code",
+    "product_info",
+    "items",
+    "order_remark",
+    "province",
+    "city",
+    "sku",
+}
+
+_STALE_AUTO_REVIEW_EXACT = {
+    "缺失运单号",
+    "快递待确认/未知",
+    "RAW未解析或无法提取单号",
+    "条码未匹配合法运单规则",
+    "重复运单号",
+    "无文字层且未识别到条码",
+}
+
+
+def _strip_stale_review_reasons(reasons: Sequence[str], *, keep_unknown_batch: bool = True) -> list[str]:
+    out: list[str] = []
+    for r in reasons:
+        s = (r or "").strip()
+        if not s:
+            continue
+        if s in _STALE_AUTO_REVIEW_EXACT or s.startswith("重复（"):
+            continue
+        if not keep_unknown_batch and s == "上次打印中断状态未知":
+            continue
+        if s not in out:
+            out.append(s)
+    return out
+
+
+def _recompute_duplicate_and_review(
+    record: WaybillRecord,
+    *,
+    history_db: HistoryDB | None,
+    existing_records: Sequence[WaybillRecord],
+    preserve_selection: bool,
+) -> None:
+    pid = ensure_record_page_id(record)
+    other_records = [r for r in existing_records if ensure_record_page_id(r) != pid]
+
+    is_dup, occ_n, dup_info, dup_kind = check_record_duplicate_detail(
+        record.tracking_no,
+        existing_table_records=other_records,
+        history_db=history_db,
+        piece_index=record.piece_index,
+        piece_total=record.piece_total,
+    )
+    record.is_duplicate = bool(is_dup)
+    record.duplicate_count = int(occ_n)
+    record.duplicate_info = dup_info if is_dup else (dup_info if record.is_multi_piece else "")
+    record.duplicate_kind = dup_kind if is_dup else DUPLICATE_KIND_NONE
+
+    # 清除旧的自动待核原因后再经统一安全策略重评
+    record.review_reasons = _strip_stale_review_reasons(record.review_reasons)
+    apply_safety_review_policy(record, preserve_manual_selection=preserve_selection)
+
+
+def _persist_page_preserving_order(
+    record: WaybillRecord,
+    history_db: HistoryDB | None,
+    *,
+    manual_overrides: dict[str, Any] | None = None,
+) -> None:
+    if history_db is None:
+        return
+    pid = ensure_record_page_id(record)
+    existing_row = history_db.get_page(pid)
+    sort_order = float(existing_row["sort_order"]) if existing_row is not None else float(record.seq or record.orig_order or 0)
+    is_active = bool(existing_row["is_active"]) if existing_row is not None else True
+    history_db.upsert_page(
+        record,
+        sort_order=sort_order,
+        is_active=is_active,
+        manual_overrides=manual_overrides,
+    )
+
+
+def _parse_single_xps_page_full(
+    xps_bytes: bytes,
+    page_index: int,
+    *,
+    source_file: str,
+    source_path: str,
+    source_job: str,
+    file_sha256: str = "",
+    enable_ocr: bool,
+    rules: Sequence[CarrierRule] | None,
+) -> WaybillRecord:
+    pages_with_parts = load_xps_pages_with_parts(xps_bytes)
+    target = None
+    for p_num, part_name, xml_bytes in pages_with_parts:
+        if p_num == page_index:
+            target = (p_num, part_name, xml_bytes)
+            break
+    if target is None:
+        raise IndexError(f"原件中不存在第 {page_index} 页（共 {len(pages_with_parts)} 页）")
+
+    p_num, part_name, xml_bytes = target
+    glyphs, pw, ph = extract_page_glyphs_and_size(xml_bytes)
+
+    if glyphs:
+        rec = parse_page(
+            glyphs,
+            source_file=source_file,
+            page_num=p_num,
+            source_path=source_path,
+            source_job=source_job,
+            page_width=pw,
+            page_height=ph,
+            rules=rules,
+        )
+        rec.parse_method = "xps-text"
+        rec.file_sha256 = file_sha256
+        rec.source_hash = file_sha256
+        # 仅在确实缺失运单号 / 快递 / 商品 / 省市时才触发图像/ROI OCR 补全，绝不往正常矢量单备注写入「未安装rapidocr」等噪声
+        missing_core = (
+            not rec.tracking_no
+            or rec.carrier in UNCONFIRMED_CARRIERS
+            or not rec.items
+            or (not rec.province and not rec.city)
+        )
+        if missing_core:
+            enrich_xps_page_with_roi_ocr(
+                xps_bytes,
+                part_name,
+                xml_bytes,
+                rec,
+                glyphs=glyphs,
+                page_width=pw,
+                page_height=ph,
+                file_sha256=file_sha256,
+                enable_ocr=enable_ocr,
+                rules=rules,
+            )
+        return rec
+
+    img_rec = fallback_parse_image_xps_page(
+        xps_bytes,
+        part_name,
+        xml_bytes,
+        source_file=source_file,
+        page_num=p_num,
+        source_path=source_path,
+        source_job=source_job,
+        file_sha256=file_sha256,
+        enable_ocr=enable_ocr,
+        rules=rules,
+    )
+    if img_rec is not None:
+        return img_rec
+
+    empty_rec = WaybillRecord(
+        source_file=source_file,
+        source_path=source_path,
+        source_job=source_job,
+        page=p_num,
+        page_index=p_num,
+        carrier="待确认",
+        remark="无文字层且未识别到条码",
+        parse_method="xps-barcode",
+    )
+    empty_rec.add_review_reason("无文字层且未识别到条码")
+    return empty_rec
+
+
+def reprocess_page(
+    record: WaybillRecord,
+    history_db: HistoryDB | None = None,
+    *,
+    existing_records: Sequence[WaybillRecord] = (),
+    enable_ocr: bool = False,
+    rules: Sequence[CarrierRule] | None = None,
+    preserve_selection: bool = False,
+) -> WaybillRecord:
+    """基于原件 (source_path, page_index) 单页补识别，原地更新并返回 record。
+
+    严格保持不可变 page_id、orig_order、seq 与 SQLite pages.sort_order 不变。
+    """
+    orig_page_id = ensure_record_page_id(record)
+    orig_order = record.orig_order
+    orig_seq = record.seq
+    orig_file_sha = record.file_sha256 or record.source_hash
+    orig_batch_state = record.batch_state
+    orig_last_batch_id = record.last_batch_id
+    orig_last_attempt_id = record.last_attempt_id
+    orig_print_status = record.print_status
+    orig_received_at = record.received_at
+    orig_history_row_id = record.history_row_id
+    orig_archived = record.is_archived_reloaded
+
+    src_fmt = (record.source_format or "XPS").upper()
+    page_idx = int(record.page_index or 0)
+    src_path = Path(record.source_path) if record.source_path else None
+
+    fresh: WaybillRecord | None = None
+    if src_fmt == "RAW":
+        from .raw_parser import parse_raw_bytes
+
+        raw_bytes = record.raw_payload
+        if not raw_bytes and src_path is not None and src_path.is_file():
+            all_raw = parse_raw_bytes(
+                read_file_shared(src_path),
+                source_file=record.source_file or src_path.name,
+                source_path=str(src_path),
+                source_job=record.source_job or src_path.stem,
+                file_sha256=orig_file_sha,
+            )
+            if 1 <= page_idx <= len(all_raw):
+                fresh = all_raw[page_idx - 1]
+        elif raw_bytes:
+            payload_with_hdr = (record.raw_init_header or b"") + raw_bytes
+            parsed_raw = parse_raw_bytes(
+                payload_with_hdr,
+                source_file=record.source_file,
+                source_path=record.source_path,
+                source_job=record.source_job,
+                file_sha256=orig_file_sha,
+            )
+            if parsed_raw:
+                fresh = parsed_raw[0]
+        if fresh is None:
+            raise ValueError("RAW 单页补识别缺少有效原始指令或原件路径")
+    else:
+        if src_path is None or not src_path.is_file():
+            raise FileNotFoundError(f"原件不存在，无法补识别: {record.source_path}")
+        if page_idx <= 0:
+            raise ValueError(f"无效页码 page_index={page_idx}")
+        data = read_file_shared(src_path)
+        try:
+            fresh = _parse_single_xps_page_full(
+                data,
+                page_idx,
+                source_file=record.source_file or src_path.name,
+                source_path=str(src_path.resolve()),
+                source_job=record.source_job or src_path.stem,
+                file_sha256=orig_file_sha,
+                enable_ocr=enable_ocr,
+                rules=rules,
+            )
+        except UnsupportedFormatError as exc:
+            raise ValueError(f"原件不是有效 XPS 文件: {exc}") from exc
+
+    # 原地回填全部解析结果字段
+    record.carrier = fresh.carrier
+    record.tracking_no = fresh.tracking_no
+    record.three_seg_code = fresh.three_seg_code
+    record.province = fresh.province
+    record.city = fresh.city
+    record.transit_hub = fresh.transit_hub
+    record.privacy_phone = fresh.privacy_phone
+    record.recipient = fresh.recipient
+    record.address = fresh.address
+    record.product_info = fresh.product_info
+    record.items = list(fresh.items)
+    record.order_remark = fresh.order_remark
+    record.sku = fresh.sku or record.sku
+    record.print_time = fresh.print_time
+    record.remark = fresh.remark
+    record.parse_method = fresh.parse_method
+    record.review_reasons = list(fresh.review_reasons)
+
+    # 严格保持不可变身份、原序与打印批次元数据
+    record.page_id = orig_page_id
+    record.file_sha256 = orig_file_sha
+    record.source_hash = orig_file_sha
+    record.orig_order = orig_order
+    record.seq = orig_seq
+    record.batch_state = orig_batch_state
+    record.last_batch_id = orig_last_batch_id
+    record.last_attempt_id = orig_last_attempt_id
+    record.print_status = orig_print_status
+    record.received_at = orig_received_at
+    record.history_row_id = orig_history_row_id
+    record.is_archived_reloaded = orig_archived
+    record.manual_verified = False
+
+    _recompute_duplicate_and_review(
+        record,
+        history_db=history_db,
+        existing_records=existing_records,
+        preserve_selection=preserve_selection,
+    )
+
+    if history_db is not None and record.history_row_id <= 0 and is_valid_tracking_no(record.tracking_no):
+        record.history_row_id = history_db.record_received(
+            tracking_no=record.tracking_no,
+            carrier=record.carrier,
+            source_file=record.source_file,
+            source_hash=record.file_sha256 or record.source_hash,
+            page_index=record.page_index,
+            page_id=record.page_id,
+            received_at=record.received_at or None,
+        )
+
+    _persist_page_preserving_order(record, history_db, manual_overrides={})
+    return record
+
+
+def apply_manual_override(
+    record: WaybillRecord,
+    overrides: Mapping[str, Any],
+    history_db: HistoryDB | None = None,
+    *,
+    existing_records: Sequence[WaybillRecord] = (),
+    preserve_selection: bool = False,
+) -> WaybillRecord:
+    """人工核正单页字段并写回 SQLite 持久化，即时重算重复校验与待核状态。
+
+    支持字段：carrier, tracking_no, three_seg_code, product_info, items, order_remark
+    （以及可选 province, city, sku）。
+    """
+    if not isinstance(overrides, Mapping):
+        raise TypeError("overrides 必须是映射类型")
+
+    unknown = [k for k in overrides if k not in SUPPORTED_OVERRIDE_FIELDS]
+    if unknown:
+        raise ValueError(f"不支持的人工核正字段: {', '.join(unknown)}")
+
+    pid = ensure_record_page_id(record)
+    persisted_ov: dict[str, Any] = {}
+
+    if "carrier" in overrides:
+        val = str(overrides["carrier"] or "").strip()
+        record.carrier = val
+        persisted_ov["carrier"] = val
+
+    if "tracking_no" in overrides:
+        val = str(overrides["tracking_no"] or "").strip()
+        record.tracking_no = val
+        persisted_ov["tracking_no"] = val
+
+    if "three_seg_code" in overrides:
+        val = str(overrides["three_seg_code"] or "").strip()
+        record.three_seg_code = val
+        persisted_ov["three_seg_code"] = val
+
+    if "province" in overrides:
+        val = str(overrides["province"] or "").strip()
+        record.province = val
+        persisted_ov["province"] = val
+
+    if "city" in overrides:
+        val = str(overrides["city"] or "").strip()
+        record.city = val
+        persisted_ov["city"] = val
+
+    if "sku" in overrides:
+        val = str(overrides["sku"] or "").strip()
+        record.sku = val
+        persisted_ov["sku"] = val
+
+    if "order_remark" in overrides:
+        val = str(overrides["order_remark"] or "").strip()
+        record.order_remark = val
+        persisted_ov["order_remark"] = val
+
+    if "items" in overrides:
+        raw_items = overrides["items"] or []
+        norm_items = [ProductItem.from_dict(it) for it in raw_items]
+        record.items = norm_items
+        persisted_ov["items"] = [it.to_dict() for it in norm_items]
+        if "product_info" not in overrides:
+            summary = "; ".join(it.text or it.name for it in norm_items if (it.text or it.name))
+            record.product_info = summary
+            persisted_ov["product_info"] = summary
+        if "sku" not in overrides:
+            skus = list(dict.fromkeys(it.sku for it in norm_items if it.sku))
+            if skus:
+                record.sku = ",".join(skus)
+                persisted_ov["sku"] = record.sku
+
+    if "product_info" in overrides:
+        val = str(overrides["product_info"] or "").strip()
+        record.product_info = val
+        persisted_ov["product_info"] = val
+        if "items" not in overrides:
+            if val:
+                parsed_items, parsed_rem = parse_product_items(
+                    [val],
+                    tracking_no=record.tracking_no,
+                    three_seg_code=record.three_seg_code,
+                )
+                record.items = parsed_items
+                persisted_ov["items"] = [it.to_dict() for it in parsed_items]
+                if parsed_rem and "order_remark" not in overrides and not record.order_remark:
+                    record.order_remark = parsed_rem
+                    persisted_ov["order_remark"] = parsed_rem
+            else:
+                record.items = []
+                persisted_ov["items"] = []
+
+    record.manual_verified = True
+    persisted_ov["manual_verified"] = True
+
+    _recompute_duplicate_and_review(
+        record,
+        history_db=history_db,
+        existing_records=existing_records,
+        preserve_selection=preserve_selection,
+    )
+
+    if history_db is not None:
+        # 保留原有 manual_overrides 中其他字段并与本次合并，同时更新 pages 整行状态
+        existing_row = history_db.get_page(pid)
+        merged_ov: dict[str, Any] = {}
+        if existing_row and existing_row.get("manual_overrides_json"):
+            import json
+
+            try:
+                merged_ov = json.loads(existing_row["manual_overrides_json"])
+            except ValueError:
+                merged_ov = {}
+        merged_ov.update(persisted_ov)
+        # 同步将重算后的状态写入覆盖层，确保重启回读完全一致
+        merged_ov["is_duplicate"] = record.is_duplicate
+        merged_ov["duplicate_count"] = record.duplicate_count
+        merged_ov["duplicate_info"] = record.duplicate_info
+        merged_ov["duplicate_kind"] = record.duplicate_kind
+        merged_ov["needs_review"] = record.needs_review
+        merged_ov["review_reasons"] = list(record.review_reasons)
+
+        _persist_page_preserving_order(record, history_db, manual_overrides=merged_ov)
+
+    return record

@@ -1,0 +1,34 @@
+{
+  "name": "规则3：商品款号/尺码正则 + SKU库位映射",
+  "description": "从 SKU 或商品信息中映射库位，并用正则提取款号与尺码（按 XS→3XL 顺序）方便按货架拣货打包。",
+  "levels": [
+    {
+      "field": "sku",
+      "descending": false,
+      "mapping_mode": "prefix",
+      "mapping": {
+        "A": "01号货架",
+        "B": "02号货架",
+        "C": "03号货架",
+        "SKU-A": "01号货架",
+        "SKU-B": "02号货架"
+      },
+      "mapping_default": "99未分区"
+    },
+    {
+      "field": "product_info",
+      "descending": false,
+      "regex": "(?:款号|货号)[:：]?\\s*([A-Z0-9-]+)"
+    },
+    {
+      "field": "product_info",
+      "descending": false,
+      "regex": "\\b(XS|S|M|L|XL|XXL|2XL|3XL)\\b",
+      "order": ["XS", "S", "M", "L", "XL", "XXL", "2XL", "3XL"]
+    },
+    {
+      "field": "carrier",
+      "descending": false
+    }
+  ]
+}

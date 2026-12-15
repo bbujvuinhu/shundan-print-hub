@@ -1,0 +1,345 @@
+{
+  "version": 2,
+  "description": "快递公司识别与版面微调规则表（可在外部直接编辑覆盖，程序启动时加载）",
+  "carriers": [
+    {
+      "name": "顺丰",
+      "tracking_patterns": [
+        "\\bSF\\d{12,15}\\b"
+      ],
+      "page_keywords": [
+        "顺丰",
+        "顺丰速运",
+        "sf-express",
+        "95338",
+        "SF Express"
+      ],
+      "strong_tracking_prefix": true,
+      "three_seg_patterns": [
+        "^\\d{3}[A-Z]?-[A-Z0-9]{2,5}(?:-[A-Z0-9]{1,5})?$",
+        "^\\d{3}\\s+[A-Z0-9]{2,5}(?:\\s+[A-Z0-9]{1,5})?$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "顺丰速运",
+        "sf-express",
+        "95338"
+      ]
+    },
+    {
+      "name": "圆通",
+      "tracking_patterns": [
+        "\\bYT\\d{13}\\b",
+        "\\bYTG\\d{12,13}\\b"
+      ],
+      "page_keywords": [
+        "圆通",
+        "圆通速递",
+        "yto.net",
+        "95554"
+      ],
+      "strong_tracking_prefix": true,
+      "three_seg_patterns": [
+        "^[A-Z0-9]{2,4}-[A-Z0-9]{2,4}-[A-Z0-9]{2,4}(?:-[A-Z0-9]{1,4})?$"
+      ],
+      "has_transit_band": false,
+      "has_stub_sort_code": true,
+      "extra_ignore_patterns": [
+        "yto\\.net",
+        "95554"
+      ]
+    },
+    {
+      "name": "极兔",
+      "tracking_patterns": [
+        "\\bJT\\d{13}\\b"
+      ],
+      "page_keywords": [
+        "极兔",
+        "极兔速递",
+        "jtexpress",
+        "956025"
+      ],
+      "strong_tracking_prefix": true,
+      "three_seg_patterns": [
+        "^[A-Z0-9]{2,4}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$",
+        "^\\d{3}\\s+[A-Z0-9-]+$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "jtexpress",
+        "956025"
+      ]
+    },
+    {
+      "name": "京东",
+      "tracking_patterns": [
+        "\\bJD[A-Z0-9]{10,16}\\b"
+      ],
+      "page_keywords": [
+        "京东",
+        "京东物流",
+        "京东快递",
+        "jdl.com",
+        "jdwl.com",
+        "950616"
+      ],
+      "strong_tracking_prefix": true,
+      "three_seg_patterns": [
+        "^\\d{3}-[A-Z0-9]{2,6}-[A-Z0-9]{1,6}$",
+        "^[A-Z0-9]{2,4}\\s+\\d{2,4}-[A-Z0-9]{2,5}$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "jdl\\.com",
+        "jdwl\\.com",
+        "950616"
+      ]
+    },
+    {
+      "name": "德邦",
+      "tracking_patterns": [
+        "\\bDPK\\d{10,14}\\b",
+        "\\bDPK[A-Z0-9]{10,14}\\b",
+        "\\bDPL\\d{12}\\b"
+      ],
+      "page_keywords": [
+        "德邦",
+        "德邦快递",
+        "deppon.com",
+        "95353"
+      ],
+      "strong_tracking_prefix": true,
+      "three_seg_patterns": [
+        "^[A-Z0-9]{2,5}-[A-Z0-9]{2,5}(?:-[A-Z0-9]{1,5})?$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "deppon\\.com",
+        "95353"
+      ]
+    },
+    {
+      "name": "菜鸟速递/丹鸟",
+      "tracking_patterns": [
+        "\\b(?:CN|DN)\\d{12,14}\\b",
+        "\\bCN[A-Z0-9]{12,15}\\b",
+        "\\b61\\d{13}\\b"
+      ],
+      "page_keywords": [
+        "菜鸟速递",
+        "丹鸟",
+        "cainiao",
+        "danniao",
+        "400-178-7878",
+        "9519666"
+      ],
+      "strong_tracking_prefix": false,
+      "strong_prefix_patterns": [
+        "\\b(?:CN|DN)[A-Z0-9]{12,15}\\b"
+      ],
+      "three_seg_patterns": [
+        "^[A-Z0-9]{2,4}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "cainiao",
+        "danniao",
+        "9519666"
+      ]
+    },
+    {
+      "name": "中通",
+      "tracking_patterns": [
+        "\\b(?:73|75|78|79)\\d{12}\\b",
+        "\\b(?:73|75|78|79)\\d{10}\\b"
+      ],
+      "page_keywords": [
+        "www.zto.com",
+        "zto.com",
+        "中通",
+        "中通快递",
+        "95311"
+      ],
+      "strong_tracking_prefix": false,
+      "three_seg_patterns": [
+        "^\\d{3}-\\s*[A-Z0-9]+(?:\\s+[A-Z0-9\\[\\]]+)+$",
+        "^\\d{3}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "本次服务使用中通官网",
+        "www\\.zto\\.com",
+        "95311",
+        "公示的快递服务",
+        "协议条款",
+        "您对此单的签收代表",
+        "您已收到快件",
+        "包装完好无损"
+      ]
+    },
+    {
+      "name": "韵达",
+      "tracking_patterns": [
+        "\\b(?:31|38|39|43|46|47)\\d{11,13}\\b"
+      ],
+      "page_keywords": [
+        "韵达",
+        "韵达快递",
+        "yundaex.com",
+        "95546"
+      ],
+      "strong_tracking_prefix": false,
+      "three_seg_patterns": [
+        "^\\d{3}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$",
+        "^\\d{3}\\s+\\d{2,4}\\s+[A-Z0-9-]+$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "yundaex\\.com",
+        "95546"
+      ]
+    },
+    {
+      "name": "申通",
+      "tracking_patterns": [
+        "\\b77\\d{13}\\b",
+        "\\b(?:26|33|36|55|66|88)\\d{10,11}\\b"
+      ],
+      "page_keywords": [
+        "申通",
+        "申通快递",
+        "sto.cn",
+        "www.sto.cn",
+        "95543"
+      ],
+      "strong_tracking_prefix": false,
+      "three_seg_patterns": [
+        "^\\d{3}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$",
+        "^[A-Z0-9]{3}\\s+[A-Z0-9]{2,5}\\s+[A-Z0-9]{2,5}$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "sto\\.cn",
+        "95543"
+      ]
+    },
+    {
+      "name": "邮政/EMS",
+      "tracking_patterns": [
+        "\\bE[A-Z]\\d{9}[A-Z]{2}\\b",
+        "\\b[A-Z]{2}\\d{9}(?:CN|CS)\\b",
+        "\\b(?:98|97|96|99|11|12)\\d{11}\\b"
+      ],
+      "page_keywords": [
+        "邮政",
+        "中国邮政",
+        "EMS",
+        "ems.com.cn",
+        "11183",
+        "11185"
+      ],
+      "strong_tracking_prefix": false,
+      "strong_prefix_patterns": [
+        "\\bE[A-Z]\\d{9}[A-Z]{2}\\b",
+        "\\b[A-Z]{2}\\d{9}(?:CN|CS)\\b"
+      ],
+      "three_seg_patterns": [
+        "^\\d{3}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$",
+        "^\\d{3}\\s+\\d{3}\\s+\\d{2,4}$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "ems\\.com\\.cn",
+        "11183",
+        "11185"
+      ]
+    },
+    {
+      "name": "百世",
+      "tracking_patterns": [
+        "\\bBS\\d{12,14}\\b",
+        "\\b(?:50|51|55|70|71)\\d{11,13}\\b"
+      ],
+      "page_keywords": [
+        "百世",
+        "百世快递",
+        "800bestex",
+        "best-inc",
+        "95320"
+      ],
+      "strong_tracking_prefix": false,
+      "strong_prefix_patterns": [
+        "\\bBS\\d{12,14}\\b"
+      ],
+      "three_seg_patterns": [
+        "^\\d{3}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "800bestex",
+        "best-inc",
+        "95320"
+      ]
+    },
+    {
+      "name": "丰网",
+      "tracking_patterns": [
+        "\\bFW\\d{12,14}\\b",
+        "\\b(?:66|68)\\d{11,13}\\b"
+      ],
+      "page_keywords": [
+        "丰网",
+        "丰网速运",
+        "fengwang",
+        "400-889-5543"
+      ],
+      "strong_tracking_prefix": false,
+      "strong_prefix_patterns": [
+        "\\bFW\\d{12,14}\\b"
+      ],
+      "three_seg_patterns": [
+        "^\\d{3}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "fengwang",
+        "400-889-5543"
+      ]
+    },
+    {
+      "name": "众邮",
+      "tracking_patterns": [
+        "\\bZY\\d{12,14}\\b",
+        "\\bJYM\\d{12,14}\\b"
+      ],
+      "page_keywords": [
+        "众邮",
+        "众邮快递",
+        "zhongyou",
+        "400-820-9555"
+      ],
+      "strong_tracking_prefix": true,
+      "three_seg_patterns": [
+        "^\\d{3}-[A-Z0-9]{2,5}-[A-Z0-9]{1,5}$"
+      ],
+      "has_transit_band": true,
+      "has_stub_sort_code": false,
+      "extra_ignore_patterns": [
+        "zhongyou",
+        "400-820-9555"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+[
+  {
+    "name": "快递公司 → 三段码",
+    "levels": [
+      {
+        "field": "carrier",
+        "descending": false
+      },
+      {
+        "field": "three_seg_code",
+        "descending": false
+      },
+      {
+        "field": "orig_order",
+        "descending": false
+      }
+    ]
+  },
+  {
+    "name": "省份 → 城市 → 三段码",
+    "levels": [
+      {
+        "field": "province",
+        "descending": false
+      },
+      {
+        "field": "city",
+        "descending": false
+      },
+      {
+        "field": "three_seg_code",
+        "descending": false
+      }
+    ]
+  },
+  {
+    "name": "商品信息 → 快递公司",
+    "levels": [
+      {
+        "field": "product_info",
+        "descending": false
+      },
+      {
+        "field": "carrier",
+        "descending": false
+      },
+      {
+        "field": "orig_order",
+        "descending": false
+      }
+    ]
+  },
+  {
+    "name": "恢复原顺序",
+    "levels": [
+      {
+        "field": "orig_order",
+        "descending": false
+      }
+    ]
+  }
+]

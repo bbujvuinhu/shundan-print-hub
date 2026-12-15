@@ -1,0 +1,30 @@
+{
+  "name": "规则2：华南/华东省份优先 → 城市 → 三段码",
+  "description": "按自定义省份优先级（广东/浙江/江苏/上海/北京优先）排序，再按城市与三段码自然升序排列。",
+  "levels": [
+    {
+      "field": "province",
+      "descending": false,
+      "order": [
+        "广东省",
+        "浙江省",
+        "江苏省",
+        "上海市",
+        "北京市",
+        "福建省",
+        "广西壮族自治区",
+        "湖南省",
+        "四川省",
+        "山东省"
+      ]
+    },
+    {
+      "field": "city",
+      "descending": false
+    },
+    {
+      "field": "three_seg_code",
+      "descending": false
+    }
+  ]
+}
