@@ -441,7 +441,8 @@ class TestMixedSegmentsPrintTicketAndSampleExport(unittest.TestCase):
             with zipfile.ZipFile(zip_path, "r") as zf:
                 names = zf.namelist()
                 self.assertIn("manifest.json", names)
-                self.assertTrue(any(n.startswith("originals/") for n in names))
+                self.assertEqual(set(names), {"pages/001.xps", "pages/002.tspl", "manifest.json"})
+                self.assertEqual(zf.read("pages/002.tspl"), recs_tspl[0].raw_payload)
                 self.assertTrue(any(n.startswith("pages/") for n in names))
                 manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
                 self.assertEqual(manifest["count"], 2)

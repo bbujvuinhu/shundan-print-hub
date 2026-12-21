@@ -45,7 +45,7 @@ class ToastOverlay(QFrame):
         self.setGraphicsEffect(self._opacity)
 
         self._fade_anim = QPropertyAnimation(self._opacity, b"opacity", self)
-        self._fade_anim.setDuration(260)
+        self._fade_anim.setDuration(145)
         self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._fade_anim.finished.connect(self._on_anim_finished)
 
@@ -54,6 +54,7 @@ class ToastOverlay(QFrame):
         self._hide_timer.timeout.connect(self._start_fade_out)
 
         self._fading_out = False
+        self.motion_enabled = True
         self.hide()
 
         parent.installEventFilter(self)
@@ -112,6 +113,9 @@ class ToastOverlay(QFrame):
 
     def _start_fade_out(self) -> None:
         if not self.isVisible():
+            return
+        if not self.motion_enabled:
+            self.dismiss()
             return
         self._fading_out = True
         self._fade_anim.stop()

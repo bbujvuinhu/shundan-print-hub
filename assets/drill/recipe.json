@@ -1,0 +1,37 @@
+{
+  "kind": "shundan.roi/1",
+  "layout": "6603e5d355eee486c87e",
+  "size": [
+    287,
+    491
+  ],
+  "anchors": [
+    [
+      "寄件",
+      5
+    ],
+    [
+      "批次",
+      4
+    ],
+    [
+      "运单",
+      2
+    ]
+  ],
+  "version": 1,
+  "origin": "本地",
+  "trial": true,
+  "fallback": "local-review",
+  "pipeline": {
+    "top": 565,
+    "bottom": 683,
+    "rules": [
+      1,
+      2
+    ],
+    "order": "yx",
+    "preprocess": "compact"
+  },
+  "digest": "425955689952cf60722b823efc1f2bad45017afd978d5918c564e2951da79b07"
+}

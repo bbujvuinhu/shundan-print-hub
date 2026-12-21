@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import pytest
 import zipfile
 from pathlib import Path
 
@@ -902,6 +903,7 @@ class TestPersistentWpfPreviewWorker(unittest.TestCase):
                 self.assertFalse(_is_win_pid_alive(restarted_pid), f"重启子进程 PID={restarted_pid} 仍有残留")
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestAsyncJobManagerQtLoop(unittest.TestCase):
     def test_async_import_reprocess_print_export_preview_and_stale_generation_drop(self) -> None:
         from PySide6.QtCore import QCoreApplication

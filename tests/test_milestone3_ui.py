@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+import pytest
 from pathlib import Path
 from unittest import mock
 
@@ -167,18 +168,18 @@ class TestMilestone3FlagshipUI(unittest.TestCase):
         return win
 
     # ------------------------------------------------------------------
-    # 1. 主窗口实例化、图标、4 侧栏切换与 1024×640 / 1440×900 视口布局验收
+    # 1. 主窗口实例化、图标、侧栏切换与 1024×640 / 1440×900 视口布局验收
     # ------------------------------------------------------------------
     def test_01_window_instantiation_icon_pages_and_viewports(self) -> None:
         win = self._create_window()
         try:
             self.assertFalse(win.windowIcon().isNull(), "主窗口应正确加载专属图标 shundan_icon")
-            self.assertEqual(win.page_stack.count(), 4)
+            self.assertEqual(win.page_stack.count(), 6)
             self.assertEqual(win.table_model.columnCount(), len(TABLE_COLUMNS))
-            self.assertEqual(len(TABLE_COLUMNS), 9)
+            self.assertEqual(len(TABLE_COLUMNS), 10)
+            self.assertIn("AI 状态", TABLE_COLUMNS)
 
-            # 切换全部 4 个侧栏页面无报错
-            for page_idx in (0, 1, 2, 3, 0):
+            for page_idx in (0, 1, 2, 3, 4, 5, 0):
                 win.switch_page(page_idx)
                 self.app.processEvents()
                 self.assertEqual(win.page_stack.currentIndex(), page_idx)
@@ -424,6 +425,7 @@ class TestMilestone3FlagshipUI(unittest.TestCase):
     # ------------------------------------------------------------------
     # 6. 启动存在 unknown 批次恢复检测 + 人工核对出纸/未出纸同步数据库与界面
     # ------------------------------------------------------------------
+    @pytest.mark.usefixtures("formal_session")
     def test_06_startup_unknown_recovery_and_reconcile_sync(self) -> None:
         # 预先写入数据库模拟上次打印进程在 submitting 状态崩溃
         db_path = self.base_dir / "data" / "history.sqlite"
@@ -511,6 +513,9 @@ class TestMilestone3FlagshipUI(unittest.TestCase):
             self.assertIn("SF6000000000123456", joined_table)
 
             # 2. 右侧核验抽屉默认文本绝不包含明文姓名、手机号、街道门牌，且原单高清图处于遮罩态
+            self.assertTrue(win.detail_drawer.isHidden())
+            win.btn_toggle_drawer.click()
+            self.app.processEvents()
             drawer_text = win.detail_drawer.collect_visible_text()
             self.assertNotIn(secret_name, drawer_text)
             self.assertNotIn(secret_phone, drawer_text)

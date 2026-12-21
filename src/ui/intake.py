@@ -1,0 +1,238 @@
+"""聚合现有网关信号，串行提交一小组原件。解析、查重、关联、持久化都在原任务池。"""
+from collections import deque
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QTimer, Signal
+
+from .. import runtime
+from ..incoming import Arrival, replay
+from ..paths import get_resource_path
+
+
+class Intake(QObject):
+    changed = Signal()
+
+    def __init__(self, host):
+        super().__init__(host)
+        self.host = host
+        self.folder = host.dirs["inbox"]
+        self.queue = deque()
+        self.timer = QTimer(self, singleShot=True)
+        self.timer.timeout.connect(self.pump)
+        self.job = self.scan = self.raw = self.link = ""
+        self.relink = False
+        self.relink_timer = QTimer(self,singleShot=True)
+        self.relink_timer.timeout.connect(self.associate)
+        self.active = []
+        self.waiting = 0
+        self.last = self.error = ""
+        self.count = 0
+        self.bursts = 0
+        self.drilling = False
+        self.advanced = QTimer(self, singleShot=True)
+        self.advanced.timeout.connect(self.refresh_advanced)
+        host.async_jobs.job_failed.connect(self.failed)
+        host.async_jobs.job_finished.connect(self.completed)
+        missing = [r for r in host.records if r.source_format=="RAW" and not r.raw_payload]
+        if missing:
+            from ..incoming import read_raw
+            self.raw = host.async_jobs.submit_dispatch(lambda: read_raw(missing))
+        if runtime.formal():
+            self.scan = host.async_jobs.submit_dispatch(lambda: replay(self.folder, host.shipping))
+
+    @property
+    def busy(self):
+        return bool(self.job or self.queue or self.scan or self.waiting or self.raw)
+
+    def refresh_advanced(self):
+        w = self.host.dispatch_window
+        if w and w.isVisible() and not w.flow.job:
+            w.refresh()
+        elif not self.host.on_home():
+            self.host.refresh_goods_review()
+
+    def push(self, event):
+        self.queue.append(event)
+        if not self.job and not self.timer.isActive():
+            self.timer.start(40)
+            self.changed.emit()
+
+    def pump(self):
+        if self.job or not self.queue:
+            return
+        group = [self.queue.popleft()]
+        limit = 4 if not self.count else 32
+        while self.queue and len(group) < limit and self.queue[0].channel == group[0].channel:
+            group.append(self.queue.popleft())
+        w = self.host
+        self.active = group
+        self.job = w.async_jobs.submit_import(
+            [], history_db=w.history_db, existing_records=w.records,
+            active_session_hashes=w._active_session_hashes,
+            enable_ocr=w.print_settings_store.ocr_enabled, defer_ocr=True,
+            capture_channel=group[0].channel, arrivals=group, inbox=self.folder,
+            reconcile=w.shipping.reconcile)
+
+    def associate(self):
+        if self.link:
+            self.relink=True
+            return
+        self.relink=False
+        desk=self.host.shipping
+        def run():
+            with desk.db.batch_transaction() as con:
+                if con.execute("SELECT 1 FROM dispatch_input WHERE disabled=0 LIMIT 1").fetchone():
+                    return desk.reconcile(desk.db.load_active_pages())
+            return []
+        self.link=self.host.async_jobs.submit_dispatch(run)
+
+    def completed(self, ident, kind, result):
+        if ident == self.raw:
+            self.raw=""
+            for pid,payload,header in result:
+                r=self.host.table_model.get_record(pid)
+                if r:
+                    if payload:
+                        r.raw_payload,r.raw_init_header=payload,header
+                    else:
+                        r.add_review_reason("原始指令缺失或文件已更换，请核对原件")
+                    self.host.table_model.update_record_in_place(r)
+        elif ident == self.link:
+            self.link=""
+            for r in result:
+                cur=self.host.table_model.get_record(r.page_id)
+                if cur and self.host.table_model.accept_update(r):
+                    r.selected=cur.selected and not r.needs_review
+                    r.raw_payload,r.raw_init_header=cur.raw_payload,cur.raw_init_header
+                    self.host.table_model.update_record_in_place(r)
+            if self.relink:
+                self.relink_timer.start(80)
+        elif kind=="ocr_backfill" and result.get("updated"):
+            self.relink_timer.start(120)
+        elif ident == self.scan:
+            self.scan = ""
+            for event in result:
+                self.push(event)
+            self.changed.emit()
+        elif ident == self.job:
+            self.bursts += 1
+            self.job = ""
+            if result.get("cancelled"):
+                self.error = "已暂停解析，原件保留在收件箱"
+            elif result.get("errors"):
+                self.error = "收单异常，原件已保留。"+result["errors"][0]
+            else:
+                n = len(result["records"])
+                self.count += n
+                if n:
+                    self.host._received_job_count += len(result["loaded_files"])
+                    self.last = f'{self.active[0].channel}  ·  新到 {n} 张'
+                    self.advanced.start(180)
+                if result["archived"]:
+                    self.last = "收到已打印原件，补打请到发货簿核对"
+                elif result["skipped_files"] and not n:
+                    self.last = "相同原件已收录，未重复计数"
+            for event in result.get("retry", []):
+                self.waiting += 1
+                QTimer.singleShot(150 * 2**(event.retry-1), self, lambda e=event: self.retry(e))
+            self.active = []
+            if self.queue:
+                self.timer.start(10)
+            self.changed.emit()
+
+    def retry(self, event):
+        self.waiting -= 1
+        self.push(event)
+
+    def failed(self, ident, kind, reason):
+        if ident in (self.raw, self.link):
+            if ident==self.raw:
+                self.raw=""
+            else:
+                self.link=""
+            self.error="恢复原件或关联订单失败，请核对。"+reason
+            self.changed.emit()
+        elif ident in (self.job, self.scan):
+            if ident == self.scan:
+                self.scan = ""
+            else:
+                self.job = ""
+                self.active = []
+            self.error = "收单失败，原件保留，重启后补收。"+reason
+            self.timer.start(40)
+            self.changed.emit()
+
+    def add_sample(self,variant=False):
+        if runtime.formal() or self.busy or self.drilling:
+            return
+        from ..incoming import extra_sample
+        try:
+            dest=extra_sample(self.folder,get_resource_path("assets/drill/6.xps" if variant else "assets/drill/5.xps"))
+            self.push(Arrival(dest,"合成追加","演练收单"))
+        except (ValueError,OSError) as exc:
+            self.error=f"演练追加失败，{exc}"
+            self.changed.emit()
+
+    def practice(self):
+        if runtime.formal() or self.busy or self.drilling or self.host.records:
+            return
+        try:
+            events=[]
+            for idx in (8,9,4):
+                data=get_resource_path(f"assets/drill/{idx}.xps").read_bytes()
+                dest=runtime.local(self.folder / f"连续核对-{idx}.xps")
+                if not dest.exists():
+                    with dest.open("xb") as f:
+                        f.write(data)
+                if dest.read_bytes()!=data:
+                    raise ValueError("合成练习文件发生变化")
+                events.append(Arrival(dest,f"合成演练 核对{idx}","演练收单"))
+            for event in events:
+                self.push(event)
+        except (ValueError,OSError) as exc:
+            self.error=f"演练读取失败，{exc}"
+            self.changed.emit()
+
+    def drill(self, index=1,merged=False):
+        if runtime.formal():
+            return
+        # 固定练习件以内容哈希去重，正式入口不会接收试用库的文件。
+        try:
+            key=() if not merged else (7,4,5)
+            index_name=key[index-1] if key else index
+            src = get_resource_path(f"assets/drill/{index_name}.xps")
+            dest = runtime.local(self.folder / f"演练-{index_name}.xps")
+            if not dest.exists():
+                dest.write_bytes(src.read_bytes())
+            elif dest.read_bytes() != src.read_bytes():
+                raise ValueError("演练文件已变化，请使用新的试用目录")
+            self.push(Arrival(dest, f"合成演练 {index}", "演练收单"))
+            self.drilling = index < 3
+            if self.drilling:
+                QTimer.singleShot(900 if index == 1 else 1400, self, lambda: self.drill(index+1,merged))
+        except (OSError, ValueError) as exc:
+            self.drilling = False
+            self.error = f"演练读取失败，{exc}"
+        self.changed.emit()
+
+
+def source_status(host):
+    """区分当前进程监听、系统队列配置、已完成的真实入库。"""
+    feed = host.intake
+    if not runtime.formal():
+        return ("安全试用  ·  " + ("演练收单中" if feed.drilling else "未接入正式收单"), False)
+    receiver = host._tcp_receiver
+    status = host._last_virtual_status
+    if not receiver or not receiver.is_listening or receiver.listen_error:
+        return "正式  ·  收单暂停，请检查设备", False
+    if not status:
+        return "正式  ·  正在核对接收通道", False
+    if not status.installed:
+        return "正式  ·  虚拟打印机待配置", False
+    if status.state == "legacy_nul" and host._harvester_thread and host._harvester_thread.is_alive():
+        return "正式  ·  旧版队列补收中", True
+    if (status.state != "tcp_ready" or not status.installed or not status.driver_ok
+            or status.listener_alive is not True or not status.tcp_port_ok or status.listener_error
+            or receiver.bound_port != status.tcp_port or receiver.tcp_host != status.tcp_host):
+        return "正式  ·  通道失联，请检查设备", False
+    return f"正式  ·  TCP {receiver.bound_port} 收单中", True

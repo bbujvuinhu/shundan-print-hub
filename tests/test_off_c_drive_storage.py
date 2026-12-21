@@ -7,6 +7,8 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from src import runtime
+import pytest
 from pathlib import Path
 from unittest import mock
 
@@ -152,6 +154,19 @@ class TestCustomStorageRootAndMigration(unittest.TestCase):
 
         shutil.rmtree(self._root, ignore_errors=True)
 
+    def test_isolated_smoke_does_not_fall_back_to_the_installed_storage_config(self) -> None:
+        isolated_root = self._root / "smoke_data"
+        with (
+            mock.patch.dict(os.environ, {"SHUNDAN_ISOLATED_SMOKE_TEST": "1"}),
+            mock.patch("src.paths.load_storage_root") as load_storage,
+        ):
+            os.environ.pop("JUHE_BASE_DIR", None)
+            with self.assertRaisesRegex(ValueError, "JUHE_BASE_DIR"):
+                get_base_dir()
+            os.environ["JUHE_BASE_DIR"] = str(isolated_root)
+            self.assertEqual(get_base_dir(), isolated_root.resolve())
+            load_storage.assert_not_called()
+
     def test_storage_root_persistence_resolution_and_default_fallback(self) -> None:
         app_dir = self._root / "app_home"
         custom_dir = self._root / "custom_drive_data"
@@ -160,23 +175,23 @@ class TestCustomStorageRootAndMigration(unittest.TestCase):
         # 默认为空，指向 app_dir
         self.assertEqual(load_storage_root(app_dir), "")
         os.environ.pop("JUHE_BASE_DIR", None)
-        with mock.patch("src.paths.get_app_dir", return_value=app_dir):
-            self.assertEqual(get_base_dir(), app_dir.resolve())
+        with mock.patch("src.paths.get_app_dir", return_value=app_dir), mock.patch.dict(os.environ, {"SHUNDAN_ISOLATED_SMOKE_TEST": "0"}):
+            self.assertEqual(get_base_dir(), app_dir.resolve() / runtime.TRIAL)
 
-            # 持久化自定义路径后，get_base_dir() 解析至 custom_dir
+            # 旧配置仍可读取，但普通启动只使用试用目录
             cfg_file = save_storage_root(custom_dir, app_dir=app_dir)
             self.assertEqual(cfg_file, get_storage_config_path(app_dir))
             self.assertEqual(Path(load_storage_root(app_dir)).resolve(), custom_dir.resolve())
-            self.assertEqual(get_base_dir(), custom_dir.resolve())
+            self.assertEqual(get_base_dir(), app_dir.resolve() / runtime.TRIAL)
 
-            # 若配置的路径被设为不可用（例如不存在盘符 Z:），安全回退 app_dir
+            # 若配置的路径被设为不可用（例如不存在盘符 Z:），仍留在试用目录
             cfg_file.write_text('{"storage_root": "Q:\\\\non_existent_shundan_drive_999"}', encoding="utf-8")
-            self.assertEqual(get_base_dir(), app_dir.resolve())
+            self.assertEqual(get_base_dir(), app_dir.resolve() / runtime.TRIAL)
 
             # 恢复默认（传入空或 app_dir）后清空 storage_root
             save_storage_root("", app_dir=app_dir)
             self.assertEqual(load_storage_root(app_dir), "")
-            self.assertEqual(get_base_dir(), app_dir.resolve())
+            self.assertEqual(get_base_dir(), app_dir.resolve() / runtime.TRIAL)
 
     def test_validate_storage_dir_c_drive_detection_and_disk_info(self) -> None:
         ok_dir = self._root / "writable_target"
@@ -239,6 +254,7 @@ class TestCustomStorageRootAndMigration(unittest.TestCase):
             conn.close()
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestSettingsUiStorageCardAndExportsDir(unittest.TestCase):
     def setUp(self) -> None:
         self._app = _ensure_qapp()

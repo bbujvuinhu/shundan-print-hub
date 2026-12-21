@@ -98,6 +98,8 @@ class BatchPrintConfirmDialog(QDialog):
         print_settings: PrinterPrintSettings,
         *,
         hidden_selected_count: int = 0,
+        shipping_review: set[str] | None = None,
+        live: str = "",
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -105,6 +107,7 @@ class BatchPrintConfirmDialog(QDialog):
         self.resize(760, 620)
         self.setModal(True)
 
+        self.live = live
         self._locked_records: list[WaybillRecord] = list(selected_visible_records)
         self._printer_name = printer_name
         self._print_settings = print_settings
@@ -113,6 +116,7 @@ class BatchPrintConfirmDialog(QDialog):
         self._safe_recs, self._dup_recs, self._review_recs, self._unknown_recs = _classify_batch_anomalies(
             self._locked_records
         )
+        self._shipping_ids = set(shipping_review or ())
         self._dup_ids = {ensure_record_page_id(r) for r in self._dup_recs}
         self._review_ids = {ensure_record_page_id(r) for r in self._review_recs}
         self._unknown_ids = {ensure_record_page_id(r) for r in self._unknown_recs}
@@ -183,10 +187,14 @@ class BatchPrintConfirmDialog(QDialog):
         self.chk_skip_review.setChecked(True)
         self.chk_skip_unknown = QCheckBox(f"跳过「中断未知态」（{len(self._unknown_recs)} 张，请先核对热敏纸卷）")
         self.chk_skip_unknown.setChecked(True)
+        self.chk_skip_shipping = QCheckBox(
+            f"跳过商品待核、未入批或已登记打印的面单（{len(self._shipping_ids)} 张）"
+        )
+        self.chk_skip_shipping.setChecked(True)
         self.chk_authorize_risk = QCheckBox("我已人工核实上述未跳过的异常面单，明确授权放行打印")
         self.chk_authorize_risk.setChecked(False)
 
-        has_any_anomaly = bool(self._dup_recs or self._review_recs or self._unknown_recs)
+        has_any_anomaly = bool(self._dup_recs or self._review_recs or self._unknown_recs or self._shipping_ids)
         self.anomaly_box = QFrame()
         self.anomaly_box.setObjectName("AnomalyCard")
         self.anomaly_box.setStyleSheet(
@@ -202,6 +210,11 @@ class BatchPrintConfirmDialog(QDialog):
         )
         ab_lay.addWidget(lbl_ab_t)
 
+        if self._shipping_ids:
+            ab_lay.addWidget(self.chk_skip_shipping)
+            hint = QLabel("仅需打印面单时，可取消此项并勾选人工授权。打印不会确认发货。")
+            hint.setWordWrap(True)
+            ab_lay.addWidget(hint)
         if self._dup_recs:
             ab_lay.addWidget(self._make_risk_row(self.chk_skip_duplicates, self._dup_recs))
         if self._review_recs:
@@ -217,34 +230,59 @@ class BatchPrintConfirmDialog(QDialog):
         if not has_any_anomaly:
             self.anomaly_box.hide()
         root.addWidget(self.anomaly_box)
-
+        if live:
+            self.resize(min(980,self.parent().width()-56), min(570, max(440,min(self.parent().height()-36,self.screen().availableGeometry().height()-66))))
+            self.setStyleSheet("QDialog{background:#FAFCFD;} QPushButton[variant=primary]{background:#006958;color:white;} QPushButton[variant=primary]:disabled{background:#72868D;}")
+            root.setSpacing(8)
+            self.setWindowTitle("核对面单顺序  ·  "+live)
+            if self._shipping_ids and not (self._dup_recs or self._review_recs or self._unknown_recs):
+                # 纯面单模式只允许受保护首页筛过的同批页。勾选前仍为零放行。
+                lbl_ab_t.setText("原批次用于排单。未进发货批次或商品待核的面单需授权，不登记发货。")
+                hint.hide()
+                self.chk_skip_shipping.hide()
+                self.chk_skip_shipping.setChecked(False)
+                self.chk_authorize_risk.setText(
+                    f"共 {len(self._locked_records)} 张，其中 {len(self._shipping_ids)} 张需另行核对。已核实，授权仅打印面单")
+                self.anomaly_box.setStyleSheet("QFrame#AnomalyCard{background:#fff7e9;border:1px solid #f0d9a7;border-radius:8px}")
+                for text in (lbl_ab_t,self.chk_authorize_risk):
+                    text.setStyleSheet("color:#824716;font-weight:600;background:transparent;border:none")
+                self.chk_authorize_risk.setStyleSheet("QCheckBox{color:#824716;font-weight:600;} QCheckBox::indicator{width:15px;height:15px;border:1px solid #986231;background:white;border-radius:3px;} QCheckBox::indicator:checked{background:#067f72;border:2px solid #045550;}")
         for cb in (
             self.chk_skip_duplicates,
             self.chk_skip_review,
             self.chk_skip_unknown,
+            self.chk_skip_shipping,
             self.chk_authorize_risk,
         ):
             cb.toggled.connect(self._refresh_preview_and_buttons)
 
         # 锁定顺序前 8 条预览表
         lbl_prev = QLabel("锁定打印顺序预览（前 8 条，严格按此屏幕顺序出纸）")
+        if live:
+            from .. import manifest
+            facts=manifest.plan(self._locked_records,print_settings)
+            preview=manifest.summarize(facts)
+            lbl_prev.setText(f"{live}　 {facts['bills']} 单 / {len(facts['pages'])} 页 × {print_settings.copies} 份"
+                             f"　 分店统计 {len(preview['groups'])} 项　{preview['units']} 件　 未选入 {len(facts['other'])} 页　 范围外 {facts['hidden']} 页")
         lbl_prev.setProperty("role", "section-title")
         root.addWidget(lbl_prev)
 
         self.preview_table = QTableWidget(0, 5)
-        self.preview_table.setHorizontalHeaderLabels(["序", "快递", "运单号", "三段码", "状态"])
+        self.preview_table.setHorizontalHeaderLabels(["序", "店铺 / 原批", "运单号", "来源", "商品和件数"] if live else
+                                                      ["序", "快递", "运单号", "三段码", "状态"])
         self.preview_table.verticalHeader().setVisible(False)
         self.preview_table.verticalHeader().setDefaultSectionSize(34)
-        self.preview_table.setMinimumHeight(185)
+        self.preview_table.setMinimumHeight(105 if live else 185)
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.preview_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self.preview_table.setShowGrid(False)
-        self.preview_table.setItemDelegateForColumn(4, StatusPillDelegate(self.preview_table))
+        if not live:
+            self.preview_table.setItemDelegateForColumn(4, StatusPillDelegate(self.preview_table))
         self.preview_table.setColumnWidth(0, 48)
-        self.preview_table.setColumnWidth(1, 82)
+        self.preview_table.setColumnWidth(1, 154 if live else 82)
         self.preview_table.setColumnWidth(2, 200)
-        self.preview_table.setColumnWidth(3, 128)
+        self.preview_table.setColumnWidth(3, 182 if live else 128)
         self.preview_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         root.addWidget(self.preview_table, stretch=1)
 
@@ -281,10 +319,12 @@ class BatchPrintConfirmDialog(QDialog):
         lay.addWidget(checkbox)
         samples = [
             f"{r.carrier or '待确认'} {r.tracking_no or '缺单号'}"
+            + (f" · {r.shop_name} · 同号原批 {r._print_source}" if getattr(r,"_print_source","") else "")
             for r in recs[:4]
         ]
         suffix = f" 等共 {len(recs)} 张" if len(recs) > 4 else ""
         lbl = QLabel("涉及：" + "、".join(samples) + suffix)
+        lbl.setWordWrap(True)
         lbl.setContentsMargins(24, 0, 0, 0)
         lbl.setStyleSheet(
             f"font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;"
@@ -295,7 +335,8 @@ class BatchPrintConfirmDialog(QDialog):
 
     def _has_unskipped_anomaly(self) -> bool:
         return bool(
-            (self._dup_recs and not self.chk_skip_duplicates.isChecked())
+            (self._shipping_ids and not self.chk_skip_shipping.isChecked())
+            or (self._dup_recs and not self.chk_skip_duplicates.isChecked())
             or (self._review_recs and not self.chk_skip_review.isChecked())
             or (self._unknown_recs and not self.chk_skip_unknown.isChecked())
         )
@@ -313,6 +354,8 @@ class BatchPrintConfirmDialog(QDialog):
         out: list[WaybillRecord] = []
         for rec in self._locked_records:
             pid = ensure_record_page_id(rec)
+            if pid in self._shipping_ids and (self.chk_skip_shipping.isChecked() or not allow_risk):
+                continue
             if pid in self._dup_ids and skip_dup:
                 continue
             if pid in self._review_ids and skip_rev:
@@ -345,7 +388,10 @@ class BatchPrintConfirmDialog(QDialog):
             f"本次实际放行：{len(confirmed)} 张   |   已安全跳过异常：{skipped_cnt} 张"
         )
 
-        preview_slice = confirmed[:8]
+        if self.live and self.preview_table.rowCount():
+            self._set_confirm_state(confirmed, needs_auth)
+            return
+        preview_slice = self._locked_records if self.live else confirmed
         self.preview_table.setRowCount(len(preview_slice))
         mono = get_mono_font(12)
         for row_i, rec in enumerate(preview_slice):
@@ -358,14 +404,40 @@ class BatchPrintConfirmDialog(QDialog):
             it2.setFont(mono)
             it3 = QTableWidgetItem(rec.three_seg_code or "—")
             it3.setFont(mono)
+            if not self.live and rec.page_id in self._dup_ids:
+                st_text="授权补打" if rec.last_attempt_id else "授权重复"
             it4 = QTableWidgetItem(st_text)
             it4.setData(Qt.ItemDataRole.UserRole, st_key)
+            if self.live:
+                line=rec._preview_line
+                from ..manifest import shop,describe
+                it1.setText((shop(line) or "未注")+" / "+line.batch)
+                it1.setToolTip(f"{rec.carrier} · {line.source} · 原件第 {rec.page_index} 页")
+                it3.setText(("需授权 · " if rec.page_id in self._shipping_ids else "")+(line.source or "—"))
+                it3.setToolTip("三段码  "+(rec.three_seg_code or "—"))
+                it4.setText(describe(line).replace("、","\n") if len(line.items)>1 else describe(line))
+                if len(line.items)>1:
+                    self.preview_table.setRowHeight(row_i, 12+22*len(line.items))
+                it4.setToolTip(line.issue or it4.text())
+                it3.setToolTip(it3.text())
+                it1.setToolTip(it1.text()+" · "+it1.toolTip())
             for c_i, item in enumerate((it0, it1, it2, it3, it4)):
                 self.preview_table.setItem(row_i, c_i, item)
 
+        self._set_confirm_state(confirmed, needs_auth)
+
+    def _set_confirm_state(self,confirmed,needs_auth):
         can_submit = bool(confirmed) and (not needs_auth or self.chk_authorize_risk.isChecked())
         self.btn_confirm.setEnabled(can_submit)
         self.btn_confirm.setText(f"确认打印（{len(confirmed)} 张）" if confirmed else "无可放行面单")
+        if self.live:
+            from .. import runtime
+            count = len(confirmed)*self._print_settings.copies
+            self.btn_confirm.setText((f"确认打印 {count} 张" if runtime.formal() else f"模拟打印 {count} 张")
+                                     if can_submit else "请先核对面单")
+            self.lbl_count_summary.setText("按下表顺序预览，试用不会发送到打印机" if not runtime.formal() else
+                f"核对后放行 {count} 张，后来收的面单留到下一轮")
+            self.btn_cancel.setText("返回调序")
 
     def _on_confirm_clicked(self) -> None:
         if self._has_unskipped_anomaly() and not self.chk_authorize_risk.isChecked():
@@ -395,11 +467,13 @@ class UnknownRecoveryDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("打印中断核对 — 发现未确认出纸批次")
-        self.resize(720, 440)
+        self.resize(926, 440)
         self.setModal(True)
 
         self._history_db = history_db
-        self._batches = list(unknown_batches)
+        self._batches = [dict(b,unknown_attempt=a) for b in unknown_batches
+                         for a in history_db.list_print_attempts(b["batch_id"],limit=-1) if a["status"]=="unknown"]
+        self._resolved=set()
         self._tracking_map = dict(page_tracking_map or {})
         self.reconciled_results: list[dict[str, Any]] = []
 
@@ -414,8 +488,8 @@ class UnknownRecoveryDialog(QDialog):
         b_lay = QVBoxLayout(banner)
         b_lay.setContentsMargins(12, 10, 12, 10)
         lbl = QLabel(
-            f"检测到 {len(self._batches)} 个上次进程中断遗留的未知状态打印批次！\n"
-            "系统已自动锁定这些面单并取消默认勾选（绝不自动重打）。请先检查热敏打印机实际出纸纸卷，再逐批确认状态："
+            f"检测到 {len(self._batches)} 页未确认的打印结果。\n"
+            "系统已自动锁定这些面单并取消默认勾选（绝不自动重打）。请核对实际出纸及设备任务，逐页确认。"
         )
         lbl.setWordWrap(True)
         lbl.setStyleSheet(f"color: {COLORS['crimson']}; font-weight: 600; border: none; background: transparent;")
@@ -437,9 +511,9 @@ class UnknownRecoveryDialog(QDialog):
         mono = get_mono_font(11)
         for row_i, b in enumerate(self._batches):
             bid = str(b.get("batch_id") or "")
-            pids = list(b.get("locked_page_ids") or [])
-            tns = [self._tracking_map.get(pid, pid[:12]) for pid in pids[:3]]
-            tn_summary = f"共 {len(pids)} 张：" + "、".join(tns) + ("…" if len(pids) > 3 else "")
+            att=b["unknown_attempt"]
+            pid=att["page_id"]
+            tn_summary=f"第 {att['seq_in_batch']} 张  {self._tracking_map.get(pid,pid[:12])}"
 
             it0 = QTableWidgetItem(bid)
             it0.setFont(mono)
@@ -456,11 +530,11 @@ class UnknownRecoveryDialog(QDialog):
         root.addWidget(self.table, stretch=1)
 
         btn_row = QHBoxLayout()
-        self.btn_confirm_printed = QPushButton("标记所选批次：已确认出纸")
+        self.btn_confirm_printed = QPushButton("所选页已确认出纸")
         self.btn_confirm_printed.setProperty("variant", "primary")
         self.btn_confirm_printed.clicked.connect(lambda: self.reconcile_selected("confirmed"))
 
-        self.btn_not_printed = QPushButton("标记所选批次：未出纸（允许重打）")
+        self.btn_not_printed = QPushButton("所选页未出纸（允许手动重打）")
         self.btn_not_printed.setProperty("variant", "warning-soft")
         self.btn_not_printed.clicked.connect(lambda: self.reconcile_selected("not_printed"))
 
@@ -479,7 +553,11 @@ class UnknownRecoveryDialog(QDialog):
         bid = str(self._batches[row_index].get("batch_id") or "")
         if not bid:
             return None
-        updated = self._history_db.reconcile_batch(bid, resolution)
+        if row_index in self._resolved:
+            return None
+        aid=self._batches[row_index]["unknown_attempt"]["attempt_id"]
+        updated=self._history_db.reconcile_batch(bid,resolution,attempt_ids=[aid])
+        self._resolved.add(row_index)
         self.reconciled_results.append(updated)
         label = "已确认出纸" if resolution == "confirmed" else "未出纸 · 可重打"
         item = self.table.item(row_index, 4)
@@ -517,6 +595,7 @@ class ManualOverrideDialog(QDialog):
         self._record = record
         self._history_db = history_db
         self._existing_records = list(existing_records)
+        self._initial_row = history_db.get_page(record.page_id) if history_db else None
         self.updated_record: WaybillRecord | None = None
 
         root = QVBoxLayout(self)
@@ -589,13 +668,24 @@ class ManualOverrideDialog(QDialog):
             "product_info": self.edt_product.toPlainText().strip(),
             "order_remark": self.edt_order_remark.text().strip(),
         }
-        self.updated_record = apply_manual_override(
-            self._record,
-            overrides,
-            history_db=self._history_db,
-            existing_records=self._existing_records,
-            preserve_selection=False,
-        )
+        from contextlib import nullcontext
+        # 只保存实际改动，避免拿脱敏后的展示文本覆盖原始 SKU 或人工清空。
+        if overrides["product_info"] == redact_free_text(self._record.product_info or "").strip():
+            del overrides["product_info"]
+        if overrides["order_remark"] == redact_free_text(self._record.order_remark or "").strip():
+            del overrides["order_remark"]
+        try:
+            with self._history_db.batch_transaction() if self._history_db else nullcontext():
+                if self._initial_row:
+                    row = self._history_db.get_page(self._record.page_id)
+                    if not row or row["field_version"] != self._initial_row["field_version"]:
+                        raise ValueError("页面已更新，请重新核对")
+                self.updated_record = apply_manual_override(
+                    self._record, overrides, history_db=self._history_db,
+                    existing_records=self._existing_records, preserve_selection=False)
+        except ValueError as exc:
+            QMessageBox.warning(self, "已保留原值", str(exc))
+            return
         self.accept()
 
 
@@ -667,9 +757,9 @@ class DeploymentWizardDialog(QDialog):
             COLORS["slate_border"],
         )
         row_d, self.lbl_check_driver, _ = self._make_check_item_card(
-            "内置 XPS 打印驱动",
+            "所需 Windows 兼容驱动",
             VIRTUAL_DRIVER_NAME,
-            "系统已就绪",
+            "按需检测",
             COLORS["emerald"],
             COLORS["emerald_bg"],
             COLORS["emerald_border"],
@@ -687,7 +777,7 @@ class DeploymentWizardDialog(QDialog):
         row_p, _, _ = self._make_check_item_card(
             "系统默认打印机安全保护",
             "部署与卸载全程绝不篡改您现有的系统默认打印机与物理热敏驱动",
-            "已锁定保护",
+            "保留默认",
             COLORS["emerald"],
             COLORS["emerald_bg"],
             COLORS["emerald_border"],
@@ -722,7 +812,7 @@ class DeploymentWizardDialog(QDialog):
         lbl_p2_desc = QLabel(
             f"点击下方按钮将通过 Windows 管理员授权创建或平滑升级虚拟打印机「{VIRTUAL_PRINTER_NAME}」：\n"
             f"绑定本机回环 Standard TCP/IP Port（{make_tcp_port_name(self._tcp_port)} -> {self._tcp_host}:{self._tcp_port} RAW，关闭 SNMP 与双向探针），"
-            "彻底摆脱 KeepPrintedJobs 依赖并支持关软件离线保单补收，严格保护系统默认打印机与真实热敏机不被篡改。"
+            "仅使用系统内置的兼容驱动。原队列有作业时请先核对。"
         )
         lbl_p2_desc.setWordWrap(True)
         lbl_p2_desc.setStyleSheet(f"color: {COLORS['ink_secondary']};")
@@ -751,7 +841,7 @@ class DeploymentWizardDialog(QDialog):
         lbl_p3_t.setStyleSheet(f"font-size: 16px; font-weight: 700; color: {COLORS['emerald']};")
         lbl_p3_desc = QLabel(
             f"现在可以在 ERP、电商打单软件或浏览器中直接选择打印机「{VIRTUAL_PRINTER_NAME}」打印面单，\n"
-            "所有面单将自动收单进入工作台聚合排序、查重并一键输出到真实热敏机。"
+            "收到的面单会加密保存在本机，只有您发起打印才会出纸。"
         )
         lbl_p3_desc.setWordWrap(True)
         lbl_p3_desc.setStyleSheet(f"color: {COLORS['ink_secondary']};")
@@ -843,6 +933,16 @@ class DeploymentWizardDialog(QDialog):
 
     def apply_status(self, status: VirtualPrinterStatus) -> None:
         self._status = status
+        ready = status.is_tcp_ready and status.listener_alive is True
+        if self.stack.currentIndex()==1:
+            self.btn_run_install.setEnabled(not ready and bool(status.listener_alive))
+            self.btn_next.setEnabled(ready)
+            if ready:
+                self.set_step(2)
+            elif not status.listener_alive:
+                self.lbl_install_feedback.setText("尚未独占接收端口，请先检查旧版本。")
+        if self.stack.currentIndex()==0 and ready:
+            self.btn_next.setText("已就绪，进入工作台")
         host = status.tcp_host or self._tcp_host
         port = status.tcp_port or self._tcp_port
         self.lbl_check_spool.setText(
@@ -866,7 +966,7 @@ class DeploymentWizardDialog(QDialog):
             self.lbl_check_queue.setText(status.detail or f"本地监听 {host}:{port} 异常或被占用")
             self._set_queue_badge("监听异常", COLORS["crimson"], COLORS["crimson_bg"], COLORS["crimson_border"])
             self.lbl_mismatch_alert.setText(
-                f"本地 TCP 拦截通道 {host}:{port} 监听异常，请检查端口占用或在 config/settings.json 中修改 tcp_port。"
+                f"本地 TCP 拦截通道 {host}:{port} 监听异常，请先核对旧程序占用情况，再重新打开。"
             )
             self.lbl_mismatch_alert.show()
         elif status.state == "tcp_ready":
@@ -883,8 +983,7 @@ class DeploymentWizardDialog(QDialog):
         self.btn_run_install.setEnabled(True)
         if ok:
             self.lbl_install_feedback.setStyleSheet(f"color: {COLORS['emerald']}; font-weight: 600;")
-            self.lbl_install_feedback.setText(f"部署成功：{message}")
-            self.set_step(2)
+            self.lbl_install_feedback.setText("已执行配置，正在核对队列与本机接收状态…")
         else:
             self.lbl_install_feedback.setStyleSheet(f"color: {COLORS['crimson']}; font-weight: 600;")
             self.lbl_install_feedback.setText(f"部署未完成：{message}")
@@ -892,6 +991,11 @@ class DeploymentWizardDialog(QDialog):
     def set_step(self, idx: int) -> None:
         idx = max(0, min(2, idx))
         self.stack.setCurrentIndex(idx)
+        self.btn_next.setEnabled(idx != 1)
+        if idx==1 and self._status:
+            self.btn_run_install.setEnabled(bool(self._status.listener_alive))
+            if not self._status.listener_alive:
+                self.lbl_install_feedback.setText("尚未独占接收端口，请先检查旧版本。")
         for i, lbl in enumerate(self._step_labels):
             if i == idx:
                 lbl.setStyleSheet(
@@ -921,7 +1025,9 @@ class DeploymentWizardDialog(QDialog):
 
     def _go_next(self) -> None:
         cur = self.stack.currentIndex()
-        if cur < 2:
+        if cur == 0 and self._status and self._status.is_tcp_ready and self._status.listener_alive:
+            self.accept()
+        elif cur < 2:
             self.set_step(cur + 1)
         else:
             self.accept()
@@ -1345,7 +1451,7 @@ class PrintVerificationDialog(QDialog):
             badge_txt = "渲染与打印核验完成"
             headline = (
                 f"本批次共 {self.page_count} 单已完成渲染与打印核验（打印机：{self.printer_name or '未知'}），"
-                "是否将这些面单移动至「完成任务」（打印台账）？"
+                "已自动入发货簿。可继续留在工作台核对出纸，或归档移出。"
             )
         else:
             b_bg, b_bd, b_fg = COLORS["crimson_bg"], COLORS["crimson_border"], COLORS["crimson"]
@@ -1424,11 +1530,11 @@ class PrintVerificationDialog(QDialog):
             self.btn_misprint.setFixedHeight(32)
             self.btn_misprint.clicked.connect(lambda: self._choose("misprint"))
 
-            self.btn_keep = QPushButton("暂留在工作台")
+            self.btn_keep = QPushButton("保留在工作台")
             self.btn_keep.setFixedHeight(32)
             self.btn_keep.clicked.connect(lambda: self._choose("keep"))
 
-            self.btn_archive = QPushButton("移动至完成任务")
+            self.btn_archive = QPushButton("归档并移出")
             self.btn_archive.setProperty("variant", "primary")
             self.btn_archive.setFixedHeight(32)
             self.btn_archive.setDefault(True)
@@ -1443,7 +1549,7 @@ class PrintVerificationDialog(QDialog):
             self.btn_close.setFixedHeight(32)
             self.btn_close.clicked.connect(self.reject)
 
-            self.btn_revert = QPushButton("这次打印不算（回退至打印前）")
+            self.btn_revert = QPushButton("撤回并核实出纸")
             self.btn_revert.setProperty("variant", "warning-soft")
             self.btn_revert.setFixedHeight(32)
             self.btn_revert.clicked.connect(lambda: self._choose("revert"))
@@ -1471,7 +1577,7 @@ class MisprintRecoveryDialog(QDialog):
     """机器打印一半不想要了 / 错打批次双选项应急恢复弹窗。
 
     提供两个核心选项：
-    - revert: 「这次打印不算」（取消队列残留作业 + 无损回退至打印前状态/顺序 + 回滚 print_count 与查重标记）
+    - revert: 「这次打印不算」（已送出或可能送出的首打须人工核实）
     - reprint: 「重新打印本批次」（进入选机 + 打字确认重打弹窗）
     """
 
@@ -1538,12 +1644,12 @@ class MisprintRecoveryDialog(QDialog):
         o1_lay = QVBoxLayout(opt1)
         o1_lay.setContentsMargins(14, 12, 14, 12)
         o1_lay.setSpacing(6)
-        o1_t = QLabel("选项一：「这次打印不算」（无损回退至当前打印前）")
+        o1_t = QLabel("选项一：撤回并核实出纸")
         o1_t.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {COLORS['amber']}; border: none; background: transparent;")
         o1_d = QLabel(
             "• 尽力取消 Windows 打印队列中该批次尚未打完的残留作业；\n"
-            "• 将本批次面单无损迁回待打工作台并还原打印前顺序与待打状态；\n"
-            "• 回滚本次打印计数并撤销历史查重已打标记，后续重打不会被误判重复。"
+            "• 首打可能已送出，请到操作日志逐页核实已出或未出；\n"
+            "• 已知补打撤回后保留上一次有效记录。取消作业不代表未出纸。"
         )
         o1_d.setWordWrap(True)
         o1_d.setStyleSheet(f"font-size: 12px; color: {COLORS['ink_primary']}; border: none; background: transparent;")
@@ -1657,6 +1763,7 @@ class ReprintConfirmDialog(QDialog):
             lbl_tns = QLabel("涉及运单：" + "、".join(preview_items) + suffix)
             lbl_tns.setFont(get_mono_font(11))
             lbl_tns.setWordWrap(True)
+            lbl_tns.setToolTip("\n".join(f"{i} · {v}" for i,v in enumerate(tracking_preview,1)))
             lbl_tns.setStyleSheet(f"color: {COLORS['ink_secondary']}; border: none;")
             s_lay.addWidget(lbl_tns)
         root.addWidget(sum_card)
@@ -1757,6 +1864,16 @@ class ReprintConfirmDialog(QDialog):
         btn_row.addWidget(self.btn_confirm)
         root.addLayout(btn_row)
 
+        info = QLabel()
+        info.setWordWrap(True)
+        pr_lay.addWidget(info)
+        def display_settings():
+            from copy import deepcopy
+            self.approved_settings=deepcopy(parent._get_current_print_settings(self.selected_printer())) if hasattr(parent,"_get_current_print_settings") else None
+            if self.approved_settings:
+                info.setText(self.approved_settings.summary_text()+" · 旧批无版式快照时仅按原件")
+        display_settings()
+        self.cb_printer.currentTextChanged.connect(display_settings)
         self.cb_printer.currentTextChanged.connect(lambda _t: self.refresh_printer_status())
         self.refresh_printer_status()
         self._update_confirm_button_state()

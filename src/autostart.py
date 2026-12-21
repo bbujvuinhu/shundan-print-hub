@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from . import runtime
+
 import sys
 from pathlib import Path
 
@@ -81,6 +83,7 @@ def set_autostart_enabled(
     reg_subkey: str = AUTOSTART_REG_PATH,
 ) -> tuple[bool, str]:
     """开启或关闭当前用户级开机自启动（支持 --minimized 静默进托盘）。"""
+    runtime.require_formal()
     if sys.platform != "win32" or winreg is None:
         return False, "仅 Windows 支持开机自启动配置"
 

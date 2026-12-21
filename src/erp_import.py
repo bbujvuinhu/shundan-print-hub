@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import io
+from collections import Counter
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,18 +31,18 @@ _HEADER_HINTS: dict[str, tuple[str, ...]] = {
 }
 
 
-def read_tabular_file(path: str | Path) -> tuple[list[str], list[dict[str, str]]]:
+def read_tabular_file(path: str | Path, *, numbered=False) -> tuple[list[str], list[dict[str, str]]]:
     """读取 CSV 或 Excel (.xlsx) 文件，返回 (headers, rows)。"""
     p = Path(path)
     ext = p.suffix.lower()
     if ext == ".csv":
-        return _read_csv(p)
+        return _read_csv(p, numbered)
     if ext in (".xlsx", ".xlsm"):
-        return _read_xlsx(p)
+        return _read_xlsx(p, numbered)
     raise ValueError(f"不支持的表格格式: {p.suffix}（仅支持 .csv / .xlsx）")
 
 
-def _read_csv(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+def _read_csv(path: Path, numbered=False) -> tuple[list[str], list[dict[str, str]]]:
     raw = path.read_bytes()
     text = ""
     for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
@@ -52,23 +54,27 @@ def _read_csv(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     if not text:
         text = raw.decode("utf-8", errors="replace")
 
-    reader = csv.reader(text.splitlines())
-    all_rows = [row for row in reader if any(cell.strip() for cell in row)]
+    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
+    all_rows = [(i,row) for i,row in enumerate(reader,1) if any(cell.strip() for cell in row)]
     if not all_rows:
         return [], []
-    headers = [h.strip() for h in all_rows[0]]
+    headers = [h.strip() for h in all_rows[0][1]]
     rows: list[dict[str, str]] = []
-    for raw_row in all_rows[1:]:
+    for pos,raw_row in all_rows[1:]:
         d: dict[str, str] = {}
         for idx, h in enumerate(headers):
             if not h:
                 continue
             d[h] = raw_row[idx].strip() if idx < len(raw_row) else ""
+        if numbered:
+            if len(raw_row)>len(headers) and any(raw_row[len(headers):]):
+                raise ValueError(f"第 {pos} 行超出表头，请检查分隔符和引号")
+            d["\0"]=str(pos)
         rows.append(d)
     return [h for h in headers if h], rows
 
 
-def _read_xlsx(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+def _read_xlsx(path: Path, numbered=False) -> tuple[list[str], list[dict[str, str]]]:
     try:
         import openpyxl
     except ImportError as exc:
@@ -77,11 +83,20 @@ def _read_xlsx(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
     try:
         ws = wb.active
-        iter_rows = ws.iter_rows(values_only=True)
+        iter_rows = ws.iter_rows(values_only=False)
         headers: list[str] = []
         rows: list[dict[str, str]] = []
-        for raw_row in iter_rows:
-            str_row = [("" if v is None else str(v).strip()) for v in raw_row]
+        for pos,raw_row in enumerate(iter_rows,1):
+            str_row = []
+            for cell in raw_row:
+                value = cell.value
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    if abs(value) >= 10**15:
+                        raise ValueError("长编号已被 Excel 当作数字，无法保证精度，请从平台重新导出文本编号")
+                    fmt = cell.number_format or ""
+                    if re.fullmatch("0{2,}", fmt) and int(value) == value:
+                        value = str(int(value)).zfill(len(fmt))
+                str_row.append("" if value is None else str(value).strip())
             if not any(str_row):
                 continue
             if not headers:
@@ -92,6 +107,8 @@ def _read_xlsx(path: Path) -> tuple[list[str], list[dict[str, str]]]:
                 if not h:
                     continue
                 d[h] = str_row[idx] if idx < len(str_row) else ""
+            if numbered:
+                d["\0"]=str(pos)
             rows.append(d)
         return [h for h in headers if h], rows
     finally:
@@ -163,13 +180,21 @@ def merge_erp_into_records(
             continue
         erp_by_tracking.setdefault(tn, []).append(row)
 
+    counts = Counter(r.tracking_no.strip().upper() for r in records)
     matched = 0
     for rec in records:
         tn = (rec.tracking_no or "").strip().upper()
         if not tn or tn not in erp_by_tracking:
             continue
-        matched += 1
+        if rec.batch_state != "pending" or rec.print_status != "待打印" or rec.is_archived_reloaded or rec.manual_verified:
+            continue
+        if counts[tn] > 1 or rec.is_multi_piece:
+            rec.product_issue = "同号多件，请在发货工作台按包核对"
+            continue
         item_rows = erp_by_tracking[tn]
+        if len({tuple(sorted(row.items())) for row in item_rows}) != len(item_rows):
+            rec.product_issue = "重复订单行，需核对件数"
+            continue
         skus: list[str] = []
         prods: list[str] = []
         qtys: list[str] = []
@@ -214,7 +239,7 @@ def merge_erp_into_records(
                     item_text_parts.append(f"×{qty}")
                 erp_items.append(
                     ProductItem(
-                        name=prod or sku,
+                        name=prod,
                         sku=sku,
                         specification="",
                         quantity=qty_num,
@@ -223,6 +248,23 @@ def merge_erp_into_records(
                     )
                 )
 
+        if rec.items and erp_items and not overwrite_items:
+            # 绝不把另一款的货号按输入行号贴给本款。
+            ordered = []
+            for old in rec.items:
+                choices = [it for it in erp_items if (it.sku and it.sku == old.sku) or it.name == old.name]
+                if len(choices) != 1 or (old.sku and choices[0].sku and old.sku != choices[0].sku) or (
+                        old.quantity is not None and choices[0].quantity is not None and old.quantity != choices[0].quantity):
+                    break
+                ordered.append(choices[0])
+            if len(ordered) != len(rec.items) or len({id(x) for x in ordered}) != len(erp_items):
+                rec.product_issue = "订单商品或件数冲突，原值已保留"
+                continue
+            erp_items = ordered
+        matched += 1
+        if erp_items:
+            rec.product_issue = ""
+            rec.product_source = "订单表"
         if skus:
             rec.sku = ",".join(dict.fromkeys(skus))
         if prods:

@@ -19,6 +19,8 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from tests.approval014 import reviewed
+import pytest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -363,6 +365,12 @@ class TestTask3OperationLogsAndMigration(unittest.TestCase):
                 win.history_db.upsert_pages_batch([r1])
                 b = win.history_db.begin_print_batch("idem_ui_1", [r1.page_id], "测试热敏机A")
                 bid = b["batch_id"]
+                win.history_db.update_batch_attempts(
+                    b["batch_id"],
+                    [{"attempt_id": b["attempts"][0]["attempt_id"],
+                      "page_id": r1.page_id, "status": "submitted"}],
+                    batch_status="submitted",
+                )
                 win.history_db.update_batch_verification(
                     bid,
                     verify_status="verified",
@@ -399,6 +407,7 @@ class TestTask3OperationLogsAndMigration(unittest.TestCase):
                 win.force_quit()
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
     """任务四（item 35）：已打印文案、核验归档弹窗、错打双选项恢复与按天清理。"""
 
@@ -480,6 +489,7 @@ class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
                         recs,
                         "测试热敏机A",
                         history_db=win.history_db,
+                        approval=reviewed(win.history_db, recs, printer="测试热敏机A"),
                         verify_spooler=True,
                         verify_fn=lambda _p, _j, **_kw: res_ok,
                     )
@@ -496,8 +506,8 @@ class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
                     verify_detail=res_ok.detail,
                     parent=win,
                 )
-                self.assertIn("移动至完成任务", dlg_ok.btn_archive.text())
-                self.assertIn("暂留在工作台", dlg_ok.btn_keep.text())
+                self.assertIn("归档并移出", dlg_ok.btn_archive.text())
+                self.assertIn("保留在工作台", dlg_ok.btn_keep.text())
                 self.assertIn("打印出错", dlg_ok.btn_misprint.text())
                 dlg_ok.close()
 
@@ -511,7 +521,7 @@ class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
                     parent=win,
                 )
                 self.assertFalse(hasattr(dlg_fail, "btn_archive"))
-                self.assertIn("这次打印不算", dlg_fail.btn_revert.text())
+                self.assertIn("撤回并核实出纸", dlg_fail.btn_revert.text())
                 self.assertIn("重新打印", dlg_fail.btn_reprint.text())
                 dlg_fail.close()
 
@@ -542,7 +552,15 @@ class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
                 first_tn = next(r.tracking_no for r in win.records if r.tracking_no)
 
                 with mock.patch("src.batch_printer.print_xps_bytes", return_value={"ok": True, "status": "已打印", "job_id": 777, "error": ""}):
-                    res = execute_batch_print(list(win.records), "测试热敏机A", history_db=win.history_db)
+                    records = list(win.records)
+                    res = execute_batch_print(
+                        records, "测试热敏机A", history_db=win.history_db,
+                        approval=reviewed(win.history_db, records, printer="测试热敏机A"),
+                        verify_spooler=True,
+                        verify_fn=lambda p, jobs, **kw: verify_spool_jobs_completion(
+                            p, jobs, timeout_sec=0.1, poll_interval_sec=0.02,
+                            list_jobs_fn=lambda _: [], inspect_printer_fn=_mock_ok_printer),
+                    )
                 bid = res["batch_id"]
                 res["locked_records"] = list(win.records)
                 win.handle_print_verification_choice("archive", res)
@@ -564,8 +582,14 @@ class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
                     rev = win.revert_batch_as_misprint(bid)
 
                 self.assertFalse(rev["already_reverted"])
-                self.assertEqual(rev["reverted_count"], len(orig_ids))
-                self.assertEqual(rev["restored_from_completed_count"], len(orig_ids))
+                # 首打已送出时，取消队列并不能证明没有出纸。
+                self.assertEqual(rev["reverted_count"], 0)
+                self.assertEqual(rev["pending"], len(orig_ids))
+                self.assertEqual(rev["restored_from_completed_count"], 0)
+                self.assertEqual(win.history_db.get_print_batch(bid)["status"], BATCH_STATE_REVERTED)
+                self.assertEqual(win.history_db.query_tracking_summary(first_tn).print_count, 1)
+                win.history_db.reconcile_batch(bid, "not_printed")
+                win._on_unknown_batch_reconciled(bid, "not_printed")
                 # 已迁回待打工作台并保留原顺序与待打状态
                 self.assertEqual([r.page_id for r in win.records], orig_ids)
                 self.assertEqual(win.history_db.count_completed_tasks(), 0)
@@ -583,9 +607,9 @@ class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
                 )
                 self.assertFalse(is_dup)
 
-                # 批次状态为 reverted，且操作日志写入 print_revert
+                # 人工核实未出纸后，批次状态为 failed，保留撤回日志
                 b_after = win.history_db.get_print_batch(bid)
-                self.assertEqual(b_after["status"], BATCH_STATE_REVERTED)
+                self.assertEqual(b_after["status"], "failed")
                 rev_logs = win.history_db.list_operation_logs(category="error_revert")
                 self.assertTrue(any(l["event_type"] == "print_revert" and l["batch_id"] == bid for l in rev_logs))
             finally:

@@ -250,7 +250,7 @@ def _is_small_icon_or_barcode_strip(box: XpsImageBox, content_w: float, content_
     if box.h <= 38.0 and box.w <= content_w * 0.45:
         return True
     # 典型一维条码横条（很宽但很扁，高宽比极小且高 <= 62 DIPs）
-    if box.aspect >= 3.2 and box.h <= 64.0:
+    if box.aspect >= 3.2 and box.h < 36.0:
         return True
     return False
 
@@ -360,6 +360,9 @@ def analyze_xps_visual_hints(
             header_has_raster = True
             continue
 
+        # A Chinese product strip may be just one line high. Exclude the footer.
+        if rel_w >= .58 and 20 <= box.h < 36 and .50 <= (box.y-cy0)/max(ch,ph-cy0) < .84:
+            custom_has_raster = True
         if _is_small_icon_or_barcode_strip(box, cw, ch):
             continue
 

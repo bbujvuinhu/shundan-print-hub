@@ -1,17 +1,11 @@
-"""商业级视觉系统（High-Contrast Daylight Warehouse）与全局 QSS。
-
-严格遵循 desktop-frontend-design 规范：
-- 外框与侧栏 #F3F5F8，分割线 #E2E7EF；
-- 主卡片与表格纯白 #FFFFFF，仅保留水平细发丝线 #EEF2F6，选中行 #E8F1FF + 左侧 3px #2563EB 聚焦边；
-- 高对比语义状态胶囊（翠绿已核验 / 钴蓝已打印与主 CTA / 中性灰待打印 / 琥珀待核与已回退 / 赤红重复失败未知）；
-- 全局 Microsoft YaHei UI + 等宽数字 Consolas / Cascadia Mono。
-"""
+"""仓储工作台的共享色板、字体和控件状态。"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
 
 from ..paths import get_resource_path
@@ -21,36 +15,36 @@ from ..paths import get_resource_path
 # ---------------------------------------------------------------------------
 COLORS: dict[str, str] = {
     # 表面与层级
-    "frame_bg": "#F3F5F8",
-    "sidebar_bg": "#F3F5F8",
+    "frame_bg": "#F3F6F9",
+    "sidebar_bg": "#192B45",
     "surface": "#FFFFFF",
-    "surface_alt": "#F8FAFC",
-    "surface_subtle": "#F1F5F9",
-    "border": "#E2E7EF",
-    "hairline": "#EEF2F6",
-    "border_strong": "#CBD5E1",
+    "surface_alt": "#F6F8FA",
+    "surface_subtle": "#EAF0F6",
+    "border": "#D6DEE7",
+    "hairline": "#E3EAF1",
+    "border_strong": "#ADBDCD",
     # 选中与悬停
-    "selection_bg": "#E8F1FF",
-    "selection_accent": "#2563EB",
-    "hover_bg": "#F1F6FF",
+    "selection_bg": "#DEEAFB",
+    "selection_accent": "#285CAC",
+    "hover_bg": "#EDF4FF",
     # 墨色层级
-    "ink_primary": "#0F172A",
-    "ink_secondary": "#475569",
-    "ink_muted": "#94A3B8",
+    "ink_primary": "#162B42",
+    "ink_secondary": "#40536C",
+    "ink_muted": "#586B82",
     # 主色 CTA
-    "primary": "#2563EB",
-    "primary_hover": "#1D4ED8",
-    "primary_pressed": "#1E40AF",
-    "primary_soft": "#EFF6FF",
-    "primary_border": "#BFDBFE",
+    "primary": "#1755B8",
+    "primary_hover": "#1B437E",
+    "primary_pressed": "#173763",
+    "primary_soft": "#E6F0FF",
+    "primary_border": "#9EB8DB",
     # 语义主色
-    "emerald": "#059669",
+    "emerald": "#086859",
     "emerald_bg": "#ECFDF5",
     "emerald_border": "#A7F3D0",
-    "amber": "#B45309",
+    "amber": "#914209",
     "amber_bg": "#FFFBEB",
     "amber_border": "#FDE68A",
-    "crimson": "#DC2626",
+    "crimson": "#A8212D",
     "crimson_bg": "#FEF2F2",
     "crimson_border": "#FECACA",
     "slate": "#475569",
@@ -69,11 +63,11 @@ class StatusPillStyle:
 
 
 STATUS_STYLES: dict[str, StatusPillStyle] = {
-    "confirmed": StatusPillStyle("confirmed", "已打印", "#059669", "#ECFDF5", "#A7F3D0"),
-    "submitted": StatusPillStyle("submitted", "已打印", "#2563EB", "#EFF6FF", "#BFDBFE"),
-    "printed": StatusPillStyle("printed", "已打印", "#2563EB", "#EFF6FF", "#BFDBFE"),
-    "verified": StatusPillStyle("verified", "核验完成", "#059669", "#ECFDF5", "#A7F3D0"),
-    "archived": StatusPillStyle("archived", "已归档", "#059669", "#ECFDF5", "#A7F3D0"),
+    "confirmed": StatusPillStyle("confirmed", "已打印", COLORS["emerald"], "#ECFDF5", "#A7F3D0"),
+    "submitted": StatusPillStyle("submitted", "已打印", COLORS["primary"], "#EFF6FF", "#BFDBFE"),
+    "printed": StatusPillStyle("printed", "已打印", COLORS["primary"], "#EFF6FF", "#BFDBFE"),
+    "verified": StatusPillStyle("verified", "核验完成", COLORS["emerald"], "#ECFDF5", "#A7F3D0"),
+    "archived": StatusPillStyle("archived", "已归档", COLORS["emerald"], "#ECFDF5", "#A7F3D0"),
     "reprinted": StatusPillStyle("reprinted", "已重打", "#2563EB", "#EFF6FF", "#BFDBFE"),
     "reverted": StatusPillStyle("reverted", "已回退", "#B45309", "#FFFBEB", "#FDE68A"),
     "verify_failed": StatusPillStyle("verify_failed", "打印异常", "#DC2626", "#FEF2F2", "#FECACA"),
@@ -81,10 +75,10 @@ STATUS_STYLES: dict[str, StatusPillStyle] = {
     "cleaned": StatusPillStyle("cleaned", "已清理", "#475569", "#F1F5F9", "#CBD5E1"),
     "restored": StatusPillStyle("restored", "已移回", "#0369A1", "#F0F9FF", "#BAE6FD"),
     "pending": StatusPillStyle("pending", "待打印", "#475569", "#F1F5F9", "#CBD5E1"),
-    "needs_review": StatusPillStyle("needs_review", "待核", "#B45309", "#FFFBEB", "#FDE68A"),
-    "duplicate": StatusPillStyle("duplicate", "重复", "#DC2626", "#FEF2F2", "#FECACA"),
-    "failed": StatusPillStyle("failed", "失败", "#DC2626", "#FEF2F2", "#FECACA"),
-    "unknown": StatusPillStyle("unknown", "未知 · 待核实", "#DC2626", "#FEF2F2", "#FECACA"),
+    "needs_review": StatusPillStyle("needs_review", "待核", COLORS["amber"], "#FFFBEB", "#FDE68A"),
+    "duplicate": StatusPillStyle("duplicate", "重复", COLORS["crimson"], "#FEF2F2", "#FECACA"),
+    "failed": StatusPillStyle("failed", "失败", COLORS["crimson"], "#FEF2F2", "#FECACA"),
+    "unknown": StatusPillStyle("unknown", "未知 · 待核实", COLORS["crimson"], "#FEF2F2", "#FECACA"),
     "partial_failed": StatusPillStyle("partial_failed", "部分失败", "#B45309", "#FFFBEB", "#FDE68A"),
     "submitting": StatusPillStyle("submitting", "打印中", "#2563EB", "#EFF6FF", "#BFDBFE"),
     "multi_piece": StatusPillStyle("multi_piece", "子母件", "#0369A1", "#F0F9FF", "#BAE6FD"),
@@ -151,6 +145,53 @@ def get_mono_font(pixel_size: int = 12, *, bold: bool = False) -> QFont:
     return font
 
 
+def navigation_icon(index: int) -> QIcon:
+    pixmap = QPixmap(36, 36)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor("#C1D8F6"), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+
+    def line(x1, y1, x2, y2):
+        painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+    if index == 0:
+        painter.drawRoundedRect(QRectF(2.5, 3, 13, 12), 1.5, 1.5)
+        for y in (7, 11):
+            line(5, y, 13, y)
+    elif index == 1:
+        for y, end in ((4, 13), (9, 10), (14, 7)):
+            line(3, y, end, y)
+        line(14, 8, 14, 14)
+        line(12, 12, 14, 14)
+        line(14, 14, 16, 12)
+    elif index == 2:
+        painter.drawRoundedRect(QRectF(4, 2.5, 11.5, 13), 1.5, 1.5)
+        line(7, 3, 7, 15)
+        line(9.5, 7, 13, 7)
+        line(9.5, 10, 13, 10)
+    elif index == 3:
+        for x, y in ((5, 6), (9, 11), (13, 7)):
+            line(x, 2.5, x, y - 1.5)
+            line(x, y + 1.5, x, 15.5)
+            painter.drawEllipse(QPointF(x, y), 1.3, 1.3)
+    elif index == 4:
+        painter.drawRoundedRect(QRectF(2.5, 3, 13, 10), 2.5, 2.5)
+        line(6, 13, 4, 15)
+        line(4, 15, 4, 12.5)
+        line(6, 8, 12, 8)
+    else:
+        line(4, 11, 12, 3)
+        line(12, 3, 15, 6)
+        line(15, 6, 7, 14)
+        line(7, 14, 3, 15)
+        line(3, 15, 4, 11)
+        line(8, 15, 15, 15)
+    painter.end()
+    return QIcon(pixmap)
+
+
 def _icon_qss_url(filename: str) -> str:
     """返回 QSS 可直接加载的 POSIX 路径 url("...")（兼容源码与 PyInstaller 打包）。"""
     path = get_resource_path(f"assets/icons/{filename}")
@@ -168,7 +209,7 @@ def build_stylesheet() -> str:
 /* ---------- 全局基础 ---------- */
 QWidget {{
     font-family: "Microsoft YaHei UI", "微软雅黑", "Segoe UI", sans-serif;
-    font-size: 12px;
+    font-size: 13px;
     color: {c["ink_primary"]};
 }}
 
@@ -193,25 +234,39 @@ QFrame#Sidebar {{
 
 QPushButton[nav="true"] {{
     background-color: transparent;
-    color: {c["ink_secondary"]};
-    border: none;
-    border-radius: 8px;
+    color: #DAE5F4;
+    border: 1px solid transparent;
+    border-left: 3px solid transparent;
+    border-radius: 5px;
     text-align: left;
-    padding: 9px 12px;
-    font-size: 13px;
+    padding: 9px 8px;
+    font-size: 14px;
     font-weight: 500;
 }}
 
 QPushButton[nav="true"]:hover {{
-    background-color: #E7ECF3;
-    color: {c["ink_primary"]};
+    background-color: #2A405E;
+    color: #FFFFFF;
 }}
 
 QPushButton[nav="true"][active="true"] {{
-    background-color: {c["primary_soft"]};
-    color: {c["primary"]};
+    background-color: #304B70;
+    color: #FFFFFF;
     font-weight: 600;
-    border: 1px solid {c["primary_border"]};
+    border-left: 3px solid #A8C9FF;
+}}
+
+QPushButton[nav="true"]:focus {{
+    border-top-color: #BFD8FF;
+    border-right-color: #BFD8FF;
+    border-bottom-color: #BFD8FF;
+}}
+
+QLabel[role="nav-section"] {{
+    color: #ACC1DD;
+    font-size: 11px;
+    font-weight: 600;
+    padding-left: 7px;
 }}
 
 /* ---------- 卡片容器 ---------- */
@@ -222,14 +277,14 @@ QFrame[card="true"] {{
 }}
 
 QFrame#HeartbeatCard {{
-    background-color: {c["surface"]};
-    border: 1px solid {c["border"]};
-    border-radius: 8px;
+    background-color: #253D5C;
+    border: 1px solid #455E7F;
+    border-radius: 6px;
 }}
 
-QFrame#HeartbeatCard:hover {{
-    border-color: {c["primary_border"]};
-    background-color: #FAFBFD;
+QFrame#HeartbeatCard:hover, QFrame#HeartbeatCard:focus {{
+    border-color: #A8C9FF;
+    background-color: #304B70;
 }}
 
 QFrame#DetailDrawer {{
@@ -240,13 +295,43 @@ QFrame#DetailDrawer {{
 
 /* ---------- 标题与次级文字 ---------- */
 QLabel[role="view-title"] {{
-    font-size: 16px;
+    font-size: 20px;
     font-weight: 700;
     color: {c["ink_primary"]};
 }}
 
+QLabel[role="workspace-title"] {{
+    font-size: 22px;
+    font-weight: 700;
+    color: {c["ink_primary"]};
+}}
+
+QLabel[role="notice"] {{
+    color: {c["amber"]};
+    font-weight: 600;
+}}
+
+QFrame#QueueSummary, QFrame#ThermalStage {{
+    background-color: #FFFFFF;
+    border: 1px solid {c["border"]};
+    border-radius: 5px;
+}}
+
+QFrame#PrintStation {{
+    background-color: #E6EDF7;
+    border: 1px solid #CAD7E8;
+    border-radius: 5px;
+}}
+
+QFrame#WorkspaceRule {{ background: {c["border"]}; }}
+
+QWidget#conversationNavigation {{
+    background: #EAF0F6;
+    border-right: 1px solid {c["border"]};
+}}
+
 QLabel[role="section-title"] {{
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
     color: {c["ink_primary"]};
 }}
@@ -313,9 +398,9 @@ QPushButton[variant="primary"]:pressed {{
 }}
 
 QPushButton[variant="primary"]:disabled {{
-    background-color: #93C5FD;
-    border-color: #93C5FD;
-    color: #FFFFFF;
+    background-color: #E1E7EF;
+    border-color: #BBC9D8;
+    color: #586B82;
 }}
 
 QPushButton[variant="danger"] {{
@@ -405,6 +490,37 @@ QPushButton[toggle-pill="true"]:checked {{
     color: {c["primary"]};
     border: 1px solid {c["primary"]};
     font-weight: 600;
+}}
+
+QPushButton[tool="true"] {{
+    min-width: 37px;
+    background: {c["surface_alt"]};
+}}
+
+QPushButton[tool="true"]:checked {{
+    background: #1755B8;
+    color: #FFFFFF;
+    border-color: #1755B8;
+    font-weight: 700;
+}}
+
+QPushButton:focus, QPushButton[variant="subtle"]:focus, QPushButton[pill="true"]:focus,
+QPushButton[toggle-pill="true"]:focus, QPushButton[tool="true"]:focus {{
+    border: 2px solid #2864B4;
+    padding-top: 3px;
+    padding-bottom: 3px;
+}}
+
+QPushButton[nav="true"]:focus {{
+    border: 1px solid #BFD8FF;
+    border-left: 3px solid #BFD8FF;
+    padding-top: 9px;
+    padding-bottom: 9px;
+}}
+
+QPushButton[variant="primary"]:focus, QPushButton[tool="true"]:checked:focus,
+QPushButton[pill="true"]:checked:focus {{
+    border: 2px solid #8FBCFF;
 }}
 
 /* ---------- 输入框与下拉框 ---------- */
@@ -515,6 +631,8 @@ QTableView, QTableWidget {{
     selection-color: {c["ink_primary"]};
     outline: 0;
 }}
+
+QTableView:focus, QListWidget:focus {{ border-color: #2864B4; }}
 
 QHeaderView::section {{
     background-color: {c["surface_alt"]};
@@ -714,7 +832,7 @@ QStatusBar::item {{
 def apply_app_theme(app: QApplication) -> None:
     """统一应用高对比日间工业工作台主题与 Fusion 调色板，屏蔽 Windows 深色模式异常。"""
     app.setStyle("Fusion")
-    app.setFont(get_ui_font(12))
+    app.setFont(get_ui_font(13))
 
     pal = QPalette()
     pal.setColor(QPalette.ColorRole.Window, QColor(COLORS["frame_bg"]))

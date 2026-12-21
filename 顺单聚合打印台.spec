@@ -1,40 +1,49 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""顺单聚合打印台（旗舰版）PyInstaller Windows x64 单文件打包配置。"""
+"""顺单聚合打印台PyInstaller Windows x64 目录打包配置。"""
 
 from __future__ import annotations
 
 import importlib.util
+from runpy import run_path
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo,
+    StringFileInfo,
+    StringStruct,
+    StringTable,
+    VarFileInfo,
+    VarStruct,
+    VSVersionInfo,
+)
 
 ROOT = Path(SPECPATH).resolve()
+app_info = run_path(str(ROOT / "src" / "__init__.py"))
+app_name = app_info["APP_NAME"]
+app_display_name = app_info["APP_DISPLAY_NAME"]
+version_parts = tuple(int(part) for part in app_info["__version__"].split("."))
+file_version = (version_parts + (0, 0, 0, 0))[:4]
+file_version_text = ".".join(str(part) for part in file_version)
+version_info = VSVersionInfo(
+    ffi=FixedFileInfo(filevers=file_version, prodvers=file_version, OS=0x40004, fileType=0x1),
+    kids=[
+        StringFileInfo([StringTable("080404B0", [
+            StringStruct("FileDescription", app_display_name),
+            StringStruct("FileVersion", file_version_text),
+            StringStruct("OriginalFilename", f"{app_name}.exe"),
+            StringStruct("ProductName", app_display_name),
+            StringStruct("ProductVersion", file_version_text),
+        ])]),
+        VarFileInfo([VarStruct("Translation", [0x0804, 1200])]),
+    ],
+)
 
 # ---------------------------------------------------------------------------
 # 1. 内嵌只读静态资源 + 首次运行可释放的默认外部配置/规则模板
 # ---------------------------------------------------------------------------
-datas: list[tuple[str, str]] = [
-    (str(ROOT / "assets" / "shundan_icon.png"), "assets"),
-    (str(ROOT / "assets" / "shundan_icon.ico"), "assets"),
-    (str(ROOT / "carriers.json"), "."),
-    (str(ROOT / "config" / "settings.json"), "config"),
-    (str(ROOT / "config" / "sort_presets.json"), "config"),
-]
-
-for svg_file in sorted((ROOT / "assets" / "icons").glob("*.svg")):
-    datas.append((str(svg_file), "assets/icons"))
-
-for rule_name in (
-    "00_sku_cluster_default.json",
-    "01_carrier_priority_zone.json",
-    "02_province_order_city.json",
-    "03_product_style_size.json",
-    "example_sku_plugin.py",
-    "README.md",
-):
-    rule_path = ROOT / "rules" / rule_name
-    if rule_path.is_file():
-        datas.append((str(rule_path), "rules"))
+public_files = run_path(str(ROOT / "packaging" / "public_files.py"))
+datas = list(public_files["assets"](ROOT))
 
 # ---------------------------------------------------------------------------
 # 2. 动态收集 zxing-cpp 与 PySide6 QtSvg 插件（杜绝单文件丢失 SVG 勾选/箭头图标）
@@ -105,7 +114,6 @@ excludes: list[str] = [
     "PySide6.QtMultimediaWidgets",
     "PySide6.QtSql",
     "PySide6.QtCharts",
-    "PySide6.QtPdf",
     "PySide6.QtPdfWidgets",
     "PySide6.QtBluetooth",
     "PySide6.QtNfc",
@@ -131,22 +139,30 @@ a = Analysis(
     optimize=0,
 )
 
+# A physical keyboard and native Windows IMEs are supported. Qt's separate
+# virtual-keyboard plugin and its QML runtime are not used by this desktop UI.
+def bundled(entry):
+    path = entry[0].replace(chr(92), "/").lower()
+    return not any(token in path for token in ("qtvirtualkeyboard", "qt6virtualkeyboard", "qt6qml", "qt6quick"))
+
+a.binaries = [entry for entry in a.binaries if bundled(entry)]
+a.datas = [entry for entry in a.datas if bundled(entry)]
 pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
-    name="顺单聚合打印台",
+    exclude_binaries=True,
+    name=app_name,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
-    runtime_tmpdir="runtime_tmp",
+    contents_directory="_internal",
     console=False,
+    version=version_info,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
@@ -154,3 +170,7 @@ exe = EXE(
     entitlements_file=None,
     icon=str(ROOT / "assets" / "shundan_icon.ico"),
 )
+
+# The installed application uses its immutable local runtime directly.
+# Only the setup program is a self-extracting single executable.
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name=app_name)

@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from . import runtime
+
 import time
-import uuid
+from copy import deepcopy
+import hashlib
+from . import print_plan, print_receipts
+from .history_db import _now_str
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -12,6 +17,7 @@ from .gdi_print import print_xps_via_gdi
 from .history_db import HistoryDB, IdempotencyConflictError
 from .models import (
     BATCH_STATE_FAILED,
+    BATCH_STATE_UNKNOWN,
     BATCH_STATE_SUBMITTED,
     WaybillRecord,
     ensure_record_page_id,
@@ -64,6 +70,26 @@ def _infer_batch_channel(segments: Sequence[PrintSegment], cfg: PrinterPrintSett
     return "gdi" if cfg.compat_gdi else "xps"
 
 
+def _uncertain(reply):
+    return (reply.get("unknown") or reply.get("job_id") or reply.get("submitted")
+            or reply.get("accepted") or reply.get("timeout") or
+            any(str(reply.get(k,"")).lower() in ("unknown","timeout","submitted","accepted","pending","超时","未知")
+                for k in ("state","status")))
+
+
+def _device(send, *args, **kwargs):
+    try:
+        reply = send(*args, **kwargs)
+        if not isinstance(reply,dict) or type(reply.get("ok")) is not bool:
+            raise ValueError("未获得明确设备回执")
+        if reply.get("unknown") or reply.get("timeout") or any(
+                str(reply.get(k,"")).lower() in ("unknown","timeout","超时","未知") for k in ("state","status")):
+            return dict(reply,ok=False,unknown=True)
+        return reply
+    except Exception as exc:
+        return dict(ok=False,unknown=True,error=str(exc))
+
+
 def execute_batch_print(
     records: Sequence[WaybillRecord],
     printer_name: str,
@@ -78,48 +104,59 @@ def execute_batch_print(
     verify_spooler: bool = False,
     verify_timeout_sec: float = 4.0,
     verify_fn=None,
+    approval=None,
 ) -> dict:
     """按顺序分段提交 XPS / GDI / RAW 作业，确保几何变换仅应用一次，并持久化三态批次。"""
+    runtime.require_formal()
     if print_settings is not None:
         cfg = print_settings
     elif print_settings_store is not None:
         cfg = print_settings_store.get(printer_name)
     else:
         cfg = PrinterPrintSettings()
+    cfg = deepcopy(cfg)
+    original = records
+    records = deepcopy(list(records))
     segments = split_into_segments(records)
     if not segments:
         return {"ok": False, "status": "失败", "error": "没有可打印的面单", "segments": []}
 
     locked_page_ids = [ensure_record_page_id(r) for r in records]
+    if len(set(locked_page_ids)) != len(locked_page_ids):
+        raise ValueError("同页重复，未提交")
     batch_channel = _infer_batch_channel(segments, cfg)
 
-    batch_info: dict | None = None
-    attempt_by_page_id: dict[str, str] = {}
-    if history_db is not None:
-        idem = (idempotency_key or "").strip() or f"auto_{uuid.uuid4().hex}"
-        try:
-            batch_info = history_db.begin_print_batch(
-                idem,
-                locked_page_ids,
-                printer_name,
-                channel=batch_channel,
-                is_reprint=is_reprint,
-                reprint_of_batch_id=reprint_of_batch_id,
-            )
-        except IdempotencyConflictError as exc:
-            return {
-                "ok": False,
-                "blocked": True,
-                "duplicate_submission": True,
-                "status": "已拦截",
-                "error": str(exc),
-                "existing_batch_id": exc.existing_batch.get("batch_id"),
-                "segments": [],
-            }
-        for att in batch_info.get("attempts", []):
-            attempt_by_page_id[str(att["page_id"])] = str(att["attempt_id"])
-            # 若同一页重复出现在批次中，也记录映射
+    try:
+        batch_info = print_plan.reserve(history_db,records,printer_name,cfg,approval,batch_channel,idempotency_key)
+    except (ValueError, OSError, IdempotencyConflictError) as exc:
+        return dict(ok=False, blocked=True, duplicate_submission=isinstance(exc, IdempotencyConflictError),
+                    status="已拦截",error=str(exc),segments=[])
+    attempt_by_page_id = {a["page_id"]:a["attempt_id"] for a in batch_info["attempts"]}
+    try:
+        result = _submit(history_db, batch_info, records, original, segments, cfg, printer_name, batch_channel,
+                         attempt_by_page_id, print_settings_store, log_path, verify_spooler, verify_timeout_sec, verify_fn)
+    except Exception:
+        print_receipts.recover(history_db,_now_str(),only=batch_info["batch_id"])
+        raise
+    if not result["verification"]["ok"]:
+        print_receipts.recover(history_db,_now_str(),only=batch_info["batch_id"])
+        final = history_db.get_print_batch(batch_info["batch_id"])
+        if any(a["status"]=="unknown" for a in final["attempts"]):
+            result["status"]="结果未明，须人工核实"
+            result["verification"].update(state="unknown",detail="结果未明，请先逐页核实出纸")
+            for rec in original:
+                state=history_db.get_page(rec.page_id)
+                if state and state["last_batch_id"]==final["batch_id"] and state["batch_state"]=="unknown":
+                    rec.batch_state="unknown"
+                    rec.print_status=print_receipts.status_text("unknown")
+    return result
 
+
+def _submit(history_db, batch_info, records, original, segments, cfg, printer_name, batch_channel,
+            attempt_by_page_id, print_settings_store, log_path, verify_spooler, verify_timeout_sec, verify_fn):
+    locked_page_ids = batch_info["locked_page_ids"]
+    is_reprint = batch_info["is_reprint"]
+    reprint_of_batch_id = batch_info["reprint_of_batch_id"]
     seg_results: list[dict] = []
     attempt_updates: list[dict] = []
     all_ok = True
@@ -135,12 +172,29 @@ def execute_batch_print(
         channel_used = seg.kind
         fallback_note = ""
 
-        if seg.kind == "RAW":
-            payload = build_raw_concat_bytes(seg.records)
-            res = print_raw_bytes(payload, printer_name, job_name=seg_title, copies=cfg.copies)
+        payload_hash = ""
+        if all_ok:
+            with history_db.batch_transaction(read_only=True) as con:
+                for rec in seg.records:
+                    owned=con.execute("""SELECT 1 FROM print_attempts a LEFT JOIN pages p USING(page_id)
+                        WHERE a.attempt_id=? AND a.status='submitting' AND (p.page_id IS NULL OR
+                        p.last_attempt_id=a.attempt_id)""",(attempt_by_page_id[rec.page_id],)).fetchone()
+                    if not owned:
+                        raise ValueError("尝试已撤销或已有新任务，停止余段")
+        if not all_ok:
+            res = dict(ok=False, error="前段未确认，本段未提交", job_id=None)
+        elif seg.kind == "RAW":
+            try:
+                payload = build_raw_concat_bytes(list(print_plan.raw_pages(seg.records)))
+            except Exception as exc:
+                res = dict(ok=False,error=str(exc))
+            else:
+                payload_hash = hashlib.sha256(payload).hexdigest()
+                res = _device(print_raw_bytes,payload,printer_name,job_name=seg_title,copies=cfg.copies)
             channel_used = "RAW"
         else:
-            specs = [PageSpec(r.source_path, r.page_index) for r in seg.records]
+            from .label_output import output_spec
+            specs = [output_spec(history_db,r) for r in seg.records]
             if cfg.compat_gdi or auto_prefer_gdi:
                 # GDI 兼容通道：XPS 重写器仅做无损页面合并保序，绝不提前烘焙偏移/缩放/多份
                 channel_used = "GDI"
@@ -151,7 +205,8 @@ def execute_batch_print(
                 except Exception as exc:  # noqa: BLE001
                     res = {"ok": False, "status": "失败", "job_id": None, "error": f"重写 XPS 失败: {exc}"}
                 else:
-                    res = print_xps_via_gdi(xps_bytes, printer_name, settings=cfg, job_name=seg_title)
+                    payload_hash = hashlib.sha256(xps_bytes).hexdigest()
+                    res = _device(print_xps_via_gdi,xps_bytes,printer_name,settings=cfg,job_name=seg_title)
             else:
                 # XPS 原生通道：由 XPS 重写器统一写入 PrintTicket 与几何变换
                 channel_used = "XPS"
@@ -162,15 +217,18 @@ def execute_batch_print(
                 except Exception as exc:  # noqa: BLE001
                     res = {"ok": False, "status": "失败", "job_id": None, "error": f"重写 XPS 失败: {exc}"}
                 else:
-                    res = print_xps_bytes(xps_bytes, printer_name, job_name=seg_title)
-                    if not res.get("ok"):
+                    payload_hash = hashlib.sha256(xps_bytes).hexdigest()
+                    res = _device(print_xps_bytes,xps_bytes,printer_name,job_name=seg_title)
+                    if res.get("ok") is False and not _uncertain(res):
                         # XPS 通道失败自动回退 GDI：必须重新生成无几何变换的干净 XPS，严禁双重偏移/缩放/份数！
                         xps_err = str(res.get("error", "") or "")
                         try:
                             gdi_clean_xps = build_reordered_xps_bytes(
                                 specs, print_settings=None, apply_geometry=False
                             )
-                            gdi_res = print_xps_via_gdi(
+                            channel_used = "GDI(回退)"
+                            payload_hash = hashlib.sha256(gdi_clean_xps).hexdigest()
+                            gdi_res = _device(print_xps_via_gdi,
                                 gdi_clean_xps, printer_name, settings=cfg, job_name=seg_title
                             )
                         except Exception as exc:  # noqa: BLE001
@@ -189,6 +247,7 @@ def execute_batch_print(
                                     pass
                             res = gdi_res
                         else:
+                            res = dict(gdi_res)
                             res["error"] = f"XPS失败({xps_err}); GDI回退也失败({gdi_res.get('error', '')})"
 
         seg_ok = bool(res.get("ok"))
@@ -197,13 +256,14 @@ def execute_batch_print(
         else:
             all_ok = False
 
-        status_label = "已打印(补打)" if (seg_ok and is_reprint) else ("已打印" if seg_ok else "失败")
-        page_batch_state = BATCH_STATE_SUBMITTED if seg_ok else BATCH_STATE_FAILED
+        page_batch_state = BATCH_STATE_SUBMITTED if seg_ok else (
+            BATCH_STATE_UNKNOWN if _uncertain(res) else BATCH_STATE_FAILED)
         job_id_str = "" if res.get("job_id") is None else str(res.get("job_id"))
 
         for r in seg.records:
             pid = ensure_record_page_id(r)
-            r.print_status = status_label
+            r.print_status = print_receipts.status_text(page_batch_state,r._action!="first")
+            r.selected = False
             r.batch_state = page_batch_state
             if batch_id:
                 r.last_batch_id = batch_id
@@ -221,21 +281,23 @@ def execute_batch_print(
             )
 
         note_parts = [f"分段{seg.index}/{total_segs}[{channel_used}]"]
-        if is_reprint:
-            note_parts.append("补打")
         if fallback_note:
             note_parts.append(fallback_note)
         if res.get("job_id"):
-            note_parts.append(f"JobId={res.get('job_id')}")
+            note_parts.append(f"JobId={res['job_id']}")
         if res.get("error"):
-            note_parts.append(str(res.get("error")))
+            note_parts.append(str(res["error"]))
         note_str = " | ".join(note_parts)
-
+        current = attempt_updates[-len(seg.records):]
+        print_receipts.update(history_db,batch_id,current,_now_str(),res.get("error",""),
+                              seg.records,printer_name,channel_used,payload_hash)
         if log_path is not None:
-            append_print_log(log_path, printer_name, seg.records, status_label, note_str)
-
-        if seg_ok and history_db is not None:
-            history_db.record_printed_batch(seg.records, printer_name)
+            for position,r in enumerate(seg.records,len(attempt_updates)-len(seg.records)+1):
+                label = {"first":"首打","duplicate":"授权重复","reprint":"补打"}[r._action]
+                try:
+                    append_print_log(log_path, printer_name, [r], r.print_status, note_str+" | "+label,first=position)
+                except OSError:
+                    pass
 
         seg_results.append(
             {
@@ -262,45 +324,16 @@ def execute_batch_print(
             except (TypeError, ValueError):
                 pass
 
-    if history_db is not None and batch_id:
-        final_batch_status = (
-            BATCH_STATE_SUBMITTED if all_ok else ("partial_failed" if any_ok else BATCH_STATE_FAILED)
-        )
-        history_db.update_batch_attempts(
-            batch_id,
-            attempt_updates,
-            batch_status=final_batch_status,
-            error_message=summary_err,
-        )
-        # 在操作日志记录提交/重打事件
-        if is_reprint:
-            ref_txt = f"（原批次：{reprint_of_batch_id}）" if reprint_of_batch_id else ""
+    final_batch_status = history_db.get_print_batch(batch_id)["status"]
+    for action,title in (("first","首打"),("duplicate","授权重复"),("reprint","补打")):
+        part=[r for r in records if r._action==action]
+        if part:
             history_db.add_operation_log(
-                "print_reprint" if all_ok else "print_error",
-                item_count=len(records),
-                batch_id=batch_id,
-                printer_name=printer_name,
-                status=final_batch_status,
-                summary=f"重新打印本批次 {len(records)} 单至「{printer_name}」[{batch_channel.upper()}]{ref_txt}"
-                + (f" · 失败：{summary_err}" if summary_err else ""),
-                meta={
-                    "channel": batch_channel.upper(),
-                    "spool_job_ids": spool_job_ids,
-                    "reprint_of_batch_id": reprint_of_batch_id,
-                },
-            )
-        else:
-            history_db.add_operation_log(
-                "print_submit" if all_ok else "print_error",
-                item_count=len(records),
-                batch_id=batch_id,
-                printer_name=printer_name,
-                status=final_batch_status,
-                summary=f"提交打印 {len(records)} 单至「{printer_name}」[{batch_channel.upper()}]"
-                + (f" · JobId={','.join(str(x) for x in spool_job_ids)}" if spool_job_ids else "")
-                + (f" · 失败：{summary_err}" if summary_err else ""),
-                meta={"channel": batch_channel.upper(), "spool_job_ids": spool_job_ids},
-            )
+                ("print_submit" if action=="first" else "print_reprint") if all_ok else "print_error",
+                item_count=len(part),batch_id=batch_id,printer_name=printer_name,status=final_batch_status,
+                summary=f"{title} {len(part)} 页 · {printer_name} · {final_batch_status}",
+                meta={"page_ids":[r.page_id for r in part],"channel":batch_channel,
+                      "reprint_of_batch_id":reprint_of_batch_id,"spool_job_ids":spool_job_ids})
 
     # 渲染与打印核验（仅在后台线程执行，绝不阻塞 UI）
     verification_dict: dict | None = None
@@ -313,8 +346,8 @@ def execute_batch_print(
                     spool_job_ids,
                     timeout_sec=verify_timeout_sec,
                 )
-            except TypeError:
-                vres = verifier(printer_name, spool_job_ids)
+            except Exception as exc:
+                vres = dict(ok=False,state="unknown",detail=str(exc))
             if isinstance(vres, SpoolVerificationResult):
                 verification_dict = vres.to_dict()
             elif isinstance(vres, dict):
@@ -345,6 +378,13 @@ def execute_batch_print(
         v_ok = bool(verification_dict.get("ok"))
         v_state = str(verification_dict.get("state") or ("verified" if v_ok else "verify_failed"))
         v_detail = str(verification_dict.get("detail") or "")
+        if all_ok and not v_ok:
+            for rec, item in zip(records,attempt_updates):
+                rec.selected=False
+                rec.batch_state=item["status"]=BATCH_STATE_UNKNOWN
+                rec.print_status="出纸结果未知，待人工核对"
+            history_db.update_batch_attempts(batch_id,attempt_updates,batch_status=BATCH_STATE_UNKNOWN,
+                                             error_message=v_detail)
         history_db.update_batch_verification(
             batch_id,
             verify_status="verified" if v_ok else v_state,
@@ -353,6 +393,17 @@ def execute_batch_print(
             log_event=bool(verify_spooler or (not v_ok)),
         )
 
+    latest=history_db.get_print_batch(batch_id)
+    if latest["status"]!="submitted" or latest["verify_status"]!="verified":
+        verification_dict["ok"]=False
+    for source, dest in zip(records,original):
+        page=history_db.get_page(source.page_id)
+        if page and page["last_attempt_id"]==source.last_attempt_id:
+            dest.batch_state=page["batch_state"]
+            dest.print_status=print_receipts.status_text(dest.batch_state,source._action!="first")
+            dest.selected=False
+            dest.last_batch_id=batch_id
+            dest.last_attempt_id=source.last_attempt_id
     return {
         "ok": all_ok,
         "partial_ok": any_ok and not all_ok,

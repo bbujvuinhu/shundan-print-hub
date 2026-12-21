@@ -131,6 +131,8 @@ class PrintSettingsStore:
         key = (printer_name or "").strip()
         if key in self._printers:
             return PrinterPrintSettings.from_dict(asdict(self._printers[key]))
+        if "QR-368BT" in key.upper() or key == "安全试用 · 仅预览":
+            return PrinterPrintSettings(paper_preset="76x130")
         return PrinterPrintSettings()
 
     def set(self, printer_name: str, settings: PrinterPrintSettings) -> None:

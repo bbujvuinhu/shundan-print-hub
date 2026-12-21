@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -66,6 +67,7 @@ class WaybillDetailDrawer(QFrame):
     collapse_requested = Signal()
     tracking_copied = Signal(str)
     reprocess_requested = Signal(str)  # page_id
+    goods_requested = Signal(str)
     manual_override_requested = Signal(str)  # page_id
     preview_requested = Signal(str)  # page_id
     full_preview_requested = Signal(str, bytes)  # (title, png_bytes)
@@ -103,7 +105,7 @@ class WaybillDetailDrawer(QFrame):
         top_lay.addWidget(lbl_title)
         top_lay.addStretch(1)
 
-        self.btn_collapse = QPushButton("收起 ▸")
+        self.btn_collapse = QPushButton("收起")
         self.btn_collapse.setProperty("variant", "subtle")
         self.btn_collapse.setFixedHeight(24)
         self.btn_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -137,6 +139,7 @@ class WaybillDetailDrawer(QFrame):
         content = QWidget()
         content.setStyleSheet("background: transparent;")
         self._content_lay = QVBoxLayout(content)
+        self._content_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self._content_lay.setContentsMargins(10, 10, 10, 10)
         self._content_lay.setSpacing(8)
 
@@ -305,6 +308,9 @@ class WaybillDetailDrawer(QFrame):
         self.lbl_order_remark.setStyleSheet(
             f"font-size: 12px; color: {COLORS['ink_primary']}; border: none; background: transparent;"
         )
+        lbl_rem_t.setMinimumHeight(16)
+        self.lbl_order_remark.setMinimumHeight(18)
+        self.lbl_order_remark.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         rem_lay.addWidget(lbl_rem_t)
         rem_lay.addWidget(self.lbl_order_remark)
         self.remark_box.hide()
@@ -422,6 +428,9 @@ class WaybillDetailDrawer(QFrame):
         self.preview_image_label.hide()
         lay.addWidget(self.preview_image_label)
 
+        self.btn_ad=QPushButton("去广告与替换文字")
+        self.btn_ad.setMinimumHeight(28)
+        lay.addWidget(self.btn_ad)
         self.btn_hide_preview = QPushButton("重新遮罩原单预览")
         self.btn_hide_preview.setProperty("variant", "subtle")
         self.btn_hide_preview.setFixedHeight(24)
@@ -495,7 +504,8 @@ class WaybillDetailDrawer(QFrame):
             + (f"  ·  子母件 {safe['piece_label']}" if safe.get("piece_label") else "")
         )
         src_desc = f"{safe['source_file'] or safe['source_job'] or '未知来源'} · P{safe['page_index']}"
-        self.lbl_meta.setText(f"{pid}  |  {src_desc}")
+        self.lbl_meta.setText(src_desc)
+        self.lbl_meta.setToolTip(pid)
 
         # 2. 风险/待核动作条
         has_risk = bool(
@@ -552,6 +562,22 @@ class WaybillDetailDrawer(QFrame):
             )
             self._items_container.addWidget(lbl_fb)
 
+        if record.goods_review:
+            source = record.goods_origin
+            if getattr(record, "_dispatch_issue", ""):
+                source += " + 装箱表"
+            issue = QLabel(f"{record.goods_reason}  ·  原页 {record.page_index}  ·  {source}\n{record.goods_review}")
+            issue.setTextFormat(Qt.TextFormat.PlainText)
+            issue.setWordWrap(True)
+            issue.setStyleSheet("color:#975A16;background:#FFF4DF;padding:5px;")
+            self._items_container.addWidget(issue)
+            action = QPushButton(record.goods_action)
+            action.setObjectName("GoodsAction")
+            action.setStyleSheet("QPushButton#GoodsAction {background:#204e8d; color:white; "
+                                 "border:1px solid #204e8d; font-weight:600;} "
+                                 "QPushButton#GoodsAction:hover {background:#143864;}")
+            action.clicked.connect(lambda _=False,p=pid: self.goods_requested.emit(p))
+            self._items_container.addWidget(action)
         order_rem = (safe.get("order_remark") or "").strip()
         if order_rem:
             self.lbl_order_remark.setText(order_rem)
@@ -604,6 +630,8 @@ class WaybillDetailDrawer(QFrame):
         name_text = str(item.get("name") or item.get("text") or "未命名商品")
         lbl_name = QLabel(name_text)
         lbl_name.setWordWrap(True)
+        lbl_name.setMinimumHeight(18)
+        lbl_name.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         lbl_name.setStyleSheet(
             f"font-size: 12px; font-weight: 600; color: {COLORS['ink_primary']}; border: none; background: transparent;"
         )
@@ -633,6 +661,7 @@ class WaybillDetailDrawer(QFrame):
         if meta_parts:
             lbl_meta = QLabel(" · ".join(meta_parts))
             lbl_meta.setWordWrap(False)
+            lbl_meta.setMinimumHeight(16)
             lbl_meta.setStyleSheet(
                 f"font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;"
                 f"color: {COLORS['ink_secondary']}; border: none; background: transparent;"

@@ -467,8 +467,8 @@ class RulesAndSortPage(QWidget):
 # ---------------------------------------------------------------------------
 class PrintLedgerPage(QWidget):
     """打印台账双层级视图：
-    - 大页面总览：按发货日期时间节点（发货簿）展示已完成打印批次，支持勾选多个时间节点合并导出为一张表格，
-      顶部全局快搜可跨全部发货簿秒查运单号并显示对应发货日期时间；
+    - 大页面总览：按打印归档时间节点（发货簿）展示已完成打印批次，支持勾选多个时间节点合并导出为一张表格，
+      顶部全局快搜可跨全部发货簿秒查运单号并显示对应打印归档时间；
     - 下钻明细视图：点击某个发货簿时间节点进入当时发货面单数据，支持右键重打、导出当前发货簿，
       且页内搜索严格仅在当前发货簿的当前页面可见显示文本中搜索（绝不跨批次，绝不搜隐藏字段）。
     """
@@ -488,7 +488,7 @@ class PrintLedgerPage(QWidget):
         super().__init__(parent)
         self._history_db = history_db
         self._books: list[dict[str, Any]] = []
-        self._tasks: list[dict[str, Any]] = []  # 全局搜索结果或当前全部已完成面单
+        self._tasks: list[dict[str, Any]] = []  # 全局搜索结果或当前全部已打印归档面单
         self._book_tasks: list[dict[str, Any]] = []  # 当前下钻发货簿的全部面单
         self._current_book_batch_id: str = ""
         self._current_book_completed_at: str = ""
@@ -527,9 +527,9 @@ class PrintLedgerPage(QWidget):
         # 顶栏
         top = QHBoxLayout()
         top.setSpacing(8)
-        title = QLabel("打印台账（发货簿与已完成任务）")
-        title.setProperty("role", "view-title")
-        self.lbl_summary = QLabel("共 0 个发货簿 · 0 张已完成面单")
+        title = QLabel("发货簿 · 打印归档")
+        title.setProperty("role", "workspace-title")
+        self.lbl_summary = QLabel("共 0 个发货簿 · 0 张已打印归档面单")
         self.lbl_summary.setStyleSheet(
             f"font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px; font-weight: 600;"
             f"color: {COLORS['emerald']}; background: {COLORS['emerald_bg']};"
@@ -566,7 +566,7 @@ class PrintLedgerPage(QWidget):
         f_lay.setSpacing(8)
 
         self.edt_search = QLineEdit()
-        self.edt_search.setPlaceholderText("大页面全局快搜：输入运单号、商品名称 / SKU、三段码、省/市、快递或备注，跨全部发货簿快速定位并显示发货时间…")
+        self.edt_search.setPlaceholderText("搜索全部打印归档中的运单、商品、SKU、快递或备注…")
         self.edt_search.setClearButtonEnabled(True)
         self.edt_search.setFixedHeight(30)
         self._search_timer = QTimer(self)
@@ -634,7 +634,7 @@ class PrintLedgerPage(QWidget):
 
         self.tbl_books = QTableWidget(0, 7)
         self.tbl_books.setHorizontalHeaderLabels(
-            ["选", "发货日期时间（点击进入发货簿）", "批次号", "单数", "目标打印机", "快递分布摘要", "操作"]
+            ["选", "打印归档时间（点击进入发货簿）", "批次号", "单数", "目标打印机", "快递分布摘要", "操作"]
         )
         self.tbl_books.verticalHeader().setVisible(False)
         self.tbl_books.verticalHeader().setDefaultSectionSize(40)
@@ -658,7 +658,7 @@ class PrintLedgerPage(QWidget):
         bw_lay.addWidget(self.tbl_books, stretch=1)
 
         hint_books = QLabel(
-            "提示：每次打印归档均生成一个独立「发货簿」日期时间节点。勾选多个时间节点后点击上方自定义规则按钮即可合并导出为同一张 Excel；点击任意行或「进入发货簿」查看当时面单并支持右键重打。"
+            "这里按打印时间归档，不能证明已发。查今日已发请到「文档助手」。勾选多次打印可合并导出，进入发货簿后右键可重打。"
         )
         hint_books.setProperty("role", "muted")
         hint_books.setWordWrap(True)
@@ -673,7 +673,7 @@ class PrintLedgerPage(QWidget):
 
         sr_bar = QHBoxLayout()
         sr_bar.setSpacing(8)
-        self.lbl_global_search_banner = QLabel("全局搜索命中 0 条面单（显示所属发货日期时间）")
+        self.lbl_global_search_banner = QLabel("全局搜索命中 0 条面单（显示所属打印归档时间）")
         self.lbl_global_search_banner.setStyleSheet(
             f"font-size: 12px; font-weight: 600; color: {COLORS['primary']};"
         )
@@ -696,7 +696,7 @@ class PrintLedgerPage(QWidget):
         self.tbl_completed = QTableWidget(0, 11)
         self.tbl_completed.setHorizontalHeaderLabels(
             [
-                "发货日期时间",
+                "打印归档时间",
                 "批次号",
                 "目标打印机",
                 "快递",
@@ -947,7 +947,7 @@ class PrintLedgerPage(QWidget):
         self._checked_book_keys &= valid_keys
 
         # 刷新大页面统计
-        self.lbl_summary.setText(f"共 {len(self._books)} 个发货簿 · {self._total_count} 张已完成面单")
+        self.lbl_summary.setText(f"共 {len(self._books)} 个发货簿 · {self._total_count} 张已打印归档面单")
 
         # 若当前正处于下钻发货簿详情视图，同步刷新该发货簿数据（若该发货簿已被清理则退回总览）
         if self.view_stack.currentIndex() == 1:
@@ -958,7 +958,7 @@ class PrintLedgerPage(QWidget):
             else:
                 self.back_to_overview()
 
-        # 若有全局搜索词或按快递筛选 -> 展示跨批次全局快搜结果（含所属发货日期时间）
+        # 若有全局搜索词或按快递筛选 -> 展示跨批次全局快搜结果（含所属打印归档时间）
         if kw or carrier:
             self.overview_body_stack.setCurrentIndex(1)
             self._tasks = self._history_db.list_completed_tasks(
@@ -968,7 +968,7 @@ class PrintLedgerPage(QWidget):
                 limit=1000,
             )
             self.lbl_global_search_banner.setText(
-                f"全局快搜命中 {len(self._tasks)} / 共 {self._total_count} 张已完成面单（已标注所属发货日期时间）"
+                f"全局快搜命中 {len(self._tasks)} / 共 {self._total_count} 张已打印归档面单（已标注所属打印归档时间）"
             )
             self._populate_global_search_table(self._tasks)
         else:
@@ -1318,7 +1318,7 @@ class PrintLedgerPage(QWidget):
             self.open_shipping_book(str(t.get("batch_id") or ""), str(t.get("completed_at") or ""))
 
     def build_context_menu(self, selected: Sequence[dict[str, Any]], *, allow_enter_book: bool = False) -> QMenu:
-        """构建已完成面单右键上下文菜单（支持单选与多选，便于自动化 GUI 测试断言）。"""
+        """构建已打印归档面单右键上下文菜单（支持单选与多选，便于自动化 GUI 测试断言）。"""
         menu = QMenu(self)
         sel = list(selected)
         if not sel:
@@ -1464,7 +1464,7 @@ class SettingsPage(QWidget):
         tn_lay.setContentsMargins(16, 10, 16, 10)
         tn_lay.setSpacing(10)
 
-        title = QLabel("设备与系统设置")
+        title = QLabel("设备与设置")
         title.setProperty("role", "view-title")
         title.setStyleSheet("border: none; background: transparent;")
         tn_lay.addWidget(title)
@@ -1559,15 +1559,15 @@ class SettingsPage(QWidget):
         self.lbl_vp_spool = self.lbl_vp_channel
 
         lbl_protect = QLabel(
-            "仅监听本机回环 127.0.0.1（绝不转发至真机），彻底摆脱 KeepPrintedJobs 依赖并支持离线保单补收；"
-            "安装/卸载严格保护系统默认打印机与真实热敏机，并保留全部历史与日志。"
+            "正式模式只在本机收单，不自动出纸。新电脑请点安装或修复，"
+            "授权后选择「聚合单打印助手」发送面单。"
         )
         lbl_protect.setWordWrap(True)
         lbl_protect.setStyleSheet(f"font-size: 12px; color: {COLORS['emerald']}; border: none; background: transparent;")
 
         vp_form.addRow(_make_kv_key("运行状态"), self.lbl_vp_detail)
         vp_form.addRow(_make_kv_key("本地拦截通道"), self.lbl_vp_channel)
-        vp_form.addRow(_make_kv_key("安全保护承诺"), lbl_protect)
+        vp_form.addRow(_make_kv_key("打印保护"), lbl_protect)
         vp_lay.addWidget(vp_kv)
 
         vp_btns = QHBoxLayout()
@@ -1781,7 +1781,7 @@ class SettingsPage(QWidget):
         col_lay.addLayout(col_top)
 
         lbl_col_hint = QLabel(
-            "勾选在「面单工作台」主表格中显示的列；「选/序」「快递」「运单号」为必显列不可取消。"
+            "勾选在「面单工作台」主表格中显示的列；「选/序」「快递」「运单号」「AI 状态」为必显列不可取消。"
             "也可在工作台表头右键快速隐藏列，或按住业务列头左右拖动自由调整列顺序（实时持久化生效）。"
         )
         lbl_col_hint.setWordWrap(True)
@@ -1924,7 +1924,7 @@ class SettingsPage(QWidget):
         )
 
         st_form.addRow(_make_kv_key("当前保存目录"), self.lbl_storage_dir)
-        st_form.addRow(_make_kv_key("零 C 盘覆盖"), self.lbl_storage_scope)
+        st_form.addRow(_make_kv_key("数据位置"), self.lbl_storage_scope)
         st_form.addRow(_make_kv_key("保存模式"), self.lbl_storage_mode)
         st_lay.addWidget(st_kv)
 
@@ -1973,7 +1973,7 @@ class SettingsPage(QWidget):
         lbl_pf_t.setStyleSheet("border: none;")
         pf_lay.addWidget(lbl_pf_t)
 
-        self.chk_autostart_minimized = QCheckBox("开机自动启动并最小化到系统托盘（推荐，开机即后台守候 19000 收单通道）")
+        self.chk_autostart_minimized = QCheckBox("开机自动启动")
         self.chk_autostart_minimized.setChecked(False)
         self.chk_autostart_minimized.toggled.connect(self.autostart_toggled.emit)
         pf_lay.addWidget(self.chk_autostart_minimized)
@@ -1986,12 +1986,14 @@ class SettingsPage(QWidget):
         self.chk_dup_beep.setChecked(True)
         self.chk_allow_py_plugins = QCheckBox("允许加载 rules/*.py 自定义 Python 排序插件（默认仅自动加载安全的 .json 规则）")
         self.chk_allow_py_plugins.setChecked(False)
+        self.chk_reduce_motion = QCheckBox("减少队列、AI 和状态提示动效")
 
         for cb in (
             self.chk_minimize_tray,
             self.chk_privacy_redacted,
             self.chk_dup_beep,
             self.chk_allow_py_plugins,
+            self.chk_reduce_motion,
         ):
             cb.toggled.connect(self._emit_prefs)
             pf_lay.addWidget(cb)
@@ -2064,6 +2066,18 @@ class SettingsPage(QWidget):
             f"font-size: 11px; color: {COLORS['emerald']}; border: none; background: transparent;"
         )
         cb_lay.addWidget(lbl_clean_guard)
+        from .. import runtime
+        if runtime.formal():
+            lbl_clean_t.setText("目录保护 · 仅手动清理")
+            for b in clean_box.findChildren(QPushButton):
+                if b != self.btn_cleanup_now:
+                    b.hide()
+            self.sp_cleanup_days.hide()
+            lbl_clean_tail.hide()
+            self.chk_auto_cleanup.hide()
+            self.btn_cleanup_now.setText("检测、清理与恢复")
+            self.btn_cleanup_now.setToolTip("查看受保护的原件和可恢复清理预览")
+            lbl_clean_guard.setText("保留待打任务、已打原件和全部历史。只允许将可核对的冗余副本移入恢复区。")
         pf_lay.addWidget(clean_box)
 
         pf_btns = QHBoxLayout()
@@ -2283,7 +2297,7 @@ class SettingsPage(QWidget):
             keyword=kw,
             limit=300,
         )
-        all_batches = self._history_db.list_print_batches(limit=200)
+        all_batches = self._history_db.unresolved()
         unknown_cnt = sum(1 for b in all_batches if b.get("status") == BATCH_STATE_UNKNOWN)
         self.btn_open_unknown.setEnabled(unknown_cnt > 0)
         self.lbl_log_summary.setText(
@@ -2624,7 +2638,7 @@ class SettingsPage(QWidget):
                 "border-radius: 10px; padding: 2px 10px;"
             )
         else:
-            self.lbl_storage_badge.setText(f"{drive_label} 盘 · 零 C 盘写入")
+            self.lbl_storage_badge.setText(f"{drive_label} 盘 · 本地数据")
             self.lbl_storage_badge.setStyleSheet(
                 f"font-size: 11px; font-weight: 600; color: {COLORS['emerald']};"
                 f"background: {COLORS['emerald_bg']}; border: 1px solid {COLORS['emerald_border']};"
@@ -2663,6 +2677,7 @@ class SettingsPage(QWidget):
         allow_python_plugins: bool = False,
         auto_cleanup_enabled: bool = False,
         auto_cleanup_days: int = 14,
+        reduce_motion: bool = False,
     ) -> None:
         for cb, val in (
             (self.chk_minimize_tray, minimize_to_tray),
@@ -2670,6 +2685,7 @@ class SettingsPage(QWidget):
             (self.chk_dup_beep, duplicate_beep),
             (self.chk_allow_py_plugins, allow_python_plugins),
             (self.chk_auto_cleanup, auto_cleanup_enabled),
+            (self.chk_reduce_motion, reduce_motion),
         ):
             cb.blockSignals(True)
             cb.setChecked(bool(val))
@@ -2705,5 +2721,6 @@ class SettingsPage(QWidget):
                 "allow_python_plugins": self.chk_allow_py_plugins.isChecked(),
                 "auto_cleanup_enabled": self.chk_auto_cleanup.isChecked(),
                 "auto_cleanup_days": int(self.sp_cleanup_days.value()),
+                "reduce_motion": self.chk_reduce_motion.isChecked(),
             }
         )

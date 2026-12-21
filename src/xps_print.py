@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from . import runtime
+
 import ctypes
 import time
 from ctypes import wintypes
@@ -114,6 +116,7 @@ def _hresult_text(hr: int) -> str:
 
 def list_printers(exclude_names: set[str] | None = None) -> list[str]:
     """快速枚举本机及已连接的 Windows 打印机名称。"""
+    runtime.require_formal()
     ws = _get_winspool()
     flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS
     needed = DWORD(0)
@@ -142,7 +145,8 @@ def print_xps_file(
     job_name: str = "聚合单打印助手",
     timeout_ms: int = 60000,
 ) -> dict:
-    return print_xps_bytes(Path(xps_path).read_bytes(), printer_name, job_name, timeout_ms)
+    from .vault import read
+    return print_xps_bytes(read(xps_path), printer_name, job_name, timeout_ms)
 
 
 def print_xps_bytes(
@@ -152,6 +156,7 @@ def print_xps_bytes(
     timeout_ms: int = 60000,
 ) -> dict:
     """通过 Windows StartXpsPrintJob 将 XPS 字节流作为一个作业提交到目标打印机。"""
+    runtime.require_formal()
     start = time.monotonic()
     event = _kernel32.CreateEventW(None, True, False, None)
     if not event:
@@ -182,6 +187,7 @@ def print_xps_bytes(
                 "ok": False,
                 "status": "失败",
                 "job_id": None,
+                "unknown": bool(job or stream),
                 "error": f"StartXpsPrintJob 失败: {_hresult_text(hr)}",
             }
         if not stream:
@@ -189,6 +195,7 @@ def print_xps_bytes(
                 "ok": False,
                 "status": "失败",
                 "job_id": None,
+                "unknown": True,
                 "error": "StartXpsPrintJob 未返回写入流",
             }
 
@@ -202,7 +209,7 @@ def print_xps_bytes(
             hr = write_fn(stream, buf, len(chunk), ctypes.byref(written))
             if hr != 0 or not (0 < written.value <= len(chunk)):
                 return {
-                    "ok": False,
+                    "ok": False, "unknown": bool(stream),
                     "status": "失败",
                     "job_id": None,
                     "error": f"XPS 流写入失败: {_hresult_text(hr)}",
@@ -212,7 +219,7 @@ def print_xps_bytes(
         hr = close_fn(stream)
         if hr != 0:
             return {
-                "ok": False,
+                "ok": False, "unknown": bool(stream),
                 "status": "失败",
                 "job_id": None,
                 "error": f"XPS 流关闭失败: {_hresult_text(hr)}",
@@ -222,7 +229,7 @@ def print_xps_bytes(
         elapsed_ms = round((time.monotonic() - start) * 1000.0, 1)
         if wait == WAIT_TIMEOUT:
             return {
-                "ok": False,
+                "ok": False, "unknown": bool(stream),
                 "status": "失败",
                 "job_id": None,
                 "error": f"等待打印完成超时 ({timeout_ms}ms)",
@@ -230,7 +237,7 @@ def print_xps_bytes(
             }
         if wait != WAIT_OBJECT_0 or not job:
             return {
-                "ok": False,
+                "ok": False, "unknown": bool(stream),
                 "status": "失败",
                 "job_id": None,
                 "error": f"等待打印事件异常 wait={wait}",
@@ -242,7 +249,7 @@ def print_xps_bytes(
         st_hr = get_status(job, ctypes.byref(st))
         if st_hr != 0:
             return {
-                "ok": False,
+                "ok": False, "unknown": bool(stream),
                 "status": "失败",
                 "job_id": None,
                 "error": f"读取作业状态失败: {_hresult_text(st_hr)}",
@@ -259,7 +266,7 @@ def print_xps_bytes(
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
         return {
-            "ok": False,
+            "ok": False, "unknown": bool(stream),
             "status": "失败",
             "job_id": int(st.jobId),
             "error": f"打印作业未完成 completion={st.completion} {_hresult_text(st.jobStatus)}",
@@ -267,7 +274,7 @@ def print_xps_bytes(
         }
     except OSError as exc:
         return {
-            "ok": False,
+            "ok": False, "unknown": bool(stream),
             "status": "失败",
             "job_id": None,
             "error": f"{type(exc).__name__}: {exc}",

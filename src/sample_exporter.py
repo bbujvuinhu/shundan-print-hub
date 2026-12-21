@@ -1,85 +1,67 @@
-"""一键「导出样本包」模块：把选中或识别失败的面单原件打包成 zip，用于后期补模板。"""
-
+"""Export selected pages only. Do not bundle source files or contact details in the index."""
 from __future__ import annotations
 
-import json
-import zipfile
 from datetime import datetime
+from hashlib import sha256
+import json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Sequence
+from zipfile import ZIP_DEFLATED, ZipFile
 
+from . import runtime, vault
 from .mdparse import WaybillRecord
+from .raw_parser import split_raw_labels
 from .xps_rewriter import PageSpec, build_reordered_xps_bytes
 
 
-def export_sample_package(
-    records: Sequence[WaybillRecord],
-    output_zip: str | Path,
-) -> tuple[Path, int]:
-    """将指定记录的清单、单页抽取原件及原始文件打包为 zip。
+def _selected_page(rec: WaybillRecord) -> tuple[str, bytes]:
+    if not rec.source_path or rec.page_index < 1:
+        raise ValueError("缺少单页原件，未导出")
+    source = runtime.local(rec.source_path)
+    digest = rec.file_sha256 or rec.source_hash
+    if not source.is_file() or not digest:
+        raise ValueError("缺少原件或无法核对来源，未导出")
+    if rec.source_format == "XPS":
+        spec = PageSpec(source, rec.page_index, expected_sha=digest)
+        return "xps", build_reordered_xps_bytes([spec])
+    lang = rec.raw_lang.upper()
+    if rec.source_format == "RAW" and lang in {"TSPL", "ZPL", "CPCL", "EPL"}:
+        data = vault.read(source)
+        if sha256(data).hexdigest() != digest:
+            raise ValueError("原件已更换，请重开核对")
+        pages = split_raw_labels(data, lang)
+        if rec.page_index <= len(pages) and rec.raw_payload and pages[rec.page_index - 1] == rec.raw_payload:
+            return lang.lower(), rec.raw_payload
+    raise ValueError("无法安全拆分此页，未导出整份原件")
 
-    返回 (zip_path, exported_count)。
-    """
-    out = Path(output_zip)
-    out.parent.mkdir(parents=True, exist_ok=True)
+
+def export_sample_package(records: Sequence[WaybillRecord], output_zip: str | Path) -> tuple[Path, int]:
+    """The selected page itself may contain personal information. Keep the ZIP private."""
     if not records:
         raise ValueError("没有可导出的样本记录")
-
-    manifest_items: list[dict] = []
-    added_originals: dict[str, str] = {}
-
-    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for idx, rec in enumerate(records, start=1):
-            src_path = Path(rec.source_path) if rec.source_path else None
-            orig_arc = ""
-            if src_path and src_path.is_file():
-                key = str(src_path.resolve()).lower()
-                if key not in added_originals:
-                    arc_name = f"originals/{len(added_originals) + 1:03d}_{src_path.name}"
-                    zf.write(src_path, arcname=arc_name)
-                    added_originals[key] = arc_name
-                orig_arc = added_originals[key]
-
-            page_arc = ""
-            if rec.source_format == "RAW" and rec.raw_payload:
-                ext = f".{(rec.raw_lang or 'raw').lower().replace('/', '_')}"
-                page_arc = f"pages/{idx:03d}_{rec.tracking_no or 'unknown'}{ext}"
-                zf.writestr(page_arc, rec.raw_payload)
-            elif rec.source_format == "XPS" and src_path and src_path.is_file() and rec.page_index > 0:
-                try:
-                    single_bytes = build_reordered_xps_bytes([PageSpec(src_path, rec.page_index)])
-                    page_arc = f"pages/{idx:03d}_p{rec.page_index}_{rec.tracking_no or 'unknown'}.xps"
-                    zf.writestr(page_arc, single_bytes)
-                except Exception:
-                    page_arc = ""
-
-            manifest_items.append(
-                {
-                    "index": idx,
-                    "source_file": rec.source_file,
-                    "source_format": rec.source_format,
-                    "raw_lang": rec.raw_lang,
-                    "page_index": rec.page_index,
-                    "carrier": rec.carrier,
-                    "tracking_no": rec.tracking_no,
-                    "three_seg_code": rec.three_seg_code,
-                    "province": rec.province,
-                    "city": rec.city,
-                    "recipient": rec.recipient,
-                    "address": rec.address,
-                    "product_info": rec.product_info,
-                    "parse_method": rec.parse_method,
-                    "remark": rec.remark,
-                    "original_archive_path": orig_arc,
-                    "page_archive_path": page_arc,
-                }
-            )
-
-        manifest = {
-            "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "count": len(records),
-            "items": manifest_items,
-        }
-        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
-
-    return out, len(records)
+    out = runtime.local(Path(output_zip).absolute())
+    if out.suffix.lower() != ".zip":
+        raise ValueError("请选择 ZIP 文件")
+    if vault.active and out.is_relative_to(vault.active.root) and not out.is_relative_to(vault.active.root / "exports"):
+        raise ValueError("请保存到导出文件夹或库外")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    items = []
+    with NamedTemporaryFile(dir=out.parent, prefix=".sample-", suffix=".tmp", delete=False) as handle:
+        temp = Path(handle.name)
+    try:
+        with ZipFile(temp, "w", compression=ZIP_DEFLATED) as archive:
+            for idx, rec in enumerate(records, 1):
+                suffix, page = _selected_page(rec)
+                name = f"pages/{idx:03d}.{suffix}"
+                archive.writestr(name, page)
+                items.append({"index": idx, "source_format": rec.source_format,
+                              "page_index": rec.page_index, "page_archive_path": name})
+            manifest = {"exported_at": datetime.now().isoformat(timespec="seconds"),
+                        "count": len(items), "items": items}
+            archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        os.replace(temp, out)
+    finally:
+        temp.unlink(missing_ok=True)
+    return out, len(items)

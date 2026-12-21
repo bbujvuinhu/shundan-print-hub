@@ -173,7 +173,7 @@ def _write_header_row(ws, headers: Sequence[str]) -> None:
 
 def _write_data_row(ws, row_idx: int, headers: Sequence[str], row_values: Sequence[Any]) -> None:
     for col_idx, (col_name, val) in enumerate(zip(headers, row_values), start=1):
-        if col_name in _STRICT_TEXT_COLUMNS:
+        if col_name in _STRICT_TEXT_COLUMNS or isinstance(val, str):
             str_val = "" if val is None else str(val)
             cell = ws.cell(row=row_idx, column=col_idx, value=str_val)
             cell.data_type = "s"
@@ -683,7 +683,7 @@ def export_by_custom_rule_xlsx(
             if not item_slices:
                 item_slices = [(fallback_prod, "")]
         else:
-            item_slices = [(fallback_prod, 1 if fallback_prod else "")]
+            item_slices = [(fallback_prod, "")]
 
         for prod_line, qty_out in item_slices:
             cur_row += 1
@@ -712,6 +712,8 @@ def export_by_custom_rule_xlsx(
                     cell.number_format = _TEXT_NUMBER_FORMAT
                 else:
                     cell = ws.cell(row=cur_row, column=col_idx, value=val)
+                    if isinstance(val, str):
+                        cell.data_type = "s"
                 cell.font = _BODY_FONT
                 cell.border = _CELL_BORDER
                 cell.alignment = Alignment(

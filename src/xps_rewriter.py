@@ -82,6 +82,8 @@ class PageSpec:
 
     source_path: str | Path
     page_index: int  # 1-based
+    layout: dict | None = None
+    expected_sha: str = ""
 
 
 class _SourceXpsArchive:
@@ -90,6 +92,7 @@ class _SourceXpsArchive:
     def __init__(self, path: Path):
         self.path = path
         data = read_file_shared(path)
+        self._original = data
         bio = io.BytesIO(data)
         if not zipfile.is_zipfile(bio):
             raise ValueError(f"不是有效的 XPS/ZIP 文件: {path}")
@@ -131,6 +134,13 @@ class _SourceXpsArchive:
             ]
 
         self._parse_content_types()
+
+    @property
+    def sha(self):
+        import hashlib
+        if not hasattr(self,"_sha"):
+            self._sha = hashlib.sha256(self._original).hexdigest()
+        return self._sha
 
     def resolve_key(self, raw_path: str) -> str | None:
         cleaned = posixpath.normpath(raw_path.lstrip("/"))
@@ -538,6 +548,12 @@ def build_reordered_xps_bytes(
 
     for out_idx, spec in enumerate(pages, start=1):
         arch, src_id = get_archive(spec.source_path)
+        if spec.expected_sha:
+            import hashlib
+            if not hasattr(arch, "_stamp"):
+                arch._stamp = hashlib.sha256(arch._original).hexdigest()
+            if arch._stamp != spec.expected_sha:
+                raise ValueError("预览后原件被替换，拒绝渲染")
         orig_fpage_key = arch.get_page_part(spec.page_index)
         orig_fpage_bytes = arch.parts[orig_fpage_key]
         fpage_text = _normalize_oxps_text(orig_fpage_bytes.decode("utf-8"))
@@ -545,8 +561,16 @@ def build_reordered_xps_bytes(
         width, height = _extract_page_dimensions(fpage_text)
         page_rels: list[tuple[str, str]] = []
 
+        if spec.layout:
+            from .ad_footer import rewrite
+            resource = f"Documents/1/Edited/p{out_idx}.png"
+            fpage_text, png = rewrite(spec, arch, fpage_text, resource)
+            out_parts[resource] = png
+            out_content_types[resource] = "image/png"
+            page_rels.append((resource, REL_REQUIRED_RES))
+
         # 1. 先处理源 .fpage.rels 中声明的所有关系
-        for rel_target, rel_type in arch.get_rels_for_part(orig_fpage_key):
+        for rel_target, rel_type in (() if spec.layout else arch.get_rels_for_part(orig_fpage_key)):
             if "discard" in rel_target.lower() or "discard" in rel_type.lower():
                 continue
             # ECMA-388 §11.1：每个 FixedPage 最多只能有一个 PrintTicket 关系，且不得与作业级 PrintTicket 冲突或重复

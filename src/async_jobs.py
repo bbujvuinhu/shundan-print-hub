@@ -11,9 +11,15 @@
 
 from __future__ import annotations
 
+from . import runtime
+
+import hashlib
 import threading
+import time
 import uuid
+from copy import deepcopy
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -22,7 +28,7 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 from .batch_printer import execute_batch_print
 from .excel_export import export_screen_order_xlsx
 from .history_db import HistoryDB, check_record_duplicate_detail, compute_file_sha256
-from .image_xps import enrich_xps_page_with_roi_ocr
+from .image_xps import enrich_xps_page_with_roi_ocr, ImageResources
 from .mdparse import (
     collect_input_files,
     extract_page_glyphs_and_size,
@@ -145,14 +151,27 @@ class AsyncJobManager(QObject):
         super().__init__(parent)
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(max(2, int(max_threads)))
+        # One model, one producer. Queued documents retain identities, not
+        # multiple decoded pages waiting to write to the same serial pipe.
+        self._ocr_pool = QThreadPool(self)
+        self._ocr_pool.setMaxThreadCount(1)
 
         self._lock = threading.RLock()
         self._active_runnables: dict[str, _ManagedRunnable] = {}
         self._tokens: dict[str, CancellationToken] = {}
+        self._priority_page = ""
+        self._ocr_resume = threading.Event()
+        self._ocr_resume.set()
+        self._ocr_jobs: dict[str, set[str]] = {}
         self._preview_generation: int = 0
         self._stale_preview_dropped: int = 0
         self._preview_worker = preview_worker
         self._owns_preview_worker = False
+
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return bool(self._active_runnables)
 
     @property
     def preview_generation(self) -> int:
@@ -198,7 +217,7 @@ class AsyncJobManager(QObject):
         with self._lock:
             self._active_runnables[job_id] = runnable
             self._tokens[job_id] = tok
-        self._pool.start(runnable)
+        (self._ocr_pool if kind == "ocr_backfill" else self._pool).start(runnable)
         return job_id
 
     def _release_runnable(self, job_id: str, runnable: _ManagedRunnable) -> None:
@@ -206,6 +225,41 @@ class AsyncJobManager(QObject):
             if self._active_runnables.get(job_id) is runnable:
                 self._active_runnables.pop(job_id, None)
             self._tokens.pop(job_id, None)
+            self._ocr_jobs.pop(job_id, None)
+            if not self._ocr_jobs:
+                self._ocr_resume.set()
+
+    def submit_dispatch(self, fn):
+        """复用同一个受控线程池，结果由 job_finished 送回主线程。"""
+        return self._start_runnable(self._next_job_id("desk"), "dispatch", fn)
+
+    def prioritize_page(self, page_id: str) -> None:
+        with self._lock:
+            self._priority_page = page_id
+
+    def pause_recognition(self, paused):
+        with self._lock:
+            if not self._ocr_jobs:
+                self._ocr_resume.set()
+                return False
+            if paused:
+                self._ocr_resume.clear()
+            else:
+                self._ocr_resume.set()
+            return True
+
+    def recognition_paused(self):
+        return not self._ocr_resume.is_set()
+
+    def cancel_recognition(self) -> None:
+        self._ocr_resume.set()
+        with self._lock:
+            for job_id in list(self._ocr_jobs):
+                self.cancel_job(job_id)
+
+    def recognition_depth(self) -> int:
+        with self._lock:
+            return sum(map(len, self._ocr_jobs.values()))
 
     def cancel_job(self, job_id: str) -> bool:
         with self._lock:
@@ -220,13 +274,18 @@ class AsyncJobManager(QObject):
             for tok in self._tokens.values():
                 tok.cancel()
             self._preview_generation += 1
+            self._ocr_resume.set()
 
     def wait_for_done(self, timeout_ms: int = 10000) -> bool:
-        return bool(self._pool.waitForDone(int(timeout_ms)))
+        start = time.monotonic()
+        if not self._ocr_pool.waitForDone(int(timeout_ms)):
+            return False
+        left = max(0, int(timeout_ms - (time.monotonic()-start)*1000)) if timeout_ms >= 0 else -1
+        return bool(self._pool.waitForDone(left))
 
     def shutdown(self, *, wait_ms: int = 5000, shutdown_preview: bool = False, shutdown_ocr: bool = True) -> None:
         self.cancel_all()
-        self._pool.waitForDone(int(wait_ms))
+        self.wait_for_done(wait_ms)
         if shutdown_preview and self._preview_worker is not None:
             self._preview_worker.shutdown()
         if shutdown_ocr and shutdown_preview:
@@ -249,6 +308,10 @@ class AsyncJobManager(QObject):
         defer_ocr: bool = False,
         source_job: str = "",
         capture_channel: str = "手动导入",
+        checkpoint=None,
+        reconcile=None,
+        arrivals=(),
+        inbox=None,
         on_progress: Callable[[int, int, str], None] | None = None,
         on_done: Callable[[dict[str, Any]], None] | None = None,
         on_error: Callable[[str], None] | None = None,
@@ -260,7 +323,10 @@ class AsyncJobManager(QObject):
         session_hashes_snapshot = set(active_session_hashes) if active_session_hashes is not None else set()
 
         def _work() -> dict[str, Any]:
-            files = collect_input_files(path_snapshot)
+            from .incoming import freeze, remember
+            files = [a.path for a in arrivals] if arrivals else collect_input_files(path_snapshot)
+            retry, receipts = [], []
+            archived = 0
             total = len(files)
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -275,6 +341,8 @@ class AsyncJobManager(QObject):
                 if token.is_cancelled:
                     break
                 msg = f"正在解析 ({idx}/{total}): {fpath.name}"
+                if checkpoint is not None:
+                    checkpoint(idx-1,total,msg)
                 self.job_progress.emit(job_id, idx, total, msg)
                 if on_progress is not None:
                     try:
@@ -282,10 +350,26 @@ class AsyncJobManager(QObject):
                     except Exception:
                         pass
 
+                event = arrivals[idx - 1] if arrivals else None
                 try:
-                    fhash = compute_file_sha256(fpath)
-                except OSError as exc:
-                    errors.append(f"{fpath.name}: {exc}")
+                    if event:
+                        fpath, fhash, receipt = freeze(fpath, inbox)
+                        if history_db.get_source_file_by_hash(fhash) or fhash in session_hashes_snapshot:
+                            receipts.append(receipt)
+                            skipped_files.append(str(event.path))
+                            archived += int(history_db.check_source_file_load_status(fhash).already_printed)
+                            continue
+                    else:
+                        from . import vault
+                        if vault.active:
+                            fpath, fhash = vault.active.archive(vault.read(fpath), fpath.suffix)
+                        else:
+                            fhash = compute_file_sha256(fpath)
+                except (ValueError, OSError, RuntimeError) as exc:
+                    if event and event.retry < 5:
+                        retry.append(event.later())
+                    else:
+                        errors.append(f"{fpath.name}: {exc}")
                     continue
 
                 is_reloaded_printed = False
@@ -300,12 +384,23 @@ class AsyncJobManager(QObject):
                         is_reloaded_printed = True
                         reloaded_printed_files.append(str(fpath))
 
-                recs = parse_file(
-                    fpath,
-                    source_job=source_job,
-                    enable_ocr=enable_ocr,
-                    defer_ocr=defer_ocr,
-                )
+                try:
+                    recs = parse_file(
+                        fpath,
+                        source_job=event.job if event else source_job,
+                        enable_ocr=enable_ocr,
+                        defer_ocr=defer_ocr,
+                    )
+                    if event:
+                        if not recs or any(r.file_sha256 != fhash or not r.page_id or
+                              (fpath.suffix in (".xps", ".oxps") and r.source_format=="RAW") for r in recs):
+                            raise ValueError("面单不完整或格式不符")
+                        receipts.append(receipt)
+                except Exception as exc:
+                    if not event:
+                        raise
+                    errors.append(f"{event.path.name}: {exc}")
+                    continue
                 for r in recs:
                     r.received_at = now_str
                     if is_reloaded_printed:
@@ -326,37 +421,89 @@ class AsyncJobManager(QObject):
                     "errors": errors,
                 }
 
-            # 批量查重（单次批量 SQL 查询，避免 N+1）
-            hist_cache = (
-                history_db.query_tracking_summaries_bulk([r.tracking_no for r in parsed_records])
-                if history_db is not None
-                else {}
-            )
-            running_table: list[WaybillRecord] = list(existing_snapshot)
-            base_order = max((r.orig_order for r in running_table), default=0)
-
-            for offset, rec in enumerate(parsed_records, start=1):
-                ensure_record_page_id(rec)
-                rec.orig_order = base_order + offset
-                rec.seq = len(running_table) + 1
-                is_dup, occ_n, dup_info, dup_kind = check_record_duplicate_detail(
-                    rec.tracking_no,
-                    existing_table_records=running_table,
-                    history_db=history_db,
-                    history_cache=hist_cache,
-                    piece_index=rec.piece_index,
-                    piece_total=rec.piece_total,
+            if checkpoint is not None:
+                checkpoint(total,total,"校验面单与装箱明细")
+            # 自动收单、手工导入可并发解析。合入时再按页身份、队尾和最新批次做一次原子判断。
+            from contextlib import nullcontext
+            dispatch_changes = None
+            with (history_db.batch_transaction() if history_db is not None else nullcontext()) as con:
+                tail = len(existing_snapshot)
+                if con is not None:
+                    if arrivals:
+                        remember(con, receipts)
+                        if errors:
+                            history_db.add_operation_log("capture", item_count=len(errors), status="failed",
+                                summary=f"收单失败 {len(errors)} 份，原件保留，重启补收", meta={"errors":errors[:8]})
+                        if skipped_files:
+                            history_db.add_operation_log("capture",item_count=0,status="skipped",
+                                summary=f"已识别 {len(skipped_files)} 份重复回调或旧件，未重复入库")
+                    conflicts = set()
+                    for source_hash, _, path_s, _ in files_to_register:
+                        if ((arrivals and history_db.get_source_file_by_hash(source_hash)) or
+                                con.execute("SELECT 1 FROM pages WHERE file_hash=? AND is_active=1 LIMIT 1",
+                                            (source_hash,)).fetchone()):
+                            conflicts.add(source_hash)
+                            skipped_files.append(path_s)
+                    if conflicts:
+                        parsed_records = [r for r in parsed_records if r.file_sha256 not in conflicts]
+                        files_to_register = [f for f in files_to_register if f[0] not in conflicts]
+                        loaded_files = [f[2] for f in files_to_register]
+                    count, last = con.execute("SELECT count(*),max(sort_order) FROM pages WHERE is_active=1").fetchone()
+                    if count != len(existing_snapshot):
+                        existing = history_db.load_active_pages()
+                    else:
+                        existing = existing_snapshot
+                    tail = float(last or 0)
+                else:
+                    existing = existing_snapshot
+                # 批量查重（单次批量 SQL 查询，避免 N+1）
+                hist_cache = (
+                    history_db.query_tracking_summaries_bulk([r.tracking_no for r in parsed_records])
+                    if history_db is not None
+                    else {}
                 )
-                rec.is_duplicate = bool(is_dup)
-                rec.duplicate_count = int(occ_n)
-                rec.duplicate_info = dup_info if is_dup else (dup_info if rec.is_multi_piece else "")
-                rec.duplicate_kind = dup_kind
-                apply_safety_review_policy(rec)
-                running_table.append(rec)
+                running_table: list[WaybillRecord] = list(existing)
+                from collections import defaultdict
+                by_number = defaultdict(list)
+                for old in running_table:
+                    by_number[old.tracking_no.strip()].append(old)
+                base_order = max((r.orig_order for r in running_table), default=0)
 
-            # 单次 WAL 事务持久化 source_files + waybill_history + pages + capture 操作日志
-            if history_db is not None and (files_to_register or parsed_records):
-                with history_db.batch_transaction():
+                for offset, rec in enumerate(parsed_records, start=1):
+                    if checkpoint and offset%100==0:
+                        checkpoint(offset,len(parsed_records),"核对重复面单")
+                    ensure_record_page_id(rec)
+                    if hasattr(rec,"_native_sheet"):
+                        page=rec._native_sheet
+                        del rec._native_sheet
+                        if history_db and not rec.items and page.goods() and not rec.erp_product and not rec.manual_verified:
+                            from .adaptive import Store
+                            hit=Store(history_db).read(page,rec)
+                            if hit:
+                                product,number=hit
+                                rec.items=[product]
+                                rec.product_info=product.text
+                                rec.product_issue=""
+                                rec.product_source=f"本地适配 v{number}"
+                    rec.orig_order = base_order + offset
+                    rec.seq = tail + offset
+                    is_dup, occ_n, dup_info, dup_kind = check_record_duplicate_detail(
+                        rec.tracking_no,
+                        existing_table_records=by_number[rec.tracking_no.strip()],
+                        history_db=history_db,
+                        history_cache=hist_cache,
+                        piece_index=rec.piece_index,
+                        piece_total=rec.piece_total,
+                    )
+                    rec.is_duplicate = bool(is_dup)
+                    rec.duplicate_count = int(occ_n)
+                    rec.duplicate_info = dup_info if is_dup else (dup_info if rec.is_multi_piece else "")
+                    rec.duplicate_kind = dup_kind
+                    apply_safety_review_policy(rec)
+                    by_number[rec.tracking_no.strip()].append(rec)
+                    running_table.append(rec)
+
+                if history_db is not None and (files_to_register or parsed_records):
                     for fhash, fname, fpath_s, stype in files_to_register:
                         history_db.register_source_file(
                             fhash, fname, fpath_s, received_at=now_str, source_type=stype
@@ -385,12 +532,33 @@ class AsyncJobManager(QObject):
                             },
                             created_at=now_str,
                         )
+                        if reconcile is not None:
+                            dispatch_changes = reconcile(running_table)
 
+            ad_summary=""
+            if not checkpoint and history_db is not None and parsed_records:
+                with history_db.batch_transaction() as con:
+                    enabled=con.execute("SELECT 1 FROM sqlite_master WHERE name='dispatch_setting'").fetchone() and con.execute(
+                        "SELECT 1 FROM dispatch_setting WHERE kind='ad_template' LIMIT 1").fetchone()
+                if enabled:
+                    from .dispatch import ShippingDesk
+                    from .label_output import apply_scope
+                    try:
+                        n,keep,why=apply_scope(ShippingDesk(history_db),parsed_records,lambda *_:None)
+                        ad_summary=f"模板去广告 {n} 张，保留 {keep} 张。{why}"
+                    except Exception as e:
+                        ad_summary=f"未能应用模板，保留原输出。{e}"
             ocr_pending = [r for r in parsed_records if getattr(r, "_needs_ocr_backfill", False)]
             return {
                 "cancelled": False,
                 "records": parsed_records,
                 "ocr_pending_records": ocr_pending,
+                "dispatch_changes": dispatch_changes,
+                "ad_summary": ad_summary,
+                "retry": retry,
+                "archived": archived,
+                "live": bool(arrivals),
+                "checkpoint": checkpoint,
                 "loaded_files": loaded_files,
                 "skipped_files": skipped_files,
                 "reloaded_printed_files": reloaded_printed_files,
@@ -424,16 +592,19 @@ class AsyncJobManager(QObject):
     ) -> str:
         job_id = self._next_job_id("reproc")
         pid = ensure_record_page_id(record)
+        private_record = deepcopy(record)
         existing_snapshot = list(existing_records)
+        before = history_db.get_page(pid) if history_db is not None else None
 
         def _work() -> WaybillRecord:
             return reprocess_page(
-                record,
+                private_record,
                 history_db=history_db,
                 existing_records=existing_snapshot,
                 enable_ocr=enable_ocr,
                 rules=rules,
                 preserve_selection=preserve_selection,
+                expected_field_version=before["field_version"] if before else None,
             )
 
         return self._start_runnable(
@@ -455,62 +626,182 @@ class AsyncJobManager(QObject):
         history_db: HistoryDB | None = None,
         existing_records: Sequence[WaybillRecord] = (),
         rules=None,
+        gateway=None,
+        checkpoint=None,
         on_page_ready: Callable[[str, WaybillRecord], None] | None = None,
         on_done: Callable[[dict[str, Any]], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> str:
         job_id = self._next_job_id("ocrbf")
         token = CancellationToken()
-        targets = list(records)
-        existing_snapshot = list(existing_records)
+        # Track only identities in the queue. Copy a page when its turn arrives.
+        with self._lock:
+            busy = set().union(*self._ocr_jobs.values())
+            pending = {ensure_record_page_id(r):r for r in records
+                       if ensure_record_page_id(r) not in busy and not r.manual_verified
+                       and r.print_status == "待打印" and not r.is_archived_reloaded
+                       and r.batch_state == "pending"}
+            self._ocr_jobs[job_id] = set(pending)
+        # Existing rows are only used for matching the shipment numbers.
+        # Retain all peers for pages whose number will be read by OCR.
+        wanted = {r.tracking_no.strip() for r in pending.values()}
+        existing_snapshot = [r for r in existing_records if "" in wanted or r.tracking_no.strip() in wanted]
 
         def _work() -> dict[str, Any]:
-            total = len(targets)
+            total = len(pending)
+            policy = None
+            suggestions = 0
+            if gateway is not None and gateway.key():
+                try:
+                    from .goods_review import cpu_busy, route, eligible
+                    from .recognition_cloud import PRICE
+                    from .ocr_engine import get_default_ocr_manager
+                    policy, stats = gateway.meter.status()
+                    room = min(policy.pages-sum(n for k,s,n,c in stats if k=="ocr" and s!="refused"),
+                               (policy.cents*10000-sum(c for k,s,n,c in stats))//PRICE["ocr"])
+                    busy_cpu = cpu_busy()
+                except Exception:
+                    policy = None
+            db_pages = {v.page_id:v for v in history_db.pending_document_pages(list(pending))} if history_db else {}
+            by_tracking = {}
+            for row in existing_snapshot:
+                by_tracking.setdefault(row.tracking_no.strip(), []).append(row)
             updated_count = 0
             skipped_count = 0
-            file_cache: dict[str, tuple[bytes, dict[int, tuple[str, bytes]]]] = {}
+            changed_source_count = 0
+            write_failures = 0
+            unread = 0
 
-            for idx, rec in enumerate(targets, start=1):
+            # 导入按文件产出连续页。复用同一原件的邻页，避免持有整批 XPS 和页面 XML。
+            @lru_cache(maxsize=1)
+            def read_source(source_path: str):
+                digest = ""
+                try:
+                    data = read_file_shared(source_path)
+                    digest = hashlib.sha256(data).hexdigest()
+                    pages = load_xps_pages_with_parts(data)
+                except Exception:
+                    return data if digest else b"", digest, {}, None
+                return data, digest, {pn: (part, xml) for pn, part, xml in pages}, ImageResources(data)
+
+            from .adaptive import Store
+            from .page_evidence import inspect, inspect_loaded
+            from .image_xps import extract_page_images_with_names
+            store = Store(history_db) if history_db and pending else None
+            order = iter(tuple(pending))
+            active_pid = ""
+            for idx in range(1,total+1):
                 if token.is_cancelled:
                     break
-                pid = ensure_record_page_id(rec)
+                while not token.is_cancelled and not self._ocr_resume.wait(0.1):
+                    pass
+                if token.is_cancelled:
+                    break
+                if checkpoint:
+                    checkpoint(idx-1,total,"局部识别")
+                with self._lock:
+                    pid = self._priority_page
+                    if pid not in pending:
+                        pid = next(p for p in order if p in pending)
+                    self._ocr_jobs[job_id].discard(active_pid)
+                    active_pid = pid
+                rec = deepcopy(pending.pop(pid))
+                self.job_progress.emit(job_id,idx,total,f"本地识别 {idx} / {total} · 识别设置可停止")
+                version = db_pages.get(pid)
+                if history_db is not None:
+                    if not version or not history_db.document_page_matches(version):
+                        skipped_count += 1
+                        continue
+                    # Fetch current DB fields, not the stale import copy. Orders may
+                    # have been reconciled while waiting behind another document.
+                    original = rec
+                    rec = history_db.document_updated_record(pid,version.field_version)
+                    if rec is None or rec.manual_verified or rec.product_source.startswith("AI 阅读") or (rec.erp_product and (rec.province or checkpoint)):
+                        skipped_count += 1
+                        continue
+                    rec.seq = original.seq
+                    rec.raw_payload,rec.raw_init_header = original.raw_payload,original.raw_init_header
+                    if rec.product_issue and any(t in rec.product_issue for t in ("冲突","分配","重复","归属")):
+                        skipped_count+=1
+                        continue
                 src_p = (rec.source_path or "").strip()
                 p_idx = int(rec.page_index or 0)
-                if not src_p or p_idx <= 0 or (rec.source_format or "XPS").upper() != "XPS":
+                raw_bitmap = rec.source_format == "RAW" and rec.raw_lang == "TSPL"
+                if not src_p or p_idx <= 0 or ((rec.source_format or "XPS").upper() != "XPS" and not raw_bitmap):
                     skipped_count += 1
                     continue
 
-                if src_p not in file_cache:
-                    try:
-                        raw_bytes = read_file_shared(src_p)
-                        pages = load_xps_pages_with_parts(raw_bytes)
-                        file_cache[src_p] = (raw_bytes, {pn: (part, xb) for pn, part, xb in pages})
-                    except Exception:
-                        file_cache[src_p] = (b"", {})
+                xps_bytes, digest, page_map, resources = read_source(src_p)
+                expected_digest = (rec.file_sha256 or rec.source_hash or "").strip().lower()
+                if digest and expected_digest and digest != expected_digest:
+                    skipped_count += 1
+                    changed_source_count += 1
+                    continue
 
-                xps_bytes, page_map = file_cache[src_p]
                 page_entry = page_map.get(p_idx)
-                if not xps_bytes or page_entry is None:
+                if not raw_bitmap and (not xps_bytes or page_entry is None):
                     skipped_count += 1
                     continue
 
-                part_name, xml_bytes = page_entry
+                direct = images = evidence = hit = rule_digest = None
                 try:
-                    glyphs, pw, ph = extract_page_glyphs_and_size(xml_bytes)
-                    changed = enrich_xps_page_with_roi_ocr(
-                        xps_bytes,
-                        part_name,
-                        xml_bytes,
-                        rec,
-                        glyphs=glyphs,
-                        page_width=pw,
-                        page_height=ph,
-                        file_sha256=rec.file_sha256 or rec.source_hash,
-                        enable_ocr=True,
-                        rules=rules,
-                    )
+                    had_issue = rec.product_issue
+                    if raw_bitmap:
+                        from .raw_parser import read_tspl_goods, split_tspl_labels
+                        if not rec.raw_payload and xps_bytes:
+                            rec.raw_payload = split_tspl_labels(xps_bytes)[p_idx-1]
+                        changed = read_tspl_goods(rec,enable_ocr=True)
+                    else:
+                        part_name, xml_bytes = page_entry
+                        glyphs, pw, ph = extract_page_glyphs_and_size(xml_bytes)
+                        rec.product_issue = ""
+                        images = extract_page_images_with_names(xps_bytes,part_name,xml_bytes,resources)
+                        if store:
+                            try:
+                                direct = store.direct(rec,xps_bytes,digest,part_name,xml_bytes,images,glyphs,pw,ph)
+                            except Exception:
+                                # Any unsupported layout/decoder still takes the complete path.
+                                direct = None
+                        if direct:
+                            evidence, hit, rule_digest = direct
+                            changed = False
+                        else:
+                            changed = enrich_xps_page_with_roi_ocr(
+                                xps_bytes, part_name, xml_bytes, rec, glyphs=glyphs,
+                                page_width=pw, page_height=ph, file_sha256=digest,
+                                resources=resources, image_parts=images, enable_ocr=True, rules=rules)
                 except Exception:
+                    rec.product_issue = "补识别失败，请重试"
                     changed = False
+                if not rec.items and history_db and not rec.erp_product and not rec.manual_verified and not any(
+                        mark in rec.product_issue for mark in ("冲突","重复","分配","归属")):
+                    try:
+                        if not direct:
+                            evidence = (inspect(rec) if raw_bitmap or images is None else
+                                inspect_loaded(rec,xps_bytes,digest,part_name,xml_bytes,images))
+                            with history_db.batch_transaction():
+                                policy_now = store.active(evidence.shape)
+                                if policy_now:
+                                    hit = store.read(evidence,rec,feedback=False)
+                                    if hit:
+                                        rule_digest = policy_now["digest"]
+                        if hit:
+                            product,number=hit
+                            rec.items=[product]
+                            rec.product_info=product.text
+                            rec.product_issue=""
+                            rec.product_source=f"本地适配 v{number}"
+                            changed=True
+                        elif evidence.goods() and any(x.score<.92 for x in evidence.goods()):
+                            rec.product_issue="商品低置信，需核对原件"
+                    except Exception:
+                        # Local evidence is optional. Keep the original diagnosis on decoder failures.
+                        pass
+                if not rec.items and not rec.product_issue:
+                    rec.product_issue = "商品没读清，需核原件或补入订单"
+                if rec.goods_review:
+                    unread += 1
+                issue_changed = rec.product_issue != had_issue
 
                 if hasattr(rec, "_needs_ocr_backfill"):
                     try:
@@ -518,9 +809,9 @@ class AsyncJobManager(QObject):
                     except Exception:
                         pass
 
-                if changed:
+                if changed or issue_changed:
                     # 严格保留用户勾选状态与排序位，重算重复与安全策略并写回 SQLite
-                    others = [r for r in existing_snapshot if ensure_record_page_id(r) != pid]
+                    others = [r for r in by_tracking.get(rec.tracking_no.strip(), ()) if ensure_record_page_id(r) != pid]
                     is_dup, occ_n, dup_info, dup_kind = check_record_duplicate_detail(
                         rec.tracking_no,
                         existing_table_records=others,
@@ -536,18 +827,61 @@ class AsyncJobManager(QObject):
 
                     if history_db is not None:
                         try:
-                            existing_row = history_db.get_page(pid)
-                            sort_ord = (
-                                float(existing_row["sort_order"])
-                                if existing_row is not None
-                                else float(rec.seq or rec.orig_order or 0)
-                            )
-                            is_act = bool(existing_row["is_active"]) if existing_row is not None else True
-                            history_db.upsert_page(rec, sort_order=sort_ord, is_active=is_act)
+                            if compute_file_sha256(src_p) != expected_digest:
+                                changed_source_count += 1
+                                skipped_count += 1
+                                continue
+                            with history_db.batch_transaction():
+                                if token.is_cancelled or not history_db.document_page_matches(version):
+                                    skipped_count += 1
+                                    continue
+                                existing_row = history_db.get_page(pid)
+                                if existing_row["manual_overrides_json"] not in ("{}", "", "null"):
+                                    skipped_count += 1
+                                    continue
+                                if evidence and rule_digest:
+                                    active = store.active(evidence.shape)
+                                    if not active or active["digest"] != rule_digest:
+                                        # An operator disabled or replaced the rule during OCR.
+                                        # Never commit the superseded decision.
+                                        rec.items = []
+                                        rec.product_info = rec.product_source = ""
+                                        rec.product_issue = "适配版本已变，需重试识别"
+                                        changed = False
+                                        apply_safety_review_policy(rec, preserve_manual_selection=True)
+                                    else:
+                                        store.feedback(evidence.shape)
+                                elif (evidence and not rec.items and rec.tracking_no and not
+                                      (rec.is_multi_piece or rec.is_duplicate or rec.manual_verified or rec.erp_product)):
+                                    # One final miss at most, after the page and field versions
+                                    # have been checked. Preserve the existing disable/fallback policy.
+                                    store.read(evidence,rec)
+                                # Selection is independent from the field revision.
+                                rec.selected = bool(existing_row["selected"]) and not rec.needs_review
+                                history_db.upsert_page(rec, sort_order=float(existing_row["sort_order"]), is_active=True)
+                                rec._committed_field_version = history_db.get_page(pid)["field_version"]
                         except Exception:
-                            pass
+                            write_failures += 1
+                            skipped_count += 1
+                            continue
 
-                    updated_count += 1
+                    if not version or version.tracking_no != rec.tracking_no:
+                        by_tracking.setdefault(rec.tracking_no.strip(), []).append(rec)
+                    updated_count += int(changed)
+                    skipped_count += int(not changed)
+                    # Offer an already isolated proof immediately in cloud-first
+                    # mode or under load. Never queue an upload without consent.
+                    if (policy and room>suggestions and eligible(rec)
+                            and get_default_ocr_manager().evidence(digest,p_idx)
+                            and route(policy,configured=bool(gateway.key()),
+                                      connected=time.monotonic()>=gateway.cooldown,complete=False,
+                                      depth=total-idx,busy=busy_cpu,uncertain=bool(rec.goods_review))=="preview"):
+                        rec._crop_available = True
+                        # Under load, prepare the cloud review before the user asks
+                        # to retry locally. Neither path grants network permission.
+                        rec._prefer_preview = route(policy,configured=True,connected=True,complete=False,
+                                                    depth=total-idx,busy=busy_cpu,uncertain=False)=="preview"
+                        suggestions += 1
                     self.ocr_backfill_page_ready.emit(job_id, pid, rec)
                     if on_page_ready is not None:
                         try:
@@ -557,13 +891,18 @@ class AsyncJobManager(QObject):
                 else:
                     skipped_count += 1
 
-                self.job_progress.emit(job_id, idx, total, f"OCR 补识别 ({idx}/{total})")
+                if idx % 8 == 0 and self._pool.activeThreadCount() > 1:
+                    token._ev.wait(.025)
 
             return {
                 "cancelled": token.is_cancelled,
                 "total": total,
                 "updated": updated_count,
                 "skipped": skipped_count,
+                "source_changed": changed_source_count,
+                "write_failed": write_failures,
+                "unread": unread,
+                "candidates": suggestions,
             }
 
         return self._start_runnable(
@@ -590,6 +929,7 @@ class AsyncJobManager(QObject):
         is_reprint: bool = False,
         idempotency_key: str | None = None,
         reprint_of_batch_id: str = "",
+        approval=None,
         verify_spooler: bool = True,
         verify_timeout_sec: float = 4.0,
         verify_fn: Callable[..., Any] | None = None,
@@ -598,6 +938,7 @@ class AsyncJobManager(QObject):
         on_done: Callable[[dict[str, Any]], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> str:
+        runtime.require_formal()
         job_id = self._next_job_id("prt")
         # 立即锁定屏幕顺序快照，防止后台执行期间界面排序/筛选改动污染批次顺序
         locked_records = list(records)
@@ -625,6 +966,7 @@ class AsyncJobManager(QObject):
                     is_reprint=is_reprint,
                     idempotency_key=idempotency_key,
                     reprint_of_batch_id=reprint_of_batch_id,
+                    approval=approval,
                     verify_spooler=verify_spooler,
                     verify_timeout_sec=verify_timeout_sec,
                     verify_fn=verify_fn,
@@ -749,6 +1091,9 @@ class AsyncJobManager(QObject):
     # ------------------------------------------------------------------
     # 6. 后台打印机枚举与设备状态检查/安装任务
     # ------------------------------------------------------------------
+    def submit_thermal_task(self, fn: Callable[..., Any], **kwargs: Any) -> str:
+        return self._start_runnable(self._next_job_id("label"), "thermal", lambda: fn(**kwargs))
+
     def submit_printer_task(
         self,
         action: str,
@@ -758,6 +1103,8 @@ class AsyncJobManager(QObject):
         on_done: Callable[[Any], None] | None = None,
         on_error: Callable[[str], None] | None = None,
     ) -> str:
+        if action not in ("export_ledger", "probe_ocr"):
+            runtime.require_formal()
         job_id = self._next_job_id("dev")
         act = (action or "").strip().lower()
         call_kwargs = dict(kwargs or {})

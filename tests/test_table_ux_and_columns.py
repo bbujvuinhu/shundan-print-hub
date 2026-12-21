@@ -42,6 +42,7 @@ from src.models import (
 from src.printer_manager import VirtualPrinterStatus
 from src.ui.main_window import MainWindow
 from src.ui.table_model import (
+    COL_AI,
     COL_CARRIER,
     COL_PRODUCTS,
     COL_REGION,
@@ -292,21 +293,21 @@ class TestHeaderSelectAllAndCtrlA(_BaseUITestCase):
             win.table_model.set_record_selected(recs[2].page_id, True)
             self.app.processEvents()
             self.assertEqual(win.table_view.header_check_state(), Qt.CheckState.PartiallyChecked)
-            self.assertIn("2", win.btn_print.text())
+            self.assertIn("2", win.btn_direct.text())
             self.assertIn("2/5", win.lbl_status_right.text())
 
             # 点击表头复选框（半选 -> 全选）
             _click_header_section(win, self.app, COL_SELECT)
             self.assertEqual(win.table_view.header_check_state(), Qt.CheckState.Checked)
             self.assertTrue(all(r.selected for r in recs))
-            self.assertIn("5", win.btn_print.text())
+            self.assertIn("5", win.btn_direct.text())
             self.assertIn("5/5", win.lbl_status_right.text())
 
             # 再次点击表头复选框（全选 -> 全部取消）
             _click_header_section(win, self.app, COL_SELECT)
             self.assertEqual(win.table_view.header_check_state(), Qt.CheckState.Unchecked)
             self.assertTrue(all(not r.selected for r in recs))
-            self.assertEqual(win.btn_print.text(), "确认打印")
+            self.assertFalse(win.btn_direct.isEnabled())
         finally:
             win.force_quit()
             self.app.processEvents()
@@ -550,7 +551,7 @@ class TestColumnVisibilityAndSettingsSync(_BaseUITestCase):
             win1.switch_page(3)
             self.app.processEvents()
 
-            # 必显 3 列强制勾选且禁用
+            # 必显列强制勾选且禁用
             for req_col in REQUIRED_VISIBLE_COLUMNS:
                 cb = win1.page_settings.column_checkboxes[req_col]
                 self.assertTrue(cb.isChecked())
@@ -607,11 +608,11 @@ class TestColumnVisibilityAndSettingsSync(_BaseUITestCase):
             encoding="utf-8",
         )
         cfg = load_table_column_config(settings_p)
-        # 选/序恒在位 0，所有 9 列不重不漏
+        # 选/序恒在位 0，所有 10 列不重不漏
         self.assertEqual(cfg.order[0], FIXED_LEFT_COLUMN)
-        self.assertEqual(sorted(cfg.order), list(DEFAULT_COLUMN_ORDER))
-        self.assertEqual(cfg.order[:3], [0, 7, 2])
-        # 必显 3 列绝不能被隐藏
+        self.assertEqual(sorted(cfg.order), sorted(DEFAULT_COLUMN_ORDER))
+        self.assertEqual(cfg.order[:4], [0, COL_AI, 7, 2])
+        # 必显列绝不能被隐藏
         self.assertEqual(cfg.hidden, [6, 8])
         # 异常宽度安全钳制
         self.assertGreaterEqual(cfg.widths[COL_SELECT], MIN_SELECT_COLUMN_WIDTH)
@@ -632,7 +633,7 @@ class TestHeaderColumnDragReorder(_BaseUITestCase):
             _drag_header_column(win, self.app, COL_SOURCE, dst_left_of_tracking)
             self.assertEqual(
                 win.table_view.column_order(),
-                [COL_SELECT, COL_CARRIER, COL_SOURCE, COL_TRACKING, COL_THREE_SEG, COL_REGION, COL_PRODUCTS, COL_REMARK, COL_STATUS],
+                [COL_SELECT, COL_CARRIER, COL_SOURCE, COL_TRACKING, COL_THREE_SEG, COL_REGION, COL_PRODUCTS, COL_REMARK, COL_AI, COL_STATUS],
             )
 
             # 2. 「快递」(1) 跨多列大幅右移到「备注」(6) 右侧 -> 自由可移
@@ -640,7 +641,7 @@ class TestHeaderColumnDragReorder(_BaseUITestCase):
             _drag_header_column(win, self.app, COL_CARRIER, dst_right_of_remark)
             self.assertEqual(
                 win.table_view.column_order(),
-                [COL_SELECT, COL_SOURCE, COL_TRACKING, COL_THREE_SEG, COL_REGION, COL_PRODUCTS, COL_REMARK, COL_CARRIER, COL_STATUS],
+                [COL_SELECT, COL_SOURCE, COL_TRACKING, COL_THREE_SEG, COL_REGION, COL_PRODUCTS, COL_REMARK, COL_CARRIER, COL_AI, COL_STATUS],
             )
 
             # 3. 「状态」(7) 左移到最左业务位（位置 1）-> 自由可移

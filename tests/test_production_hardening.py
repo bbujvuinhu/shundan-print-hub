@@ -8,7 +8,7 @@
 5. 物理热敏机 Win32 GetPrinterW(Level 2) 状态位解码与打印前预检拦截；
 6. TCP 19000 通道硬化：离线唤醒最大重试次数+指数退避、虚拟队列漂移检测（SNMP/EnableBIDI/脱机）、超限流安全截断归档；
 7. 受控过期已确认原件瘦身清理（dry_run / 永不误删未确认或未打印原件 / 严限 inbox 目录）；
-8. 开机自启注册表写入/读取/删除（严格限定独立测试子键，绝不污染真实 Run 项）；
+8. 开机自启读写（内存替身）；
 9. 外部 rules/*.py 插件安全默认关闭与设置页显式开启切换。
 """
 
@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import unittest
+import pytest
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -276,16 +277,28 @@ class TestMultiPieceParcelsAndPrintCountFix(unittest.TestCase):
                 s_after_confirm = db.query_tracking_summary("YT1234567890123")
                 self.assertEqual(s_after_confirm.print_count, 1)
 
-                # 崩溃恢复 unknown -> 人工确认出纸：此前未计入 print_count，应正确 +1 变为 2
+                # 旧批次没有 run_source 逐页凭据，人工确认不再推测历史计数。
                 b2 = db.begin_print_batch("idem_2", [rec.page_id], "QR-368BT", channel="gdi")
                 db.recover_interrupted_batches()
                 db.reconcile_batch(b2["batch_id"], "confirmed")
                 s_after_unk = db.query_tracking_summary("YT1234567890123")
-                self.assertEqual(s_after_unk.print_count, 2)
+                self.assertEqual(s_after_unk.print_count, 1)
+                self.assertEqual(db.get_print_batch(b2["batch_id"])["attempts"][0]["status"], "confirmed")
+                # In the current format an attempt with page-level evidence
+                # is counted once on manual confirmation, even after a retry.
+                b3 = db.begin_print_batch("idem_3", [rec.page_id], "OFFLINE", channel="gdi")
+                with db.batch_transaction() as conn:
+                    conn.execute("INSERT INTO run_source(run,seq,pid,wave,origin,channel) VALUES(?,?,?,?,?,?)",
+                                 (b3["batch_id"], 1, rec.page_id, "合成", "demo.xps", "gdi"))
+                db.recover_interrupted_batches()
+                for _ in range(2):
+                    db.reconcile_batch(b3["batch_id"], "confirmed")
+                    self.assertEqual(db.query_tracking_summary(rec.tracking_no).print_count, 2)
             finally:
                 db.close()
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestPhysicalPrinterPreflightAndTcpHardening(unittest.TestCase):
     def test_decode_printer_status_flags(self) -> None:
         self.assertEqual(decode_printer_status_flags(0, 0), [])
@@ -419,6 +432,7 @@ class TestPhysicalPrinterPreflightAndTcpHardening(unittest.TestCase):
             self.assertIn("SNMP", st.detail)
             self.assertIn("EnableBIDI", st.detail)
 
+    @pytest.mark.usefixtures("local_gateway")
     def test_tcp_receiver_overflow_caps_archive_size(self) -> None:
         with tempfile.TemporaryDirectory(prefix="shundan_ovf_") as tmp:
             t = Path(tmp)
@@ -446,6 +460,7 @@ class TestPhysicalPrinterPreflightAndTcpHardening(unittest.TestCase):
                 recv.close()
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestCleanupAutostartAndPluginSwitch(unittest.TestCase):
     def test_cleanup_confirmed_originals_strictly_protects_unconfirmed_and_recent(self) -> None:
         with tempfile.TemporaryDirectory(prefix="shundan_clean_") as tmp:
@@ -524,11 +539,24 @@ class TestCleanupAutostartAndPluginSwitch(unittest.TestCase):
     def test_autostart_registry_isolated_subkey(self) -> None:
         if sys.platform != "win32":
             self.skipTest("仅 Windows")
-        import winreg
+        from contextlib import nullcontext
 
-        test_subkey = r"Software\ShunDanAggregatorUnitTest_Autostart"
+        test_subkey = "test-only"
         val_name = "ShunDanTestRun"
-        try:
+        values = {}
+
+        def query(key, name):
+            if name not in key:
+                raise FileNotFoundError(name)
+            return key[name]
+
+        # 不依赖外层隔离脚本。单独跑本用例也不接触宿主注册表。
+        with mock.patch("src.autostart.winreg") as registry:
+            registry.OpenKey.return_value = nullcontext(values)
+            registry.CreateKeyEx.return_value = nullcontext(values)
+            registry.QueryValueEx.side_effect = query
+            registry.SetValueEx.side_effect = lambda key, name, _, kind, value: key.update({name: (value, kind)})
+            registry.DeleteValue.side_effect = lambda key, name: key.pop(name)
             cmd = build_autostart_command(Path(r"D:\demo\顺单聚合打印台.exe"), minimized=True)
             self.assertIn("--minimized", cmd)
             ok, _ = set_autostart_enabled(
@@ -545,11 +573,7 @@ class TestCleanupAutostartAndPluginSwitch(unittest.TestCase):
             ok2, _ = set_autostart_enabled(False, value_name=val_name, reg_subkey=test_subkey)
             self.assertTrue(ok2)
             self.assertFalse(get_autostart_enabled(value_name=val_name, reg_subkey=test_subkey))
-        finally:
-            try:
-                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, test_subkey)
-            except OSError:
-                pass
+            self.assertEqual(values, {})
 
     def test_mainwindow_python_plugins_opt_in_and_preflight_guard(self) -> None:
         _get_app()

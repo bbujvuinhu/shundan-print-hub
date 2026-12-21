@@ -1,0 +1,251 @@
+"""One visible selection -> one approval. No per-row dialogs, implicit retry or automatic print."""
+from copy import deepcopy
+from time import monotonic
+from pathlib import Path
+from PySide6.QtCore import QObject
+from .. import print_plan, runtime, desk_queue, manifest
+from ..history_db import compute_file_sha256
+from ..mdparse import load_xps_pages_with_parts
+from .queue_side import add
+
+
+def check_source(r,cache):
+    if r.batch_state in ("submitting","unknown"):
+        raise ValueError("提交中或回执未明，先核实")
+    if not r.is_printable:
+        raise ValueError("缺少原件或页载荷")
+    path=runtime.local(Path(r.source_path))
+    if not path.is_file():
+        raise ValueError("找不到原件")
+    if path not in cache:
+        h=compute_file_sha256(path)
+        indices=None
+        if r.source_format=="XPS":
+            from ..vault import read
+            indices={i for i,_,_ in load_xps_pages_with_parts(read(path))}
+        cache[path]=(h,indices)
+    h,indices=cache[path]
+    if h!=r.file_sha256:
+        raise ValueError("原件版本已变")
+    if r.source_format=="RAW":
+        list(print_plan.raw_pages([r]))
+    elif indices is None or r.page_index not in indices:
+        raise ValueError("缺少对应原页")
+
+
+def review(db,records,printer,cfg):
+    issues={}
+    cache={}
+    valid=[]
+    pages={}
+    for r in records:
+        try:
+            check_source(r,cache)
+            valid.append(r)
+        except Exception as exc:
+            issues[r.page_id]=str(exc)[:60] if isinstance(exc,ValueError) else "原件损坏或无法读取"
+
+    def capture(items):
+        if not items:
+            return
+        parents={r.page_id:r.last_batch_id for r in items if r.batch_state in ("submitted","confirmed")}
+        try:
+            result,_=print_plan.capture(db,items,"queue",parents=parents)
+        except Exception as exc:
+            if len(items)==1:
+                issues[items[0].page_id]=str(exc)[:80]
+            else:
+                mid=len(items)//2
+                capture(items[:mid])
+                capture(items[mid:])
+            return
+        for p,r in zip(result,items):
+            try:
+                if p.prior and (p.prior[2] in ("submitting","unknown") or
+                        p.prior[2]=="submitted" and p.prior[3] not in ("verified","verified_by_submit")):
+                    raise ValueError("提交中或回执未明，先核实")
+                if p.parent and p.parent[2]=="unknown":
+                    raise ValueError("原批回执未明")
+                if p.lock and not p.parent and p.lock[3]!="待发":
+                    raise ValueError("批次已变，先核对")
+                if p.conflict:
+                    raise ValueError("同号归属冲突，核对原批或先移除复收页")
+                if runtime.formal():
+                    print_plan.approve("queue",(p,),[r],printer,cfg,authorized=True)
+                elif not p.line:
+                    raise ValueError("不在当前队列")
+                pages[r.page_id]=p
+            except ValueError as exc:
+                issues[r.page_id]=str(exc)
+    capture(valid)
+    return pages,issues
+
+
+class Direct(QObject):
+    def __init__(self,side):
+        super().__init__(side)
+        self.side=side
+        self.w=side.w
+        self.db=side.db
+        self.locked=False
+        self.job=self.check=""
+        self.snapshot=None
+        self.until=0
+        self.revision=0
+        for signal in (self.w.proxy_model.filter_changed,self.w.table_model.selection_state_changed,
+                       self.w.table_model.order_changed,self.w.cb_printer.currentTextChanged,
+                       self.w.edt_search.textChanged,self.w.page_stack.currentChanged,
+                       self.w.btn_group_carrier.toggled):
+            signal.connect(self.invalidate)
+        self.w.async_jobs.job_finished.connect(self.done)
+        self.w.async_jobs.job_failed.connect(self.failed)
+
+    def invalidate(self,*args):
+        self.revision+=1
+        if self.snapshot is not None:
+            self.snapshot=None
+            self.side.proceed.setEnabled(False)
+            self.side.hint.setText("选择或设置已变，请按当前勾选重新打印")
+            self.w.lbl_status_left.setText(print_plan.CHANGED)
+            self.w._update_counters_and_badges()
+
+    def unlock(self):
+        self.locked=False
+        self.check=self.job=""
+        self.w.async_jobs.pause_recognition(False)
+        self.w._update_counters_and_badges()
+
+    def selected(self):
+        w=self.w
+        w.flush_pending_search()
+        picked=[r for r in w.proxy_model.visible_records() if r.selected]
+        printer=w.cb_printer.currentText().strip()
+        return (w.shipping.print_order(picked),sum(bool(r.selected) for r in w.records)-len(picked),
+                printer,deepcopy(w._get_current_print_settings(printer)))
+
+    def matches(self):
+        rows,hidden,printer,cfg=self.selected()
+        def key(items):
+            return [(r.page_id,print_plan.identity(r),r.last_attempt_id,r.batch_state,getattr(r,"_trial","")) for r in items]
+        return (self.version==self.revision and (hidden,printer,cfg)==(self.hidden,self.printer,self.cfg) and key(rows)==key(self.rows)
+                and self.w.page_stack.currentWidget() is self.w.page_workbench and not self.w.on_home())
+
+    def send(self,confirmed):
+        w=self.w
+        if self.locked or monotonic()<self.until:
+            return
+        if getattr(getattr(w,"home",None),"print_job",""):
+            w.lbl_status_left.setText("等待已有任务回执")
+            return
+        self.locked=True
+        w.async_jobs.pause_recognition(True)
+        try:
+            if confirmed:
+                if not self.snapshot or not self.matches():
+                    raise ValueError(print_plan.CHANGED)
+                self.submit()
+                return
+            selected,self.hidden,self.printer,self.cfg=self.selected()
+            if not selected or not self.printer:
+                raise ValueError("请勾选面单并选择打印机")
+            self.version=self.revision
+            self.rows=deepcopy(selected)
+            self.snapshot=None
+            self.side.proceed.setEnabled(False)
+            w.btn_direct.setEnabled(False)
+            w.lbl_status_left.setText("正在核对原件和回执…")
+            self.check=w.async_jobs.submit_dispatch(lambda:review(self.db,self.rows,self.printer,self.cfg))
+        except Exception as exc:
+            self.stop(exc)
+
+    def done(self,jid,kind,result):
+        if jid!=self.check:
+            return
+        self.check=""
+        try:
+            if not self.matches():
+                raise ValueError(print_plan.CHANGED)
+            pages,self.issues=result
+            self.ready=[r for r in self.rows if r.page_id in pages]
+            self.snapshot=tuple(pages[r.page_id] for r in self.ready)
+            if self.issues or any(p.parent or getattr(r,"_trial","") for p,r in zip(self.snapshot,self.ready)):
+                self.inline(pages)
+                self.unlock()
+            else:
+                self.submit()
+        except Exception as exc:
+            self.stop(exc)
+
+    def inline(self,pages):
+        side=self.side
+        side.open(side.review,"本次打印")
+        side.checks.setRowCount(0)
+        reprint=0
+        with self.db.batch_transaction(read_only=True) as c:
+            stamps=dict(c.execute("SELECT batch_id,created_at FROM print_batches")) if runtime.formal() else dict(manifest.recent(self.db))
+        for r in self.rows:
+            p=pages.get(r.page_id)
+            source=(p.parent[0] if p and p.parent else getattr(r,"_trial",""))
+            reprint+=int(bool(p and source))
+            label="留队" if not p else "补打" if source else "重复" if p.risk[1] else "首打"
+            ref=source or (p.related[1] if p and p.related else "")
+            stamp=stamps.get(ref,"").replace("T"," ")
+            summary=("原批 "+stamp[5:19] if stamp else "原批记录") if ref else "所选原件"
+            add(side.checks,[r.tracking_no or f"原件 {r.page_id[3:9]}-{r.page_index}",label,self.issues.get(r.page_id) or summary])
+            if ref:
+                side.checks.item(side.checks.rowCount()-1,2).setToolTip(ref)
+        n=len(self.ready)
+        detail=f"共打 {n} 张" + (f"，其中补打 {reprint} 张" if reprint else "")
+        if self.issues: detail+=f" · 留队 {len(self.issues)} 张"
+        side.hint.setText(detail)
+        side.proceed.setText("确认打印" if reprint else "仅打可用原件")
+        side.proceed.setEnabled(bool(n))
+        self.w.lbl_status_left.setText("逐页来源和留队原因见右栏")
+
+    def submit(self):
+        w=self.w
+        pages=self.snapshot
+        self.snapshot=None
+        self.side.proceed.setEnabled(False)
+        if not pages:
+            raise ValueError("没有可打印的原件")
+        if self.side.stack.currentWidget() is self.side.review:
+            self.side.dismiss()
+        self.until=monotonic()+.65
+        if runtime.formal():
+            from .main_window import _compat_symbol,inspect_physical_printer_status
+            inspect=_compat_symbol("inspect_physical_printer_status",inspect_physical_printer_status)
+            status=inspect(self.printer)
+            if status.has_fault:
+                raise ValueError("打印机异常，已暂停 · "+status.detail)
+            if not self.matches():
+                raise ValueError(print_plan.CHANGED)
+            excluded=[dict(pid=pid,reason=reason,seq=0,shop="",wave="",page=r.page_index,tail=r.tracking_no[-4:])
+                      for r in self.rows if (pid:=r.page_id) in self.issues for reason in [self.issues[pid]]]
+            plan=print_plan.approve("queue",pages,self.ready,self.printer,self.cfg,
+                authorized=True,excluded=excluded,hidden=self.hidden)
+            w.lbl_status_left.setText(f"正在提交 {len(pages)} 张原件…")
+            self.job=w.async_jobs.submit_print(self.ready,self.printer,approval=plan,print_settings=self.cfg,
+                log_path=w.log_path,history_db=self.db,verify_spooler=True)
+        else:
+            run=desk_queue.simulate(self.db,pages,self.ready,self.cfg,self.hidden)
+            for r in self.ready:
+                active=w.table_model.get_record(r.page_id)
+                active._trial=run
+                active.selected=False
+            w.proxy_model._refresh_filter()
+            w.table_view.viewport().update()
+            self.last_sim=run
+            if w.page_stack.currentIndex()==2: w.book.refresh()
+            w.lbl_status_left.setText(f"模拟完成 · {len(pages)} 张 × {self.cfg.copies} 份 · 已入演练簿，未发送设备")
+            self.unlock()
+
+    def failed(self,jid,kind,error):
+        if jid and jid in (self.job,self.check):
+            self.stop(error)
+
+    def stop(self,error):
+        self.side.proceed.setEnabled(False)
+        self.snapshot=None
+        self.unlock()
+        self.w.lbl_status_left.setText("已停止 · "+str(error)[:90])

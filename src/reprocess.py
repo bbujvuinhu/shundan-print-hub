@@ -11,11 +11,14 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .carriers import CarrierRule, is_valid_tracking_no
-from .history_db import HistoryDB, check_record_duplicate_detail
+from .history_db import DOCUMENT_TRACKING_CONFLICT, HistoryDB, check_record_duplicate_detail
 from .image_xps import enrich_xps_page_with_roi_ocr, fallback_parse_image_xps_page
 from .mdparse import (
     UnsupportedFormatError,
@@ -47,6 +50,7 @@ SUPPORTED_OVERRIDE_FIELDS = {
 }
 
 _STALE_AUTO_REVIEW_EXACT = {
+    DOCUMENT_TRACKING_CONFLICT,
     "缺失运单号",
     "快递待确认/未知",
     "RAW未解析或无法提取单号",
@@ -160,6 +164,7 @@ def _parse_single_xps_page_full(
             not rec.tracking_no
             or rec.carrier in UNCONFIRMED_CARRIERS
             or not rec.items
+            or (enable_ocr and b"ImageBrush" in xml_bytes)
             or (not rec.province and not rec.city)
         )
         if missing_core:
@@ -214,12 +219,24 @@ def reprocess_page(
     enable_ocr: bool = False,
     rules: Sequence[CarrierRule] | None = None,
     preserve_selection: bool = False,
+    expected_field_version: str | None = None,
 ) -> WaybillRecord:
     """基于原件 (source_path, page_index) 单页补识别，原地更新并返回 record。
 
     严格保持不可变 page_id、orig_order、seq 与 SQLite pages.sort_order 不变。
     """
+    target = record
+    record = deepcopy(record)
     orig_page_id = ensure_record_page_id(record)
+    if record.batch_state != "pending" or record.is_archived_reloaded or record.print_status != "待打印":
+        raise ValueError("仅允许补识别待打印面单")
+    if history_db is not None:
+        saved = history_db.get_page(orig_page_id)
+        if saved is not None:
+            if not history_db.pending_document_pages([orig_page_id]):
+                raise ValueError("该面单已归档或正在处理")
+            if expected_field_version is None:
+                expected_field_version = saved["field_version"]
     orig_order = record.orig_order
     orig_seq = record.seq
     orig_file_sha = record.file_sha256 or record.source_hash
@@ -237,7 +254,7 @@ def reprocess_page(
 
     fresh: WaybillRecord | None = None
     if src_fmt == "RAW":
-        from .raw_parser import parse_raw_bytes
+        from .raw_parser import parse_raw_bytes, read_tspl_goods
 
         raw_bytes = record.raw_payload
         if not raw_bytes and src_path is not None and src_path.is_file():
@@ -263,12 +280,15 @@ def reprocess_page(
                 fresh = parsed_raw[0]
         if fresh is None:
             raise ValueError("RAW 单页补识别缺少有效原始指令或原件路径")
+        read_tspl_goods(fresh,enable_ocr=enable_ocr and not (record.manual_verified or record.erp_product))
     else:
         if src_path is None or not src_path.is_file():
             raise FileNotFoundError(f"原件不存在，无法补识别: {record.source_path}")
         if page_idx <= 0:
             raise ValueError(f"无效页码 page_index={page_idx}")
         data = read_file_shared(src_path)
+        if orig_file_sha and sha256(data).hexdigest() != orig_file_sha:
+            raise ValueError("原件内容变化，请重新导入")
         try:
             fresh = _parse_single_xps_page_full(
                 data,
@@ -283,7 +303,21 @@ def reprocess_page(
         except UnsupportedFormatError as exc:
             raise ValueError(f"原件不是有效 XPS 文件: {exc}") from exc
 
-    # 原地回填全部解析结果字段
+    # 已核正字段（包括明确留空）及订单明细不可被整页重跑覆盖。
+    keep_goods = record.manual_verified or record.erp_product or record.product_source == "订单表"
+    if record.manual_verified:
+        for key in ("carrier", "tracking_no", "province", "city", "three_seg_code"):
+            setattr(fresh, key, getattr(record, key))
+    if keep_goods or (record.items and not fresh.items):
+        for key in ("items", "product_info", "sku", "order_remark", "product_source", "product_issue"):
+            setattr(fresh, key, getattr(record, key))
+    elif record.items and fresh.items and record.items != fresh.items:
+        # 新结果可以补入新的行，但必须完整保留已有行、重复次数及其顺序。
+        if fresh.items[:len(record.items)] != record.items:
+            fresh.items, fresh.product_info, fresh.sku = record.items, record.product_info, record.sku
+            fresh.product_issue = "新识别商品与原值冲突，已保留原值"
+    record.product_issue = fresh.product_issue
+    record.product_source = fresh.product_source
     record.carrier = fresh.carrier
     record.tracking_no = fresh.tracking_no
     record.three_seg_code = fresh.three_seg_code
@@ -315,7 +349,8 @@ def reprocess_page(
     record.received_at = orig_received_at
     record.history_row_id = orig_history_row_id
     record.is_archived_reloaded = orig_archived
-    record.manual_verified = False
+    if not record.manual_verified:
+        record.product_source = record.product_source or ("面单文字" if record.items else "")
 
     _recompute_duplicate_and_review(
         record,
@@ -324,19 +359,24 @@ def reprocess_page(
         preserve_selection=preserve_selection,
     )
 
-    if history_db is not None and record.history_row_id <= 0 and is_valid_tracking_no(record.tracking_no):
-        record.history_row_id = history_db.record_received(
-            tracking_no=record.tracking_no,
-            carrier=record.carrier,
-            source_file=record.source_file,
-            source_hash=record.file_sha256 or record.source_hash,
-            page_index=record.page_index,
-            page_id=record.page_id,
-            received_at=record.received_at or None,
-        )
-
-    _persist_page_preserving_order(record, history_db, manual_overrides={})
-    return record
+    with history_db.batch_transaction() if history_db is not None else nullcontext():
+        if history_db is not None:
+            if expected_field_version is not None:
+                current = history_db.get_page(orig_page_id)
+                if current is None or current["field_version"] != expected_field_version or not history_db.pending_document_pages([orig_page_id]):
+                    raise ValueError("页字段或状态已变化，请重新补识别")
+            if record.history_row_id <= 0 and is_valid_tracking_no(record.tracking_no):
+                record.history_row_id = history_db.record_received(
+                    tracking_no=record.tracking_no, carrier=record.carrier, source_file=record.source_file,
+                    source_hash=record.file_sha256 or record.source_hash, page_index=record.page_index,
+                    page_id=record.page_id, received_at=record.received_at or None,
+                )
+            if src_path and orig_file_sha and sha256(read_file_shared(src_path)).hexdigest() != orig_file_sha:
+                raise ValueError("原件内容变化，请重新导入")
+            _persist_page_preserving_order(record, history_db)
+            record._committed_field_version = history_db.get_page(orig_page_id)["field_version"]
+    vars(target).update(vars(record))
+    return target
 
 
 def apply_manual_override(
@@ -359,7 +399,11 @@ def apply_manual_override(
     if unknown:
         raise ValueError(f"不支持的人工核正字段: {', '.join(unknown)}")
 
+    target = record
+    record = deepcopy(target)
     pid = ensure_record_page_id(record)
+    if record.print_status != "待打印" or record.is_archived_reloaded or record.batch_state != "pending":
+        raise ValueError("已打印、锁定或归档的面单不允许改写")
     persisted_ov: dict[str, Any] = {}
 
     if "carrier" in overrides:
@@ -419,7 +463,7 @@ def apply_manual_override(
         if "items" not in overrides:
             if val:
                 parsed_items, parsed_rem = parse_product_items(
-                    [val],
+                    val.replace("\n", "；"),
                     tracking_no=record.tracking_no,
                     three_seg_code=record.three_seg_code,
                 )
@@ -432,6 +476,12 @@ def apply_manual_override(
                 record.items = []
                 persisted_ov["items"] = []
 
+    if "product_info" in overrides or "items" in overrides:
+        record.product_source = "人工核正"
+        record.product_issue = "" if record.items else "人工留空"
+        if not record.items and "sku" not in overrides:
+            record.sku = ""
+            persisted_ov["sku"] = ""
     record.manual_verified = True
     persisted_ov["manual_verified"] = True
 
@@ -462,6 +512,17 @@ def apply_manual_override(
         merged_ov["needs_review"] = record.needs_review
         merged_ov["review_reasons"] = list(record.review_reasons)
 
-        _persist_page_preserving_order(record, history_db, manual_overrides=merged_ov)
+        with history_db.batch_transaction() as con:
+            if con.execute("SELECT 1 FROM dispatch_lock WHERE page_id=?", (pid,)).fetchone():
+                raise ValueError("面单已入批，无法改写")
+            current = history_db.get_page(pid)
+            if con.execute("SELECT 1 FROM completed_tasks WHERE page_id=?", (pid,)).fetchone():
+                raise ValueError("已完成的面单不能修改")
+            if current and (not current["is_active"] or current["batch_state"] != "pending"
+                            or not history_db._document_fields(current)
+                            or not existing_row or current["field_version"] != existing_row["field_version"]):
+                raise ValueError("该页已归档或正在处理")
+            _persist_page_preserving_order(record, history_db, manual_overrides=merged_ov)
 
-    return record
+    vars(target).update(vars(record))
+    return target

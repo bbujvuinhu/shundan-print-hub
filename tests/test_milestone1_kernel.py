@@ -14,6 +14,8 @@ import json
 import tempfile
 import time
 import unittest
+from tests.approval014 import approved_output
+import pytest
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -298,6 +300,10 @@ class TestPrintBatchIdempotencyAndCrashRecovery(unittest.TestCase):
                 b1 = db.begin_print_batch("idem-key-001", [r1.page_id, r2.page_id], "Thermal-1", channel="xps")
                 self.assertEqual(b1["status"], "submitting")
                 self.assertEqual(len(b1["attempts"]), 2)
+                with db.batch_transaction() as c:
+                    for seq, record in enumerate((r1, r2), 1):
+                        c.execute("INSERT INTO run_source(run,seq,pid,wave,origin,channel) VALUES(?,?,?,?,?,?)",
+                                  (b1["batch_id"], seq, record.page_id, "合成", "demo.xps", "xps"))
 
                 # 2. 相同 idempotency_key 重复提交被严格拒绝
                 with self.assertRaises(IdempotencyConflictError):
@@ -340,11 +346,13 @@ class TestPrintBatchIdempotencyAndCrashRecovery(unittest.TestCase):
 
                 # 5. 全批次核对为 not_printed (failed) 后，允许以相同 idempotency_key 重新提交
                 b2 = db_restarted.begin_print_batch("idem-key-retry", [r2.page_id], "Thermal-1", channel="gdi")
+                db_restarted.recover_interrupted_batches()
                 db_restarted.reconcile_batch(b2["batch_id"], "not_printed")
                 b2_retry = db_restarted.begin_print_batch("idem-key-retry", [r2.page_id], "Thermal-1", channel="gdi")
                 self.assertNotEqual(b2_retry["batch_id"], b2["batch_id"])
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestBug1NoDoubleGeometryAndAbortDoc(unittest.TestCase):
     def test_gdi_channel_and_fallback_never_double_apply_offset_scale_copies(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -375,7 +383,7 @@ class TestBug1NoDoubleGeometryAndAbortDoc(unittest.TestCase):
                 mock.patch.object(batch_printer, "build_reordered_xps_bytes", wraps=build_reordered_xps_bytes) as spy_build,
                 mock.patch.object(batch_printer, "print_xps_via_gdi", side_effect=_fake_gdi),
             ):
-                res = batch_printer.execute_batch_print([rec], "MockThermal", print_settings=cfg)
+                res = approved_output([rec], "MockThermal", settings=cfg)
                 self.assertTrue(res["ok"])
                 # 验证调用参数明确传 apply_geometry=False, print_settings=None
                 spy_build.assert_called_once()
@@ -413,7 +421,7 @@ class TestBug1NoDoubleGeometryAndAbortDoc(unittest.TestCase):
                 mock.patch.object(batch_printer, "print_xps_bytes", return_value={"ok": False, "error": "mock xps fail"}),
                 mock.patch.object(batch_printer, "print_xps_via_gdi", side_effect=_fake_gdi_fb),
             ):
-                res_fb = batch_printer.execute_batch_print([rec], "MockThermal", print_settings=cfg_xps)
+                res_fb = approved_output([rec], "MockThermal", settings=cfg_xps)
                 self.assertTrue(res_fb["ok"])
                 self.assertEqual(spy_build2.call_count, 2)
                 # 第 1 次给 XPS 原生通道：apply_geometry=True
@@ -746,6 +754,7 @@ class TestBug4RulesDescendingTsplAndSingleInstance(unittest.TestCase):
                 g3.release()
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestMainWindowKernelIntegration(unittest.TestCase):
     def test_main_window_imports_clears_reloads_and_filters_headlessly(self) -> None:
         import os
@@ -776,7 +785,11 @@ class TestMainWindowKernelIntegration(unittest.TestCase):
                 mock.patch.object(main_window, "render_xps_file_page_png", return_value=None),
                 mock.patch.object(main_window.SpoolHarvester, "poll_once", return_value=[]),
             ):
-                win = main_window.MainWindow(base_dir=tmp_dir / "appdata")
+                win = main_window.MainWindow(
+                    base_dir=tmp_dir / "appdata",
+                    enable_tray=False, enable_harvester=False, read_autostart=False,
+                    auto_check_devices=False, auto_prompt_unknown=False,
+                )
                 try:
                     # 1. 导入 2 页并校验不可变 page_id
                     added1 = win.load_xps_files([xps_file])

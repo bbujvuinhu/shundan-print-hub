@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from src.image_xps import is_rapidocr_available, page_needs_ocr_backfill
 from src.mdparse import GlyphItem, parse_file, parse_page, parse_product_items, parse_province_city
+from src.models import WaybillRecord
 from src.ocr_engine import (
     clean_winrt_ocr_text,
     find_ocr_pack_worker,
@@ -589,6 +590,12 @@ class TestWin10BitmapAndHybridOcrEndToEnd(unittest.TestCase):
 
             done_summary: dict = {}
             ready_pids: list[str] = []
+            delivered: list[WaybillRecord] = []
+
+            def on_page_ready(pid: str, updated: WaybillRecord) -> None:
+                ready_pids.append(pid)
+                delivered.append(updated)
+
             with HistoryDB(tmp_dir / "h.sqlite") as db:
                 db.upsert_page(rec, sort_order=1.0, is_active=True)
                 mgr = AsyncJobManager()
@@ -596,7 +603,7 @@ class TestWin10BitmapAndHybridOcrEndToEnd(unittest.TestCase):
                     [rec],
                     history_db=db,
                     existing_records=[rec],
-                    on_page_ready=lambda pid, _r: ready_pids.append(pid),
+                    on_page_ready=on_page_ready,
                     on_done=lambda s: done_summary.update(s),
                 )
                 self.assertTrue(mgr.wait_for_done(15000))
@@ -605,12 +612,69 @@ class TestWin10BitmapAndHybridOcrEndToEnd(unittest.TestCase):
 
                 self.assertEqual(done_summary.get("updated"), 1)
                 self.assertEqual(ready_pids, [rec.page_id])
-                self.assertEqual(rec.province, "四川省")
-                self.assertEqual(rec.city, "成都市")
-                self.assertEqual(len(rec.items), 1)
-                self.assertIn("纯棉无痕内裤", rec.items[0].text)
-                self.assertFalse(rec.selected)  # 用户勾选状态未被改写
-                self.assertNotIn("测异步", rec.address + rec.recipient + rec.product_info + rec.remark)
+                updated = delivered[0]
+                self.assertEqual(updated.province, "四川省")
+                self.assertEqual(updated.city, "成都市")
+                self.assertEqual(len(updated.items), 1)
+                self.assertIn("纯棉无痕内裤", updated.items[0].text)
+                self.assertFalse(updated.selected)
+                self.assertNotIn("测异步", updated.address + updated.recipient + updated.product_info + updated.remark)
+                self.assertEqual(db.load_active_pages()[0].province, updated.province)
+                self.assertFalse(rec.province)
+
+    def test_async_ocr_backfill_skips_replaced_source_and_continues(self) -> None:
+        from unittest.mock import patch
+
+        from PySide6.QtWidgets import QApplication
+        from src.ui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xml = '<FixedPage Width="{}" Height="491" xmlns="http://schemas.microsoft.com/xps/2005/06" />'
+            old_path = _make_xps_with_pages(root / "replaced.xps", [xml.format(280)])
+            valid_path = _make_xps_with_pages(root / "valid.xps", [xml.format(287)])
+
+            def fill_city(_archive, _part, _xml, record, **_kwargs):
+                record.city = "成都市"
+                return True
+
+            done: dict = {}
+            ready: list[str] = []
+            window = MainWindow(
+                base_dir=root / "app",
+                enable_tray=False,
+                enable_harvester=False,
+                auto_check_devices=False,
+                auto_prompt_unknown=False,
+            )
+            try:
+                self.assertEqual(window.load_xps_files([old_path, valid_path]), 2)
+                replaced, valid = window.records
+                db = window.history_db
+                stored_before = db.get_page(replaced.page_id)
+                _make_xps_with_pages(old_path, [xml.format(300)])
+
+                mgr = window.async_jobs
+                with patch("src.async_jobs.enrich_xps_page_with_roi_ocr", side_effect=fill_city):
+                    mgr.submit_ocr_backfill(
+                        window.records,
+                        history_db=db,
+                        on_page_ready=lambda pid, _rec: ready.append(pid),
+                        on_done=done.update,
+                    )
+                    self.assertTrue(mgr.wait_for_done(5000))
+                    app.processEvents()
+                self.assertEqual(ready, [valid.page_id])
+                self.assertEqual(done.get("updated"), 1)
+                self.assertEqual(done.get("skipped"), 1)
+                self.assertEqual(done.get("source_changed"), 1)
+                self.assertEqual(db.get_page(replaced.page_id), stored_before)
+                self.assertFalse(replaced.city)
+                self.assertEqual(window.table_model.get_record(valid.page_id).city, "成都市")
+                self.assertIn("1 张面单因原件内容变化已跳过", window.lbl_status_left.text())
+            finally:
+                window.force_quit()
 
     def test_tier2_windows_media_ocr_fallback_when_pack_absent(self) -> None:
         if os.name != "nt":

@@ -455,6 +455,17 @@ def lookup_city_to_province(city_token: str) -> tuple[str, str]:
     return "", ""
 
 
+# A negative test only. Preserve the existing precedence, including
+# the uncommon city suffixes, whenever a place name might be present.
+_PLACE_LEAD = re.compile("[" + re.escape("".join(sorted({s[0] for s in (
+    *_KNOWN_FULL_CITIES_SORTED, *_KNOWN_SHORT_CITIES_SORTED, *_ALL_PROV_TOKENS_SORTED,
+    *MUNICIPALITY_SHORT, *MUNICIPALITIES, *(p for p, _ in SPECIAL_REGIONS)
+) if s}))) + "]")
+_MUNICIPALITY_RE = tuple((re.compile(
+    rf"(?<![\u4e00-\u9fa5]){re.escape(short)}(?=\s*(?:市|转运|分拨|集包|集|转|仓|\*|$|[-\s/·•]))"), muni)
+    for short, muni in MUNICIPALITY_SHORT.items())
+
+
 def parse_province_city_enhanced(text: str, *, allow_city_only: bool = True) -> tuple[str, str]:
     """增强版中国 (省份, 城市) 解析（兼容无“省/市”简写、隐私面单 ***、地级市/高频县级市反查省）。
 
@@ -477,6 +488,11 @@ def parse_province_city_enhanced(text: str, *, allow_city_only: bool = True) -> 
     clean = re.sub(r"^(?:收货地址|收件地址|详细地址|目的地|地址|发往|寄往)\s*[:：]\s*", "", raw)
     clean = re.sub(r"^[\s,，:：·•\-/]+", "", clean).strip()
     if not clean:
+        return "", ""
+
+    if not _PLACE_LEAD.search(clean):
+        if allow_city_only and (suffix := _CITY_SUFFIX_RE.match(clean)):
+            return "", suffix.group(1)
         return "", ""
 
     # 1. 特别行政区
@@ -567,8 +583,8 @@ def parse_province_city_enhanced(text: str, *, allow_city_only: bool = True) -> 
                 return p_hit, c_hit
 
             # 纯直辖市名单独出现或带分隔符
-            for short, muni in MUNICIPALITY_SHORT.items():
-                if clean == short or re.search(rf"(?<![\u4e00-\u9fa5]){re.escape(short)}(?=\s*(?:市|转运|分拨|集包|集|转|仓|\*|$|[-\s/·•]))", clean):
+            for pattern, muni in _MUNICIPALITY_RE:
+                if pattern.search(clean):
                     return muni, muni
 
         # 兜底：通用“XX市”格式（保留旧 parse_province_city 兼容行为）
@@ -669,7 +685,7 @@ def extract_safe_province_city_from_texts(
     if not (best_prov and best_city):
         for raw in texts:
             s = (raw or "").strip()
-            if not s or _PRODUCT_FALSE_POSITIVE_RE.search(s):
+            if not s or not _PLACE_LEAD.search(s) or _PRODUCT_FALSE_POSITIVE_RE.search(s):
                 continue
             # 去掉三段码/数字前缀与标点后再试
             stripped = re.sub(r"^[A-Za-z0-9\-_/\[\]\s]+", "", s).strip()

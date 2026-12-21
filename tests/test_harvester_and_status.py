@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import pytest
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -119,7 +120,7 @@ class TestGatewayConfig(unittest.TestCase):
                 reloaded = load_gateway_settings(cfg_path)
                 self.assertEqual(reloaded.tcp_port, 19123)
 
-                bad = GatewaySettings(tcp_host="192.168.1.10", tcp_port=80)
+                bad = GatewaySettings(tcp_host="192.0.2.10", tcp_port=80)
                 self.assertEqual(bad.tcp_host, "127.0.0.1")
                 self.assertEqual(bad.tcp_port, DEFAULT_TCP_PORT)
 
@@ -128,6 +129,8 @@ class TestGatewayConfig(unittest.TestCase):
                 self.assertEqual(env_cfg.tcp_port, 19222)
 
 
+@pytest.mark.usefixtures("formal_session")
+@pytest.mark.usefixtures("local_gateway")
 class TestLocalTcpPrintReceiver(unittest.TestCase):
     def test_01_single_and_concurrent_xps_delivery_and_zero_pii_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -275,7 +278,7 @@ class TestLocalTcpPrintReceiver(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertFalse(receiver.is_listening)
                 self.assertIn(str(busy_port), msg)
-                self.assertIn("config/settings.json", msg)
+                self.assertIn("核对占用程序", msg)
                 self.assertEqual(len(status_errors), 1)
                 log_txt = receiver.log_path.read_text(encoding="utf-8")
                 self.assertIn("tcp_listen_failed", log_txt)
@@ -284,6 +287,7 @@ class TestLocalTcpPrintReceiver(unittest.TestCase):
                 blocker.close()
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestOfflineWakeAndStatusAndScripts(unittest.TestCase):
     def test_01_wake_stalled_queue_jobs_filters_and_debounces(self) -> None:
         jobs = [
@@ -458,6 +462,7 @@ class TestOfflineWakeAndStatusAndScripts(unittest.TestCase):
                 mgr.shutdown()
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestHarvesterLegacyAndOrphanFallback(unittest.TestCase):
     def test_01_classify_spool_payload_xps_emf_raw_and_retained(self) -> None:
         xps_bytes = _make_minimal_xps_bytes()
@@ -474,6 +479,7 @@ class TestHarvesterLegacyAndOrphanFallback(unittest.TestCase):
         self.assertEqual(_classify_spool_payload(tspl, "RAW", JOB_STATUS_COMPLETE), (".raw", "completed_raw"))
         self.assertEqual(_classify_spool_payload(tspl, "RAW", 0), (None, "not_ready_wait"))
 
+    @pytest.mark.usefixtures("synthetic_spool")
     def test_02_orphan_spl_fallback_harvests_after_two_stable_observations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -559,6 +565,8 @@ class TestHarvesterLegacyAndOrphanFallback(unittest.TestCase):
                 harvester.close()
 
 
+@pytest.mark.usefixtures("formal_session")
+@pytest.mark.usefixtures("local_gateway")
 class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
     def setUp(self) -> None:
         self.app = _get_qapp()
@@ -630,7 +638,7 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
         finally:
             probe.close()
 
-    def test_02_install_virtual_restores_status_bar_and_resets_harvester(self) -> None:
+    def test_02_install_virtual_rechecks_device_and_keeps_tcp_listener(self) -> None:
         with mock.patch.object(
             compat_main_window,
             "install_or_repair_virtual_printer",
@@ -645,14 +653,19 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
             )
             try:
                 _wait_async(win, self.app)
-                with mock.patch.object(win._harvester, "reset", wraps=win._harvester.reset) as mock_reset:
+                with mock.patch.object(win, "refresh_virtual_printer_status_async", wraps=win.refresh_virtual_printer_status_async) as refresh:
+                    # An already-ready queue must never trigger another installation.
+                    self.assertEqual(win.install_virtual_printer_async(), "")
+                    win._last_virtual_status = None
                     win.install_virtual_printer_async()
                     self.assertIn("正在后台安装/修复", win.lbl_status_left.text())
                     _wait_async(win, self.app)
                     self.assertNotIn("正在后台安装/修复", win.lbl_status_left.text())
-                    self.assertIn("就绪", win.lbl_status_left.text())
-                    self.assertIn("127.0.0.1:19000", win.lbl_status_left.text())
-                    mock_reset.assert_called()
+                    refresh.assert_called()
+                    _wait_async(win, self.app)
+                    self.assertTrue(win._tcp_receiver.is_listening)
+                    self.assertEqual(win._last_virtual_status.state, "tcp_ready")
+                    self.assertIn("127.0.0.1:19000", win.lbl_hb_sub.text())
             finally:
                 win.force_quit()
                 self.app.processEvents()
@@ -661,7 +674,8 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
         win = MainWindow(
             base_dir=self.base_dir,
             enable_tray=False,
-            enable_harvester=False,
+            enable_harvester=True,
+            tcp_port=0,
             auto_check_devices=True,
         )
         try:
@@ -730,6 +744,8 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
             self.assertIn("就绪", win.lbl_status_left.text())
 
             win.lbl_status_left.setText("正在后台提交 10 张面单…")
+            win._on_async_reprocess_finished("reproc_1", "pg_001", rec)
+            self.assertEqual(win.lbl_status_left.text(), "正在后台提交 10 张面单…")
             win._on_async_print_finished("prt_1", {"ok": True, "batch_id": "bat_test01"})
             self.assertNotIn("正在后台提交", win.lbl_status_left.text())
             self.assertIn("bat_test01", win.lbl_status_left.text())

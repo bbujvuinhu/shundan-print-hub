@@ -10,7 +10,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -19,16 +19,18 @@ try:  # 确保 QtSvg 插件在 PyInstaller 单文件打包时随主程序被显�
 except Exception:  # noqa: BLE001
     pass
 
+from . import runtime, APP_DISPLAY_NAME, APP_NAME, __version__
 from .batch_printer import build_raw_concat_bytes
 from .gdi_print import compute_gdi_page_placement
+from .ocr_engine import get_ocr_status
 from .paths import (
-    cleanup_stale_meipass_dirs,
     cleanup_stale_temp_files,
     configure_runtime_temp_dir,
     ensure_default_external_files,
     get_app_dir,
     get_base_dir,
     get_resource_path,
+    is_isolated_smoke_test,
 )
 from .print_settings import PrinterPrintSettings
 from .single_instance import (
@@ -37,6 +39,8 @@ from .single_instance import (
     notify_existing_instance,
 )
 from .ui.dialogs import PrintSettingsDialog
+from .ui.document_assistant import SKILL_RESOURCE
+from . import isolated_guard
 from .ui.main_window import MainWindow
 from .ui.theme import apply_app_theme
 from .xps_rewriter import PageSpec, build_reordered_xps_bytes
@@ -53,38 +57,88 @@ def _resolve_icon(base_dir: Path) -> QIcon:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="顺单聚合打印台（旗舰版）")
+    parser = argparse.ArgumentParser(description=APP_DISPLAY_NAME)
+    parser.add_argument("--recognition-smoke-dir", default="", help="隔离验证合成裁片与本机替身")
+    parser.add_argument("--label-demo-dir", default="", help="隔离验收随包试用材料")
+    parser.add_argument("--label-demo-order-first", action="store_true", help="隔离验收先导入装箱表")
+    parser.add_argument("--label-demo-result", default="", help="随包试用材料验收输出目录")
+    parser.add_argument("--dispatch-smoke-dir", default="", help="空库隔离验收发货工作台")
+    parser.add_argument("--enable-gateway", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--import-file", action="append", default=[], help="启动后自动导入的面单文件")
     parser.add_argument("--import-erp", default="", help="启动后自动导入并合并的 ERP CSV/Excel 文件")
-    parser.add_argument("--wait-jobs", type=int, default=0, help="验收模式：等待自动收单作业数量后执行后续动作")
+    parser.add_argument("--wait-jobs", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--wait-timeout", type=int, default=30, help="等待自动收单超时秒数")
     parser.add_argument("--sort-preset", default="", help="验收模式：按指定内置方案名排序")
     parser.add_argument("--sort-rule", default="", help="验收模式：按 rules\\ 中的规则名/文件名排序")
     parser.add_argument("--search", default="", help="验收模式：在搜索框输入关键词过滤")
     parser.add_argument("--scan", default="", help="验收模式：模拟扫码枪输入运单号并回车定位")
     parser.add_argument("--group-by-carrier", action="store_true", help="验收模式：开启按快递分组视图")
-    parser.add_argument("--page", type=int, default=0, help="验收模式：切换到指定侧栏页（0=工作台 1=规则 2=台账 3=设置）")
+    parser.add_argument("--page", type=int, default=0, help="验收模式：切换侧栏页（0=工作台 1=规则 2=台账 3=设置 4=文档助手 5=热敏画板）")
+    parser.add_argument("--today-smoke", action="store_true", help="在隔离试用库只读验收今日发货汇总")
+    parser.add_argument("--assistant-smoke", action="store_true", help="隔离验收中执行文档助手的本地读取和排序")
+    parser.add_argument("--assistant-document", action="append", default=[], help="隔离验收的合成文档输入")
+    parser.add_argument("--thermal-smoke-dir", default="", help="隔离验收热敏画板并输出合成样例")
+    parser.add_argument("--isolated-native-ui", action="store_true", help="热敏画板隔离验收使用 Windows 窗口平台")
     parser.add_argument("--window-size", default="", help="验收模式：指定窗口尺寸，例如 1024x640 或 1440x900")
     parser.add_argument("--check-all-before-print", action="store_true", help="验收模式：打印前强制勾选全部行")
     parser.add_argument("--duplicate-policy", default="block", help="验收模式重复单策略：block|skip|reprint")
     parser.add_argument("--open-print-settings", action="store_true", help="验收模式：打开打印设置弹窗并截图")
     parser.add_argument("--open-rules-dropdown", action="store_true", help="验收模式：展开规则下拉并截图")
-    parser.add_argument("--open-wizard", action="store_true", help="验收模式：打开 3 步部署向导并截图")
+    parser.add_argument("--open-wizard", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--export-xps", default="", help="验收模式：导出排序后的 XPS 路径")
     parser.add_argument("--export-xps-with-pt", action="store_true", help="验收模式：导出 XPS 时同时写入 Job_PT.xml 与单次几何变换")
     parser.add_argument("--export-raw-tspl", default="", help="验收模式：导出排序后拼接的 RAW TSPL 字节流路径")
     parser.add_argument("--verify-gdi-geometry", action="store_true", help="验收模式：校验 GDI 通道 XPS 无重复烘焙几何且 GDI 单次偏移准确")
     parser.add_argument("--select-tracking", default="", help="验收模式：截图前选中指定运单号以展示右侧详情抽屉")
     parser.add_argument("--export-xlsx", default="", help="验收模式：导出当前筛选屏序 Excel 路径")
-    parser.add_argument("--print-to", default="", help="验收模式：静默打印到指定目标打印机")
+    parser.add_argument("--print-to", default="", help=argparse.SUPPRESS)
     parser.add_argument("--screenshot", default="", help="验收模式：保存截图路径")
     parser.add_argument("--result-json", default="", help="验收模式：输出结果摘要 JSON 路径")
     parser.add_argument("--auto-exit", action="store_true", help="验收模式：完成后自动退出窗口")
-    parser.add_argument("--minimized", action="store_true", help="静默启动并最小化到系统托盘（适合开机自启）")
+    parser.add_argument("--minimized", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--wait-wake-timeout", type=float, default=0.0, help="验收模式：等待同目录二次启动唤醒信号的最长秒数")
     parser.add_argument("--skip-wizard", action="store_true", help="跳过首次未部署引导弹窗")
     parser.add_argument("--allow-multi-instance", action="store_true", help="跳过同目录单实例互斥锁检查")
     args, qt_args = parser.parse_known_args(argv if argv is not None else sys.argv[1:])
+    isolated_smoke = is_isolated_smoke_test()
+    if args.enable_gateway or args.wait_jobs or args.print_to or args.open_wizard or args.minimized:
+        parser.error("本版从安全试用启动。请在『备份与切换』检查并确认正式运行。")
+    if runtime.root() is None:
+        runtime.prepare(get_app_dir(), get_base_dir(), None, None)
+    for target, suffixes in ((args.screenshot, {".png", ".jpg"}),
+                             (args.result_json, {".json"}), (args.export_xps, {".xps"}),
+                             (args.export_raw_tspl, {".tspl",".prn",".raw"}), (args.export_xlsx, {".xlsx"})):
+        if target:
+            path = runtime.local(Path(target).absolute())
+            if path.suffix.lower() not in suffixes or path.exists():
+                parser.error("请使用新的、扩展名正确的验收输出文件")
+            if any((folder / "data/history.sqlite").exists() and folder != runtime.root()
+                   for folder in path.parents):
+                parser.error("禁止将验收输出写入其他业务目录")
+    if args.recognition_smoke_dir and (not isolated_smoke or args.enable_gateway or args.import_file or args.import_erp):
+        parser.error("识别验收只允许隔离的合成输入")
+    if args.label_demo_order_first and not args.label_demo_dir:
+        parser.error("需要指定试用材料")
+    if bool(args.label_demo_dir) != bool(args.label_demo_result):
+        parser.error("需要同时指定试用材料与隔离验收输出目录")
+    if (args.dispatch_smoke_dir or args.label_demo_dir) and not isolated_smoke:
+        parser.error("分单验收入口需要隔离模式")
+    if args.today_smoke and (not isolated_smoke or not args.result_json):
+        parser.error("今日汇总验收需要隔离模式和新的结果路径")
+    if (args.assistant_smoke or args.assistant_document) and not isolated_smoke:
+        parser.error("文档助手验收入口需要隔离模式")
+    if (args.thermal_smoke_dir or args.isolated_native_ui) and not isolated_smoke:
+        parser.error("热敏画板验收入口需要隔离模式")
+    if args.isolated_native_ui and (sys.platform != "win32" or not args.thermal_smoke_dir):
+        parser.error("Windows 窗口验收需要热敏画板样例输出目录")
+    if isolated_smoke:
+        if args.print_to or args.open_wizard or args.wait_jobs or args.minimized or qt_args:
+            parser.error("隔离验收不支持打印、部署向导、自动收单、最小化启动或额外 Qt 参数")
+        os.environ["QT_QPA_PLATFORM"] = "windows" if args.isolated_native_ui else "offscreen"
+        if sys.platform == "win32":
+            windows_fonts = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Fonts"
+            os.environ.setdefault("QT_QPA_FONTDIR", str(windows_fonts))
+        args.auto_exit = not runtime.formal()
 
     # 最早期将 TEMP/TMP/tempfile.tempdir 全量重定向至当前数据根目录\tmp（零 C 盘临时写入）
     base_dir = get_base_dir()
@@ -95,10 +149,19 @@ def main(argv: list[str] | None = None) -> int:
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
 
-    ensure_default_external_files(base_dir)
-    app = QApplication([sys.argv[0], *qt_args])
-    app.setApplicationName("顺单聚合打印台")
-    app.setApplicationDisplayName("顺单聚合打印台")
+    if isolated_smoke and args.label_demo_dir and (Path(args.label_demo_dir)/"reading017.sample").is_file():
+        # The offscreen plugin otherwise clamps all popup menus to an 800x800 virtual screen.
+        screen=Path(runtime_tmp_dir)/"offscreen017.json"
+        screen.write_text(json.dumps({"screens":[{"name":"trial","width":1366,"height":768,"logicalDpi":96,"devicePixelRatio":1}]}),"utf8")
+        # Qt's offscreen argv parser cannot reliably decode non-ASCII Windows paths.
+        from contextlib import chdir
+        with chdir(screen.parent):
+            app=QApplication([sys.argv[0],"-platform","offscreen:configfile="+screen.name])
+    else:
+        app = QApplication([sys.argv[0], *qt_args])
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_DISPLAY_NAME)
+    app.setApplicationVersion(__version__)
     apply_app_theme(app)
 
     icon = _resolve_icon(base_dir)
@@ -107,7 +170,7 @@ def main(argv: list[str] | None = None) -> int:
 
     guard: SingleInstanceGuard | None = None
     wake_server: SingleInstanceWakeServer | None = None
-    if not args.allow_multi_instance:
+    if not isolated_smoke and not runtime.formal():
         guard = SingleInstanceGuard(base_dir)
         if not guard.acquire():
             woke = notify_existing_instance(base_dir, files=args.import_file)
@@ -118,13 +181,17 @@ def main(argv: list[str] | None = None) -> int:
                     None,
                     "程序已在运行",
                     f"顺单聚合打印台已在当前目录运行：\n{base_dir}\n"
-                    "请从系统托盘或任务栏切换到已打开的窗口，避免争抢 19000 收单端口。",
+                    "请从任务栏切换到已打开的窗口。",
                 )
             return 2
 
-    # 仅在确认获得同目录主实例所有权后，才安全清理陈旧临时文件与残留 _MEI* 目录（绝不干扰已运行的主实例）
+    # 仅清理本数据目录中的临时文件。共享解包区由启动器回收，不动并发启动中的其他实例。
+    runtime.check_owned(base_dir, "formal" if runtime.formal() else "trial")
+    if runtime.formal() and base_dir.name != "xps专用目录":
+        from .upgrade import check_activation
+        check_activation(base_dir)
+    ensure_default_external_files(base_dir)
     cleanup_stale_temp_files(runtime_tmp_dir, max_age_seconds=3600.0)
-    cleanup_stale_meipass_dirs()
 
     has_automation = any(
         [
@@ -155,8 +222,11 @@ def main(argv: list[str] | None = None) -> int:
         win = MainWindow(
             base_dir=base_dir,
             app_dir=get_app_dir(),
-            enable_tray=(not has_automation) or bool(args.minimized),
-            auto_prompt_unknown=(not has_automation) and (not args.minimized),
+            enable_tray=runtime.formal() and not isolated_smoke,
+            enable_harvester=runtime.formal() and not isolated_smoke,
+            auto_check_devices=runtime.formal() and not isolated_smoke,
+            auto_prompt_unknown=not isolated_smoke and (not has_automation) and (not args.minimized),
+            read_autostart=False,
         )
         if guard is not None:
             wake_server = SingleInstanceWakeServer(
@@ -174,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.minimized and win.tray_icon is not None and win.tray_icon.isVisible():
             win.hide()
+        elif not has_automation and not args.import_file and not args.import_erp:
+            win.show()
         else:
             win.show()
 
@@ -182,19 +254,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.import_erp:
             win.import_erp_file(Path(args.import_erp), interactive=False)
 
+        if isolated_smoke and runtime.formal():
+            from .ui.guarded18 import run
+            QTimer.singleShot(650, lambda: run(win, app))
+        if runtime.formal() and base_dir.name == "xps专用目录":
+            from .updates import Client
+            Client().started()
         if has_automation:
             _attach_automation(win, app, args, wake_server=wake_server)
-        elif not args.skip_wizard and not args.minimized:
-            # 正常交互启动：若异步只读体检发现虚拟打印机未部署、仍为旧版 NUL 或配置异常，温和拉起 3 步部署向导
-            def _maybe_prompt_first_run_wizard() -> None:
-                st = win._last_virtual_status
-                if st is None:
-                    return
-                if st.state in ("not_installed", "legacy_nul", "needs_repair") and not win.pending_unknown_batches:
-                    win.open_deployment_wizard()
-
-            QTimer.singleShot(900, _maybe_prompt_first_run_wizard)
-
         return app.exec()
     finally:
         if wake_server is not None:
@@ -203,6 +270,56 @@ def main(argv: list[str] | None = None) -> int:
             guard.release()
         # 优雅退出时清理当前数据盘 tmp 目录中未锁定的临时文件
         cleanup_stale_temp_files(runtime_tmp_dir, max_age_seconds=0.0)
+
+
+def _exercise_document_assistant(win: MainWindow, filenames: list[str]) -> dict:
+    win.nav_btn_assistant.click()
+    page = win.page_assistant
+    page.scope.setCurrentIndex(page.scope.findData("pending"))
+
+    def send_request(text: str) -> None:
+        page.chat_input.setText(text)
+        page.chat_send.click()
+
+    def run_task(operation, start):
+        loop = QEventLoop(win)
+        timer = QTimer(loop)
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+
+        def completed(name, _counts):
+            if name == operation:
+                loop.quit()
+
+        page.jobs.finished.connect(completed)
+        try:
+            start()
+            QApplication.processEvents()
+            if page.jobs.busy:
+                timer.start(45000)
+                loop.exec()
+            QApplication.processEvents()
+            return page.latest.get(operation, {})
+        finally:
+            page.jobs.finished.disconnect(completed)
+
+    imported = run_task("导入文档", lambda: page.import_documents([Path(name) for name in filenames])) if filenames else {}
+    scanned = run_task("识别未打印面单", lambda: send_request("识别待处理面单，然后排序，再查看摘要"))
+    primary_row = page.conversation_list.currentRow()
+    page.new_conversation()
+    empty_conversation = not page.results and not page.approved
+    page.conversation_list.setCurrentRow(primary_row)
+    return {
+        "visible": win.page_stack.currentWidget() is page and page.isVisible(),
+        "skill_available": get_resource_path(SKILL_RESOURCE).is_file(),
+        "imported": imported, "scanned": scanned, "sorted": page.sorted_count,
+        "result_rows": page.table.rowCount(),
+        "leading_zero_record": any(row.reading.startswith("0") for row in page.results.values()),
+        "chat_summary_visible": "查看摘要" in page.chat_history.toPlainText() and page.summary.text() in page.chat_history.toPlainText(),
+        "conversation_count": page.conversation_list.count(),
+        "empty_conversation_isolated": empty_conversation,
+        "workspace_visible": page.overview.isVisible() and page.overview.topLevelItemCount()==len(page.results) and not page.result_dialog.isVisible(),
+    }
 
 
 def _attach_automation(
@@ -216,6 +333,17 @@ def _attach_automation(
     state = {"elapsed": 0.0, "done": False, "woke": False}
     result: dict = {
         "frozen": bool(getattr(sys, "frozen", False)),
+        "app_version": app.applicationVersion(),
+        "window_title": win.windowTitle(),
+        "mode": "formal" if runtime.formal() else "trial",
+        "harvester_active": bool(win._harvester_thread),
+        "device_output_enabled": win.page_thermal.printer.enabled,
+        "port_status": win.ownership.summary,
+        "qt_platform": app.platformName(),
+        "isolated_smoke_test": is_isolated_smoke_test(),
+        "guard_active": isolated_guard.active(),
+        "workbench_glyphs_available": all(win.fontMetrics().inFontUcs4(ord(char)) for char in "顺0"),
+        "process_id": os.getpid(),
         "meipass": str(getattr(sys, "_MEIPASS", "") or ""),
         "base_dir": str(win.base_dir),
         "temp_dir": str(win.dirs["tmp"]),
@@ -231,7 +359,7 @@ def _attach_automation(
         "tcp_receiver_listening": bool(win._tcp_receiver and win._tcp_receiver.is_listening),
         "tcp_endpoint": (
             f"{win._tcp_receiver.tcp_host}:{win._tcp_receiver.bound_port}"
-            if win._tcp_receiver is not None
+            if win._tcp_receiver and win._tcp_receiver.is_listening
             else ""
         ),
         "window_icon_valid": not win.windowIcon().isNull(),
@@ -491,6 +619,48 @@ def _attach_automation(
             app.processEvents()
             result["export_xlsx_result"] = done_box[-1] if done_box else None
 
+        if args.today_smoke:
+            from .ui.today_smoke import exercise as exercise_today
+            result["today"]=exercise_today(win,Path(args.result_json).with_suffix(".today"))
+        if args.assistant_smoke:
+            result["document_assistant"] = _exercise_document_assistant(win, args.assistant_document)
+        if args.recognition_smoke_dir:
+            from .ui.recognition_smoke import exercise
+            result["recognition"]=exercise(win,Path(args.recognition_smoke_dir))
+        if args.label_demo_dir:
+            if (Path(args.label_demo_dir)/"reading017.sample").is_file():
+                from .ui.tour017 import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"book016.sample").is_file():
+                from .ui.tour016 import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"queue015.sample").is_file():
+                from .ui.tour015 import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"tour.sample").is_file():
+                from .ui.tour0122 import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"speed.sample").is_file():
+                from .ui.perf0121 import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"desk012.sample").is_file():
+                from .ui.accept012 import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"picking.sample").is_file():
+                from .ui.accept_picking import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"ai.sample").is_file():
+                from .ui.accept_ai import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"live091.sample").is_file():
+                from .ui.accept091 import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"01-首批八包.xps").is_file():
+                from .ui.accept09 import exercise as exercise_demo
+            elif (Path(args.label_demo_dir)/"合成标注.json").is_file():
+                from .ui.workbench_demo import exercise as exercise_demo
+            else:
+                from .ui.label_demo import exercise_demo
+            result["label_demo"] = exercise_demo(win, Path(args.label_demo_dir), Path(args.label_demo_result), args.label_demo_order_first)
+        if args.dispatch_smoke_dir:
+            from .ui.dispatch_smoke import exercise_dispatch
+            result["dispatch"] = exercise_dispatch(win, Path(args.dispatch_smoke_dir))
+        if args.thermal_smoke_dir:
+            from .ui.thermal_smoke import exercise_thermal
+
+            result["thermal_board"] = exercise_thermal(win, Path(args.thermal_smoke_dir), compact=win.width() < 1100)
+
         if args.print_to:
             if args.check_all_before_print:
                 for r in win.records:
@@ -557,6 +727,13 @@ def _attach_automation(
 
             result["window_visible"] = bool(win.isVisible())
             result["external_wake_received"] = bool(state["woke"])
+            ocr = get_ocr_status()
+            result["ocr"] = {
+                "engine_id": ocr.engine_id,
+                "worker_exe": ocr.worker_exe,
+                "worker_pid": ocr.worker_pid,
+                "call_count": ocr.call_count,
+            }
             if args.result_json:
                 rj = Path(args.result_json)
                 rj.parent.mkdir(parents=True, exist_ok=True)
@@ -574,6 +751,16 @@ def _attach_automation(
             _finish_actions()
         except Exception as exc:  # noqa: BLE001
             result["automation_error"] = repr(exc)
+            if args.dispatch_smoke_dir or args.label_demo_dir or args.recognition_smoke_dir:
+                import traceback
+                result["dispatch_traceback"] = traceback.format_exc(limit=7)
+            if args.thermal_smoke_dir:
+                import traceback
+
+                result["thermal_traceback"] = traceback.format_exc(limit=5)
+                if win.page_thermal.preview is not None:
+                    win.page_thermal.preview.reject()
+                win.page_thermal.saved = win.page_thermal.drawing
             result["window_visible"] = bool(win.isVisible())
             result["external_wake_received"] = bool(state["woke"])
             if args.result_json:

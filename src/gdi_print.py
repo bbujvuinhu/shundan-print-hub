@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from . import runtime
+
 import base64
 import ctypes
 import io
@@ -28,10 +30,11 @@ Add-Type -AssemblyName PresentationCore, PresentationFramework, WindowsBase, Rea
 $dpi = [double]$req.dpi
 if ($dpi -lt 72.0) { $dpi = 203.0 }
 $scale = $dpi / 96.0
-$outDir = [string]$req.out_dir
-New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-
-$doc = [Windows.Xps.Packaging.XpsDocument]::new($req.xps_path, [IO.FileAccess]::Read)
+$msIn = [IO.MemoryStream]::new([Convert]::FromBase64String($req.bytes))
+$pkg = [IO.Packaging.Package]::Open($msIn, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+$uri = [uri]("memorystream://shundan/" + [Guid]::NewGuid().ToString() + ".xps")
+[IO.Packaging.PackageStore]::AddPackage($uri, $pkg)
+$doc = [Windows.Xps.Packaging.XpsDocument]::new($pkg, [IO.Packaging.CompressionOption]::NotCompressed, $uri.AbsoluteUri)
 try {
     $paginator = $doc.GetFixedDocumentSequence().DocumentPaginator
     $paginator.ComputePageCount()
@@ -67,14 +70,10 @@ try {
         $bmp.Render($visual)
         $enc = [Windows.Media.Imaging.PngBitmapEncoder]::new()
         $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmp))
-        $pngPath = Join-Path $outDir ("page_{0:D4}.png" -f ($i + 1))
-        $fs = [IO.File]::Open($pngPath, [IO.FileMode]::Create)
-        try {
-            $enc.Save($fs)
-        } finally {
-            $fs.Close()
-        }
-        $files += $pngPath
+        $fs = [IO.MemoryStream]::new()
+        $enc.Save($fs)
+        $files += [Convert]::ToBase64String($fs.ToArray())
+        $fs.Dispose()
     }
     @{ ok = $true; count = $count; files = $files } | ConvertTo-Json -Compress
 } finally {
@@ -243,14 +242,10 @@ def render_xps_pages_to_bitmaps(
     timeout_sec: int = 60,
 ) -> list[Path]:
     """调用 Windows WPF 将 XPS 的所有页面按指定 DPI 渲染为 PNG 文件列表。"""
-    xps_file = out_dir / "source.xps"
-    xps_file.write_bytes(xps_bytes)
-    png_dir = out_dir / "pages"
-    png_dir.mkdir(parents=True, exist_ok=True)
-
+    from io import BytesIO
     ps = Path(os.environ.get("SystemRoot", r"C:\Windows")) / r"System32\WindowsPowerShell\v1.0\powershell.exe"
     payload = json.dumps(
-        {"xps_path": str(xps_file), "out_dir": str(png_dir), "dpi": int(dpi)},
+        {"bytes": base64.b64encode(xps_bytes).decode(), "dpi": int(dpi)},
         ensure_ascii=False,
     ).encode("utf-8")
 
@@ -269,7 +264,7 @@ def render_xps_pages_to_bitmaps(
                 files = obj.get("files") or []
                 if isinstance(files, str):
                     files = [files]
-                return [Path(p) for p in files if Path(p).is_file()]
+                return [BytesIO(base64.b64decode(p, validate=True)) for p in files]
         except Exception:
             continue
     stderr = completed.stderr.decode("utf-8", errors="ignore").strip()
@@ -704,7 +699,7 @@ def print_bitmaps_via_qt_painter(
                             return {
                                 "ok": False,
                                 "status": "失败",
-                                "job_id": None,
+                                "job_id": None, "unknown": True,
                                 "error": f"Qt QPrinter.newPage 在第 {printed_pages + 1} 页失败",
                             }
                     first_page = False
@@ -757,7 +752,7 @@ def print_bitmaps_via_qt_painter(
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "status": "失败", "job_id": None, "error": f"Qt QPrinter 兜底异常: {exc}"}
+        return {"ok": False, "unknown": True, "status": "失败", "job_id": None, "error": f"Qt QPrinter 兜底异常: {exc}"}
 
 
 def _get_spool_free_mb() -> float | None:
@@ -1003,10 +998,13 @@ def print_bitmaps_via_gdi(
         }
     except Exception as exc:  # noqa: BLE001
         should_try_qt = True
-        failure_result = {"ok": False, "status": "失败", "job_id": None, "error": f"GDI 打印异常: {exc}"}
+        failure_result = {"ok": False, "unknown": doc_started, "status": "失败", "job_id": None, "error": f"GDI 打印异常: {exc}"}
         return failure_result
     finally:
         if doc_started and not succeeded:
+            # AbortDoc 不能保证驱动没出纸。保留作业号，阻止自动切换通道再次出纸。
+            if failure_result is not None:
+                failure_result.update(unknown=True, job_id=job_id)
             try:
                 gdi32.AbortDoc(hdc)
             except Exception:
@@ -1015,13 +1013,14 @@ def print_bitmaps_via_gdi(
             gdi32.DeleteDC(hdc)
         except Exception:
             pass
-        if (not succeeded) and should_try_qt and use_qt_fallback and failure_result is not None:
+        if not doc_started and (not succeeded) and should_try_qt and use_qt_fallback and failure_result is not None:
             fb = qt_fallback_fn or print_bitmaps_via_qt_painter
             qt_res = fb(image_paths, printer_name, settings=cfg, job_name=job_name, output_file=output_file)
             if qt_res.get("ok"):
                 failure_result.clear()
                 failure_result.update(qt_res)
             else:
+                failure_result.update(unknown=bool(qt_res.get("unknown") or qt_res.get("job_id")))
                 failure_result["error"] = f"{failure_result.get('error', '')}; Qt兜底失败({qt_res.get('error', '')})"
 
 
@@ -1033,6 +1032,7 @@ def print_xps_via_gdi(
     job_name: str = "聚合单打印助手_GDI",
 ) -> dict:
     """将 XPS 字节流通过 WPF 光栅化后经 Win32 GDI 通道打印。"""
+    runtime.require_formal()
     cfg = settings or PrinterPrintSettings()
     try:
         with TemporaryDirectory(prefix="juhe-gdi-") as tmp:

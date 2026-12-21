@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from . import runtime
+
 import ctypes
 import time
 from ctypes import wintypes
@@ -51,6 +53,7 @@ def print_raw_bytes(
     copies: int = 1,
 ) -> dict:
     """将原始打印机指令字节（TSPL/ZPL/EPL/CPCL/ESC-POS 等）通过 RAW 通道原样发送到打印机。"""
+    runtime.require_formal()
     start = time.monotonic()
     if not data:
         return {"ok": False, "status": "失败", "job_id": None, "error": "RAW 数据为空"}
@@ -119,7 +122,7 @@ def print_raw_bytes(
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
     except OSError as exc:
-        return {"ok": False, "status": "失败", "job_id": None, "error": f"{type(exc).__name__}: {exc}"}
+        return {"ok": False, "unknown": True, "status": "失败", "job_id": None, "error": f"{type(exc).__name__}: {exc}"}
     finally:
         if doc_started:
             ws.EndDocPrinter(handle)

@@ -1,21 +1,8 @@
-"""虚拟打印机管理与本地 TCP 拦截收单模块（MXDC + Standard TCP/IP Port RAW）。
-
-核心架构：
-  虚拟打印机「聚合单打印助手」采用 Windows 内置 XPS 兼容驱动
-  "Microsoft enhanced Point and Print compatibility driver"，绑定本机回环
-  Standard TCP/IP Port「ShunDan_TCP_19000」（127.0.0.1:19000 RAW，SNMP 关闭，双向关闭），
-  由应用内置的 LocalTcpPrintReceiver 在 127.0.0.1:19000 直接拦截标准 XPS 字节流（PK\\x03\\x04）
-  并原子落盘 inbox\\*.tmp -> *.xps，彻底摆脱 KeepPrintedJobs 依赖：
-  1. 彻底免疫拼多多打印组件等外部程序 SetPrinterW 清除 KeepPrintedJobs（无论软件是否运行均不丢单）；
-  2. 关软件离线保单 + 开机自动唤醒补收：软件未运行时 Windows Spooler 自动保留离线队列作业，
-     本地 TCP 监听就绪后自动扫描挂起作业并调用 SetJobW(..., JOB_CONTROL_RESTART)（带防抖节流）
-     毫秒级冲入本地接收器；
-  3. 兼容旧版 NUL 队列平滑一键升级至 TCP 19000，并保留启动时对旧版 spool\\ 孤儿 .SPL 的兜底补收；
-  4. 完整零 PII 轮转诊断日志（logs/harvester.log）：仅记录连接/作业元数据、字节数、魔数头、唤醒与异常，
-     绝不写入姓名、电话、地址、隐私码或运单号。
-"""
+"""仅在明确点击安装时调用系统驱动配置。正式收单走独占的本机回环及加密分块归档。"""
 
 from __future__ import annotations
+
+from . import runtime
 
 import ctypes
 import hashlib
@@ -706,7 +693,9 @@ def get_virtual_printer_status(
         port_ok = cfg_port == exp_port
         proto_ok = cfg_proto == 1  # 1 = RAW
         snmp_ok = not cfg_snmp
-        tcp_port_ok = host_ok and port_ok and proto_ok and snmp_ok
+        tcp_port_ok = host_ok and port_ok and proto_ok and snmp_ok and port_str.casefold() == exp_port_name.casefold()
+        if port_str.casefold() != exp_port_name.casefold():
+            tcp_issues.append(f"端口名称不符，期望 {exp_port_name}")
         if not host_ok:
             tcp_issues.append(f"主机非回环({cfg_host or '空'})")
         if not port_ok:
@@ -720,6 +709,8 @@ def get_virtual_printer_status(
 
     # 额外漂移检测：若实时属性显示 EnableBIDI 或脱机标志被外部修改，纳入修复提示
     drift_issues: list[str] = []
+    if live_attrs is None:
+        drift_issues.append("无法核验系统打印队列，请检查打印服务或权限")
     if live_attrs is not None:
         if live_attrs & PRINTER_ATTRIBUTE_ENABLE_BIDI:
             drift_issues.append("双向支持(EnableBIDI)被误开启")
@@ -771,7 +762,7 @@ def _run_elevated_powershell(script: str, timeout_sec: int = 45) -> tuple[bool, 
     if is_admin():
         utf8_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" + script
         proc = subprocess.run(
-            [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", utf8_script],
+            [ps_exe, "-NoProfile", "-NonInteractive", "-Command", utf8_script],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -783,62 +774,49 @@ def _run_elevated_powershell(script: str, timeout_sec: int = 45) -> tuple[bool, 
         err = (proc.stderr or "").strip()
         return proc.returncode == 0, (out or err or f"exit={proc.returncode}")
 
-    import tempfile
+    # A separate administrator cannot read this account's private temp folder.
+    # Pass only the built-in configuration text through Windows consent.
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", DWORD),
+            ("fMask", ctypes.c_ulong),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", LPWSTR),
+            ("lpFile", LPWSTR),
+            ("lpParameters", LPWSTR),
+            ("lpDirectory", LPWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", LPWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", DWORD),
+            ("hIcon", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
 
-    with tempfile.TemporaryDirectory(prefix="juhe-uac-") as tmp:
-        ps1 = Path(tmp) / "manage_printer.ps1"
-        log_file = Path(tmp) / "result.txt"
-        wrapped = (
-            "$ErrorActionPreference = 'Stop'\n"
-            "try {\n"
-            f"{script}\n"
-            f"  'OK' | Out-File -LiteralPath '{log_file}' -Encoding utf8\n"
-            "} catch {\n"
-            f"  'ERR:' + $_.Exception.Message | Out-File -LiteralPath '{log_file}' -Encoding utf8\n"
-            "  exit 1\n"
-            "}\n"
-        )
-        ps1.write_text(wrapped, encoding="utf-8-sig")
-
-        class SHELLEXECUTEINFOW(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", DWORD),
-                ("fMask", ctypes.c_ulong),
-                ("hwnd", wintypes.HWND),
-                ("lpVerb", LPWSTR),
-                ("lpFile", LPWSTR),
-                ("lpParameters", LPWSTR),
-                ("lpDirectory", LPWSTR),
-                ("nShow", ctypes.c_int),
-                ("hInstApp", wintypes.HINSTANCE),
-                ("lpIDList", ctypes.c_void_p),
-                ("lpClass", LPWSTR),
-                ("hkeyClass", wintypes.HKEY),
-                ("dwHotKey", DWORD),
-                ("hIcon", wintypes.HANDLE),
-                ("hProcess", wintypes.HANDLE),
-            ]
-
-        sei = SHELLEXECUTEINFOW()
-        sei.cbSize = ctypes.sizeof(sei)
-        sei.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
-        sei.lpVerb = "runas"
-        sei.lpFile = ps_exe
-        sei.lpParameters = f'-NoProfile -ExecutionPolicy Bypass -File "{ps1}"'
-        sei.nShow = 0  # SW_HIDE
-        ok = ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei))
-        if not ok:
-            return False, "已取消管理员授权或提权失败"
-        try:
-            ctypes.windll.kernel32.WaitForSingleObject(sei.hProcess, timeout_sec * 1000)
-        finally:
-            ctypes.windll.kernel32.CloseHandle(sei.hProcess)
-        if log_file.is_file():
-            txt = log_file.read_text(encoding="utf-8-sig").strip()
-            if txt.startswith("OK"):
-                return True, "操作成功"
-            return False, txt.removeprefix("ERR:")
-        return False, "提权操作未返回结果"
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(sei)
+    sei.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = ps_exe
+    sei.lpParameters = subprocess.list2cmdline(["-NoProfile", "-NonInteractive", "-Command", script])
+    sei.lpDirectory = str(Path(ps_exe).parent)
+    sei.nShow = 0  # SW_HIDE
+    ok = ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei))
+    if not ok:
+        return False, "已取消管理员授权或提权失败"
+    kernel = ctypes.windll.kernel32
+    handle = wintypes.HANDLE(sei.hProcess)
+    try:
+        if kernel.WaitForSingleObject(handle, int(timeout_sec*1000)) != 0:
+            return False, "配置结果尚未确认，请稍后重新检测。"
+        code = DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 0:
+            return False, "配置未完成。请检查 Windows 兼容驱动、打印服务、同名队列与挂起作业。"
+        return True, "配置已执行，请核对接收状态。"
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def build_install_virtual_printer_script(
@@ -867,7 +845,19 @@ $tcpPort = {port}
 
 # 记录安装前的默认打印机，严格防止篡改系统默认打印机与真实热敏机
 $defaultBefore = (Get-CimInstance Win32_Printer | Where-Object {{ $_.Default }} | Select-Object -ExpandProperty Name -First 1)
-Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows' -Name 'LegacyDefaultPrinterMode' -Value 1 -Type DWord -ErrorAction SilentlyContinue
+try {{
+if (-not (Get-PrinterDriver -Name $driverName -ErrorAction SilentlyContinue)) {{
+    Add-PrinterDriver -Name $driverName -ErrorAction SilentlyContinue
+    if (-not (Get-PrinterDriver -Name $driverName -ErrorAction SilentlyContinue)) {{
+        throw "缺少系统内置驱动 $driverName，请由管理员恢复 Windows 打印组件，再点修复。"
+    }}
+}}
+$existing = Get-Printer -Name $printerName -ErrorAction SilentlyContinue
+if ($existing -and $existing.DriverName -ne $driverName) {{ throw "同名打印机使用其他驱动，请人工核查。" }}
+if ($existing -and (Get-PrintJob -PrinterName $printerName -ErrorAction Stop)) {{ throw "仍有挂起作业，未更改队列。" }}
+if (Get-Printer | Where-Object {{ $_.PortName -eq $portName -and $_.Name -ne $printerName }}) {{
+    throw "端口正被其他队列使用，未更改。"
+}}
 
 # 1. 创建或修复本地 Standard TCP/IP Port (RAW, SNMP=False)
 $existingPort = Get-CimInstance Win32_TCPIPPrinterPort -Filter ("Name='" + $portName + "'") -ErrorAction SilentlyContinue
@@ -883,16 +873,13 @@ if ($existingPort) {{
     }}
 }} else {{
     Add-PrinterPort -Name $portName -PrinterHostAddress $tcpHost -PortNumber $tcpPort
+    Get-CimInstance Win32_TCPIPPrinterPort -Filter ("Name='" + $portName + "'") | Set-CimInstance -Property @{{ SNMPEnabled = $false }}
 }}
 
 # 2. 创建或将旧版 NUL 队列一键平滑切换至 Standard TCP/IP Port
 $existing = Get-Printer -Name $printerName -ErrorAction SilentlyContinue
 if ($existing) {{
-    if ($existing.DriverName -ne $driverName) {{
-        Get-PrintJob -PrinterName $printerName -ErrorAction SilentlyContinue | Remove-PrintJob -ErrorAction SilentlyContinue
-        Remove-Printer -Name $printerName
-        Add-Printer -Name $printerName -DriverName $driverName -PortName $portName
-    }} elseif ($existing.PortName -ne $portName) {{
+    if ($existing.PortName -ne $portName) {{
         Set-Printer -Name $printerName -PortName $portName
     }}
 }} else {{
@@ -906,17 +893,13 @@ if ($cimP) {{
     $cimP | Set-CimInstance -Property @{{ EnableBIDI = $false }}
 }}
 
-# 清理历史遗留的自定义 SpoolDirectory 注册表项（不再需要自定义 ACL 或重启 Spooler）
-$regPath = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\$printerName"
-if (Get-ItemProperty -Path $regPath -Name 'SpoolDirectory' -ErrorAction SilentlyContinue) {{
-    Remove-ItemProperty -Path $regPath -Name 'SpoolDirectory' -ErrorAction SilentlyContinue
-}}
-
+}} finally {{
 # 4. 恢复原系统默认打印机（绝不让虚拟打印机抢占默认打印机）
 $defaultAfter = (Get-CimInstance Win32_Printer | Where-Object {{ $_.Default }} | Select-Object -ExpandProperty Name -First 1)
 if ($defaultBefore -and $defaultAfter -ne $defaultBefore -and $defaultBefore -ne $printerName) {{
     $p = Get-CimInstance Win32_Printer -Filter ("Name='" + $defaultBefore.Replace("'", "''") + "'")
     if ($p) {{ Invoke-CimMethod -InputObject $p -MethodName SetDefaultPrinter | Out-Null }}
+}}
 }}
 Write-Output "虚拟打印机已就绪：$printerName (TCP ${{tcpHost}}:${{tcpPort}} / 端口 $portName)"
 """
@@ -991,6 +974,7 @@ def install_or_repair_virtual_printer(
     不再依赖 KeepPrintedJobs=True、自定义 SpoolDirectory ACL 或重启 Spooler；
     严格保护系统原默认打印机与其他真实物理打印机。
     """
+    runtime.require_formal()
     _ = spool_dir  # 保留参数签名向后兼容
     script = build_install_virtual_printer_script(
         printer_name,
@@ -1006,6 +990,7 @@ def uninstall_virtual_printer(
     tcp_port: int | None = None,
 ) -> tuple[bool, str]:
     """卸载虚拟打印机「聚合单打印助手」并同步清理其专属 ShunDan_TCP_* 端口。"""
+    runtime.require_formal()
     script = build_uninstall_virtual_printer_script(printer_name, tcp_port=tcp_port)
     return _run_elevated_powershell(script)
 
@@ -1303,6 +1288,7 @@ def cancel_batch_spool_jobs(
     delete_job_fn: Callable[[str, int], bool] | None = None,
 ) -> dict[str, Any]:
     """错打回退时尽力取消 Windows 打印队列中该批次尚未出纸完毕的残留作业。"""
+    runtime.require_formal()
     pname = (printer_name or "").strip()
     tracked = _parse_int_job_ids(job_ids)
     if not pname or not tracked:
@@ -1588,7 +1574,18 @@ class LocalTcpPrintReceiver:
     @property
     def has_active_transfer(self) -> bool:
         with self._lock:
-            return self._active_transfers > 0
+            return bool(self._active_transfers or self._client_sockets)
+
+    def prepare_update_shutdown(self) -> bool:
+        """At normal exit only. Refuse rather than interrupt an accepted or waiting job."""
+        import select
+        with self._lock:
+            if self._active_transfers or self._client_sockets:
+                return False
+            if self._server_sock and select.select([self._server_sock], [], [], 0)[0]:
+                return False
+            self._stop_event.set()
+            return True
 
     def _next_file_path(self, target_dir: Path, prefix: str, suffix: str) -> Path:
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -1604,29 +1601,35 @@ class LocalTcpPrintReceiver:
 
     def start(self) -> tuple[bool, str]:
         """绑定本地回环 TCP 端口并启动监听线程，就绪后自动触发离线积压队列唤醒。"""
+        runtime.require_formal()
         with self._lock:
             if self.is_listening and self._server_sock is not None:
                 return True, f"{self.tcp_host}:{self.bound_port}"
 
         self._stop_event.clear()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock = None
         try:
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            elif os.name != "nt":
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((self.tcp_host, self.tcp_port))
+            if runtime.root():
+                if (self.tcp_host, self.tcp_port) != ("127.0.0.1", runtime.PORT):
+                    raise PermissionError("端口与本次授权不符")
+                sock = runtime.take_reservation() or runtime.reserve()
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                sock.bind((self.tcp_host, self.tcp_port))
             sock.listen(32)
             sock.settimeout(0.25)
             actual_port = int(sock.getsockname()[1])
         except OSError as exc:
             try:
-                sock.close()
+                if sock is not None:
+                    sock.close()
             except OSError:
                 pass
             err_msg = (
                 f"无法监听 {self.tcp_host}:{self.tcp_port}（端口可能被其他程序占用：{exc}）。"
-                "请关闭冲突程序或在 config/settings.json 中修改 tcp_port 后重启。"
+                "已停止接单，请在设备与设置中核对占用程序。"
             )
             self.is_listening = False
             self.listen_error = err_msg
@@ -1726,6 +1729,7 @@ class LocalTcpPrintReceiver:
 
     def wake_offline_jobs(self, *, include_printing: bool = False) -> list[int]:
         """触发一次防抖节流的离线积压队列唤醒（有活跃 TCP 收单时跳过以防打断正常流）。"""
+        runtime.require_formal()
         if not self.is_listening or self.has_active_transfer:
             return []
         return wake_stalled_queue_jobs(
@@ -1755,22 +1759,33 @@ class LocalTcpPrintReceiver:
                 self._logger.exception("tcp_periodic_wake_exception")
 
     def _accept_loop(self) -> None:
+        import select
         while not self._stop_event.is_set():
             with self._lock:
                 srv = self._server_sock
             if srv is None:
                 break
             try:
-                conn, addr = srv.accept()
+                if not select.select([srv], [], [], .25)[0]:
+                    continue
+                with self._lock:
+                    if self._stop_event.is_set():
+                        break
+                    conn, addr = srv.accept()
+                    self._client_sockets.add(conn)
             except socket.timeout:
                 continue
-            except OSError:
+            except OSError as exc:
+                if not self._stop_event.is_set():
+                    self.is_listening = False
+                    self.listen_error = str(exc)
+                    if self._on_status_error:
+                        self._on_status_error("收单连接已中断，请检查设备与设置")
                 break
 
             with self._lock:
                 self._conn_counter += 1
                 cid = self._conn_counter
-                self._client_sockets.add(conn)
                 t = threading.Thread(
                     target=self._handle_client,
                     args=(conn, addr, cid),
@@ -1790,6 +1805,11 @@ class LocalTcpPrintReceiver:
         with self._lock:
             self._active_transfers += 1
         try:
+            from . import vault
+            if vault.active:
+                from .receive18 import receive
+                receive(self, conn)
+                return
             conn.settimeout(self._client_timeout_sec)
             while not self._stop_event.is_set():
                 try:
@@ -1839,7 +1859,7 @@ class LocalTcpPrintReceiver:
         # 若对端在完整发完 XPS 后发 TCP RST（无优雅 FIN），仍以完整 ZIP/XPS 校验为准安全收单
         tolerable_reset = read_err.startswith("recv_reset:")
         if not overflowed and (not read_err or tolerable_reset) and _is_complete_xps_bytes(raw):
-            dest = self._next_file_path(self.inbox_dir, "", ".xps")
+            dest = self._next_file_path(self.inbox_dir, "tcp_", ".xps")
             tmp_dest = dest.with_suffix(".tmp")
             try:
                 tmp_dest.write_bytes(raw)
@@ -2051,7 +2071,7 @@ class SpoolHarvester:
         ext = suffix if suffix.startswith(".") else f".{suffix}"
         while True:
             self._seq_counter += 1
-            candidate = self.inbox_dir / f"{ts}_{self._seq_counter:03d}{ext}"
+            candidate = self.inbox_dir / f"spl_{ts}_{self._seq_counter:03d}{ext}"
             if not candidate.exists():
                 return candidate
 
@@ -2062,6 +2082,7 @@ class SpoolHarvester:
         min_stable_hits: int = 2,
     ) -> list[tuple[Path, str]]:
         """专属 spool 目录孤儿 .SPL 安全兜底扫描（兼容升级前历史残留作业）。"""
+        runtime.require_formal()
         active_ids = active_job_ids or set()
         harvested: list[tuple[Path, str]] = []
         present_keys: set[str] = set()
@@ -2145,6 +2166,7 @@ class SpoolHarvester:
 
     def poll_once(self) -> list[tuple[Path, str]]:
         """执行一次旧版队列收割与孤儿 .SPL 扫描（TCP 模式下仅作旧版/孤儿兼容兜底）。"""
+        runtime.require_formal()
         if self._auto_heal_retention:
             try:
                 self.heal_retention_if_needed()
@@ -2262,6 +2284,7 @@ class SpoolHarvester:
         poll_interval: float = 0.3,
     ) -> None:
         """事件驱动 + 轮询循环（供旧版 NUL 队列兼容收割使用）。"""
+        runtime.require_formal()
         wait_ms = max(50, int(poll_interval * 1000))
         watch_flags = (
             PRINTER_CHANGE_SET_PRINTER
@@ -2355,6 +2378,7 @@ def harvest_completed_jobs(
     log_dir: Path | None = None,
 ) -> list[tuple[Path, str]]:
     """一次性收割历史假脱机/孤儿作业的便捷入口（供 AsyncJobManager 默认分支调用）。"""
+    runtime.require_formal()
     harvester = SpoolHarvester(
         inbox_dir=inbox_dir,
         fallback_spool_dir=fallback_spool_dir,

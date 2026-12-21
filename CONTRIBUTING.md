@@ -1,37 +1,27 @@
-# 贡献指南（Contributing Guide）
+# 贡献指南
 
-感谢你关注并愿意参与 **顺单聚合打印台（ShunDan Print Hub）** 的开发与完善！无论是修复 Bug、优化面单识别与排序体验、补充测试用例，还是完善文档，都非常欢迎通过 Issue 或 Pull Request 参与贡献。
+## 1. 准备开发环境
 
----
-
-## 1. 开发环境准备
-
-- **操作系统**：Windows 10 / Windows 11 (x64)
-- **Python 版本**：推荐 Python 3.11 或 3.12（x64）
+使用 Windows x64、Python 3.11 x64 和 PowerShell。在独立副本的仓库根目录运行下面的命令。本地测试不需要云端密钥。不要在正式收单库中做开发测试。
 
 ```powershell
-# 克隆自己 Fork 后的仓库
-git clone https://github.com/<你的用户名>/shundan-print-hub.git
-cd shundan-print-hub
-
-# 创建隔离虚拟环境并安装依赖
-python -m venv .venv
-.\.venv\Scripts\pip.exe install -r requirements.txt
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\build_ocr_pack.ps1 -Python .\.venv\Scripts\python.exe
 ```
 
----
+准备脚本从本仓库 v0.1 Release 读取指定的 OCR 组件，核对大小和 SHA-256，再为当前版本准备 `ocr_pack`。已有原始压缩包时可以传 `-OcrArchive` 及本地路径。目录已存在时请沿用或另建干净副本。
 
-## 2. 运行本地测试
-
-提交任何改动前，请确保在项目根目录运行全套自动化测试并全部通过：
+## 2. 运行测试和构建
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/ -v
+.\.venv\Scripts\python.exe -B tests\run_offline.py
+.\build_exe.ps1 -Python .\.venv\Scripts\python.exe
 ```
 
-如果改动涉及排序、面单解析、隐私脱敏、打印台账或界面交互，请同步补充或更新对应的单元测试。
+测试按模块启动独立进程，使用临时数据和 Qt 离屏界面。网关测试只使用本机动态端口，设备与云端请求在测试中截获。`main.py` 是正式入口，不要把它作为隔离测试命令。
 
----
+构建命令默认在 `release_pkg` 下新建输出目录，成品位于其中的 `dist`。构建同样支持 `-OcrArchive`，本机需可用的 .NET Framework 编译器。自建包不带官方发布签名。请参阅 [校验与发布说明](docs/release.md)。
 
 ## 3. 提交 Pull Request 规范
 

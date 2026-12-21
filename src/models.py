@@ -182,6 +182,58 @@ class WaybillRecord:
     items: list[ProductItem] = field(default_factory=list)
     order_remark: str = ""
     manual_verified: bool = False
+    product_issue: str = ""
+    product_source: str = ""
+    shop_platform: str = ""
+    shop_name: str = ""
+    parcel_ref: str = ""
+    label_location: str = ""
+    label_wave: str = ""
+
+    @property
+    def goods_review(self) -> str:
+        # 人工核正原文受保护。与当前装箱表的冲突独立投影，不写入原始商品或快照。
+        if getattr(self, "_dispatch_issue", ""):
+            return self._dispatch_issue
+        if self.product_issue:
+            return self.product_issue
+        if not self.items:
+            return "人工留空" if self.manual_verified else "未发现商品，需核原件或关联订单"
+        if any(not i.name.strip() for i in self.items):
+            return "缺少可核实的品名"
+        if any(type(i.quantity) is not int or i.quantity <= 0 for i in self.items):
+            return "件数缺失或不是正整数"
+        return ""
+
+    @property
+    def goods_reason(self) -> str:
+        detail = self.goods_review
+        if not detail:
+            return ""
+        if any(t in detail for t in ("冲突","多包","多件","重复","跨店","拆单","归属","分配","唯一关联","其他批次")):
+            return "关联冲突"
+        if "人工留空" in detail:
+            return "证据不足"
+        if ("未印商品" in detail or (not self.items and "商品区空白" in self.product_source)):
+            return "未印商品"
+        if ("件数" in detail or "缺数量" in detail or
+                any(i.name and (type(i.quantity) is not int or i.quantity <= 0) for i in self.items)):
+            return "件数缺失"
+        if any(t in detail for t in ("漏读","识别失败","置信度低","待补识别","没读清")):
+            return "疑似漏读"
+        return "证据不足"
+
+    @property
+    def goods_action(self) -> str:
+        return {"关联冲突":"核对归属", "件数缺失":"核对件数", "疑似漏读":"局部重读",
+                "未印商品":"补装箱表", "证据不足":"补装箱表"}.get(self.goods_reason, "")
+
+    @property
+    def goods_origin(self) -> str:
+        return self.product_source or ("人工核正" if self.manual_verified else
+            (self.raw_lang or "原始指令") if self.source_format == "RAW" else
+            "面单文字" if self.parse_method == "xps-text" else "原页图片")
+
     # 子母件（一票多件，如 1/2、2/2）防误拦标识
     piece_index: int = 0
     piece_total: int = 0

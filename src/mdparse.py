@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -219,8 +220,38 @@ def parse_province_city(address: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 # 文件读取（Windows 共享读，兼容打印后台占用）
 # ---------------------------------------------------------------------------
+@lru_cache(maxsize=1)
+def _file_api():
+    """Resolve shared read handles once. Last-error storage is local to the calling thread."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
 def read_file_shared(path: str | Path) -> bytes:
     """以共享读方式读取文件，防止被打印后台独占句柄阻塞。"""
+    from . import vault
+    if vault.managed(path):
+        return vault.read(path)
     file_path = os.fspath(path)
     if sys.platform == "win32":
         GENERIC_READ = 0x80000000
@@ -231,28 +262,7 @@ def read_file_shared(path: str | Path) -> bytes:
         FILE_ATTRIBUTE_NORMAL = 0x00000080
         INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateFileW.argtypes = [
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.HANDLE,
-        ]
-        kernel32.CreateFileW.restype = wintypes.HANDLE
-        kernel32.ReadFile.argtypes = [
-            wintypes.HANDLE,
-            wintypes.LPVOID,
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.DWORD),
-            wintypes.LPVOID,
-        ]
-        kernel32.ReadFile.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-
+        kernel32 = _file_api()
         handle = kernel32.CreateFileW(
             file_path,
             GENERIC_READ,
@@ -277,7 +287,7 @@ def read_file_shared(path: str | Path) -> bytes:
                     raise OSError(err, f"读取文件失败: {file_path}")
                 if bytes_read.value == 0:
                     break
-                chunks.append(buf.raw[: bytes_read.value])
+                chunks.append(buf[:bytes_read.value])
             return b"".join(chunks)
         finally:
             kernel32.CloseHandle(handle)
@@ -303,7 +313,7 @@ def load_xps_pages(data: bytes) -> list[tuple[int, bytes]]:
     return [(idx, xml_bytes) for idx, _, xml_bytes in pages_with_names]
 
 
-def load_xps_pages_with_parts(data: bytes) -> list[tuple[int, str, bytes]]:
+def load_xps_pages_with_parts(data: bytes, *, only_page: int | None = None) -> list[tuple[int, str, bytes]]:
     """返回 [(page_num_1based, fpage_part_name, fpage_xml_bytes), ...]。"""
     bio = io.BytesIO(data)
     if not zipfile.is_zipfile(bio):
@@ -330,6 +340,8 @@ def load_xps_pages_with_parts(data: bytes) -> list[tuple[int, str, bytes]]:
             ordered_parts = _order_fpages_by_fdoc(zf, pieces, fpage_parts)
             pages: list[tuple[int, str, bytes]] = []
             for seq_idx, part_name in enumerate(ordered_parts, start=1):
+                if only_page is not None and seq_idx != only_page:
+                    continue
                 part_entries = sorted(pieces[part_name], key=lambda item: item[0])
                 xml_bytes = b"".join(zf.read(entry_name) for _, entry_name in part_entries)
                 pages.append((seq_idx, part_name, xml_bytes))
@@ -478,7 +490,7 @@ def _extract_elem_render_transform(elem: ET.Element) -> tuple[bool, tuple[float,
     return False, None
 
 
-def extract_page_glyphs_and_size(fpage_xml: bytes) -> tuple[list[GlyphItem], float, float]:
+def extract_page_glyphs_and_size(fpage_xml: bytes, *, visible_only: bool = False) -> tuple[list[GlyphItem], float, float]:
     """解析单页 .fpage XML，返回 (glyphs, page_width, page_height)。
 
     兼容 6 参数仿射 RenderTransform：
@@ -496,6 +508,16 @@ def extract_page_glyphs_and_size(fpage_xml: bytes) -> tuple[list[GlyphItem], flo
 
     def _walk(elem: ET.Element, parent_mat: tuple[float, float, float, float, float, float]) -> None:
         tag = elem.tag.rsplit("}", 1)[-1]
+        if visible_only:
+            opacity = elem.get("Opacity")
+            try:
+                if opacity is not None and float(opacity) <= 0:
+                    return
+            except ValueError:
+                pass
+            fill = elem.get("Fill", "")
+            if tag == "Glyphs" and (fill.casefold() == "transparent" or len(fill) == 9 and fill.startswith("#00")):
+                return
         has_tf, local_mat = _extract_elem_render_transform(elem)
         if tag == "Glyphs":
             if has_tf:
@@ -773,6 +795,13 @@ def _to_number(raw: str) -> int | float | None:
     return int(val) if val.is_integer() else val
 
 
+def has_product_evidence(text: str) -> bool:
+    """仅在标签、货号、明确数量或品类后缀有证据时才考虑跨区找回。"""
+    return bool(_ITEM_HEADER_PREFIX_RE.match(text) or _SKU_LABELED_RE.search(text)
+                or _QTY_BRACKET_RE.search(text) or _QTY_TIMES_RE.search(text)
+                or re.search(r"(?:毛巾|餐盘|内衣|衬衫|连衣裙|牙膏|帆布袋|收纳袋|四件套|水杯|陶瓷杯|保温杯|手提袋|收纳盒|耳机|运动鞋|手机壳|袜子)$", text))
+
+
 def _is_non_product_line(
     text: str,
     *,
@@ -787,9 +816,13 @@ def _is_non_product_line(
     s = (text or "").strip()
     if not s:
         return True
+    if re.search(r"领券|优惠|扫码|广告|红包|满\s*\d+\s*减|立减|促销|返现|二维码|https?[:：]|[¥￥$]|[0-9]元|指令|忽略|执行|打印|system|prompt",s,re.I):
+        return True
     if _is_boilerplate(s, carrier_rule) or _COURIER_DISCLAIMER_RE.search(s):
         return True
     if is_platform_or_carrier_noise(s) and not _ANY_QTY_HINT_RE.search(s) and not _SKU_LABELED_RE.search(s):
+        return True
+    if re.search(r"扫码|扫一扫|领券|关注公众号|广告推广|扫码有礼|下单立减", s):
         return True
     if s in REMARK_TAG_EXACT:
         return True
@@ -840,7 +873,10 @@ def _parse_single_product_item(segment: str) -> ProductItem | None:
         return None
 
     text_snapshot = cleaned
-    work = cleaned
+    # A broken quantity box carries no usable count. Keep its literal text for review.
+    work = re.sub(rf"[【\[]\s*(?:{_ITEM_UNITS})\s*[】\]]$", "", cleaned).strip()
+    if not work:
+        return None
 
     # 1. 提取 SKU（优先带标签 SKU:/货号:，其次 [SKU]；严格保留前导零如 001234）
     sku = ""
@@ -930,7 +966,10 @@ def _parse_single_product_item(segment: str) -> ProductItem | None:
     # 4. 剩余清洗后作为商品名称
     name = re.sub(r"\s+", " ", work).strip(" -/|,，:：;；")
     if not name:
-        name = text_snapshot
+        # A quantity, SKU or spec by itself cannot be used as the name.
+        if quantity is not None and not sku:
+            return None
+        name = "" if sku else text_snapshot
 
     return ProductItem(
         name=name,
@@ -1005,7 +1044,7 @@ def _merge_wrapped_product_lines(lines: Sequence[str]) -> list[str]:
         # 2 行折行备注续接：上一行以备注前缀开头且未以分号收尾，当前行不含明确商品数量/SKU 信号时并入备注（最多续接 1~2 行）
         if _ORDER_REMARK_PREFIX_RE.match(prev):
             cur_has_strong_product_signal = bool(
-                _QTY_BRACKET_RE.search(cur)
+                has_product_evidence(cur)
                 or _QTY_TIMES_RE.search(cur)
                 or _QTY_LABELED_RE.search(cur)
                 or _SKU_BRACKET_RE.search(cur)
@@ -1259,6 +1298,9 @@ def _extract_piece_info(glyphs: Sequence[GlyphItem]) -> tuple[int, int]:
     return 0, 0
 
 
+_TRACKING_PREFIX = re.compile(r"(?:运单号|单号|快递单号|NO\.?)\s*[:：]?\s*", re.I)
+
+
 def parse_page(
     glyphs: list[GlyphItem],
     source_file: str,
@@ -1307,11 +1349,11 @@ def parse_page(
 
     if tracking_no:
         for i, g in enumerate(glyphs):
-            if g.text.strip() == tracking_no or re.fullmatch(
-                rf"(?:运单号|单号|快递单号|NO\.?)\s*[:：]?\s*{re.escape(tracking_no)}",
-                g.text.strip(),
-                re.IGNORECASE,
-            ):
+            text = g.text.strip()
+            # Compile the label once. Compiling a different expression for every
+            # number also evicted unrelated patterns in long manifests.
+            if text == tracking_no or ((prefix := _TRACKING_PREFIX.match(text)) and
+                                       text[prefix.end():].casefold() == tracking_no.casefold()):
                 consumed.add(i)
 
     # 1. 打印时间 + 子母件件数标识
@@ -1501,12 +1543,17 @@ def parse_page(
         (recip_marker_y + eff_h * 0.22) if recip_marker_y is not None else eff_h * 0.62
     )
 
+    def item_in_lower_band(g: GlyphItem) -> bool:
+        return (sender_y is None and g.y >= eff_h * .50
+                and has_product_evidence(g.text) and not _is_non_product_line(
+                    g.text, tracking_no=record.tracking_no, carrier_rule=rule))
+
     recip_block_glyphs: list[tuple[int, GlyphItem]] = []
     for i, g in enumerate(glyphs):
         if i in consumed:
             continue
         if recip_top_y <= g.y <= recip_bottom_y:
-            if PRODUCT_LABEL_RE.match(g.text) or _is_boilerplate(g.text, rule):
+            if PRODUCT_LABEL_RE.match(g.text) or item_in_lower_band(g) or _is_boilerplate(g.text, rule):
                 continue
             recip_block_glyphs.append((i, g))
 
@@ -1523,6 +1570,7 @@ def parse_page(
             if i not in consumed
             and not PRODUCT_LABEL_RE.match(g.text)
             and not _is_boilerplate(g.text, rule)
+            and not item_in_lower_band(g)
             and (sender_y is None or g.y < sender_y - 2.0)
         ]
         all_lines = _group_visual_lines(all_rem, y_tolerance=line_tol)
@@ -1693,6 +1741,23 @@ def collect_input_files(paths: Sequence[str | Path]) -> list[Path]:
     return result
 
 
+def missing_goods_evidence(xml_bytes, glyphs, width, height):
+    """仅在有清晰分区标志、其下完全空白且无图像或未解码字形时判为未印。"""
+    from .waybill_layout import analyze_xps_visual_hints
+    try:
+        hints = analyze_xps_visual_hints(xml_bytes,glyphs=glyphs,page_width=width,page_height=height)
+        marker = [g for g in glyphs if g.text.strip() in {"寄","寄件人","发件人"} and height*.40 <= g.y <= height*.65]
+        if (marker and not hints.image_boxes and not hints.missing_unicode_glyph_count
+                and not hints.custom_area_has_text_paths and not any(g.y > marker[-1].y for g in glyphs)
+                and not any(has_product_evidence(g.text) for g in glyphs)):
+            return "未印商品 · 寄件标记下方无明细", "面单文字 · 商品区空白"
+        if hints.custom_area_has_text_paths or hints.missing_unicode_glyph_count:
+            return "疑似漏读 · 有文字轮廓或未解码字形", "原页字形"
+    except (ValueError,TypeError,AttributeError):
+        pass
+    return "证据不足，核对原件是否印有明细", "面单文字" if glyphs else "原页图片"
+
+
 def parse_file(
     path: str | Path,
     *,
@@ -1731,7 +1796,7 @@ def parse_file(
         pages_with_parts = load_xps_pages_with_parts(data)
     except UnsupportedFormatError:
         # 2. 非 XPS：走 RAW 打印机指令解析兜底（TSPL/ZPL/EPL/CPCL/ESC-POS/未知 RAW）
-        from .raw_parser import parse_raw_bytes
+        from .raw_parser import parse_raw_bytes, read_tspl_goods
 
         raw_recs = parse_raw_bytes(
             data,
@@ -1741,6 +1806,10 @@ def parse_file(
             file_sha256=file_sha256,
         )
         for rec in raw_recs:
+            try:
+                read_tspl_goods(rec,enable_ocr=enable_ocr,defer_ocr=defer_ocr)
+            except Exception:
+                rec.product_issue="位图识别失败，请重试"
             rec.file_sha256 = file_sha256
             rec.source_hash = file_sha256
             if not rec.page_id and rec.page_index > 0:
@@ -1748,8 +1817,12 @@ def parse_file(
             apply_safety_review_policy(rec)
         return raw_recs
 
+    from .image_xps import ImageResources
+    resources = ImageResources(data)
     records: list[WaybillRecord] = []
     for page_num, part_name, xml_bytes in pages_with_parts:
+        glyphs = []
+        pw = ph = 0
         try:
             glyphs, pw, ph = extract_page_glyphs_and_size(xml_bytes)
             if glyphs:
@@ -1762,6 +1835,8 @@ def parse_file(
                     page_width=pw,
                     page_height=ph,
                 )
+                from .incoming import annotate
+                annotate(rec, glyphs)
                 rec.parse_method = "xps-text"
                 rec.file_sha256 = file_sha256
                 rec.source_hash = file_sha256
@@ -1771,6 +1846,7 @@ def parse_file(
                     not rec.tracking_no
                     or rec.carrier in UNCONFIRMED_CARRIERS
                     or not rec.items
+                    or (enable_ocr and b"ImageBrush" in xml_bytes)
                     or (not rec.province and not rec.city)
                 )
                 if missing_core:
@@ -1788,6 +1864,7 @@ def parse_file(
                                 page_width=pw,
                                 page_height=ph,
                                 file_sha256=file_sha256,
+                                resources=resources,
                                 enable_ocr=False,
                             )
                         if enable_ocr and page_needs_ocr_backfill(
@@ -1804,6 +1881,7 @@ def parse_file(
                             page_width=pw,
                             page_height=ph,
                             file_sha256=file_sha256,
+                            resources=resources,
                             enable_ocr=enable_ocr,
                         )
             else:
@@ -1819,6 +1897,7 @@ def parse_file(
                     source_path=str(p),
                     source_job=job_label,
                     file_sha256=file_sha256,
+                    resources=resources,
                     enable_ocr=(enable_ocr and not defer_ocr),
                 )
                 if img_rec is not None:
@@ -1853,6 +1932,23 @@ def parse_file(
         rec.file_sha256 = file_sha256
         rec.source_hash = file_sha256
         rec.page_id = make_page_id(file_sha256, page_num - 1)
+        # Only unparsed native products need the transient rule input. The full
+        # review map is always rebuilt from the verified source on request.
+        if defer_ocr and glyphs and not rec.items and not getattr(rec,"_needs_ocr_backfill",False):
+            try:
+                from .page_evidence import native
+                rec._native_sheet=native(rec,glyphs,pw,ph)
+            except (ValueError,TypeError,AttributeError,ZeroDivisionError):
+                pass
+        if getattr(rec, "_needs_ocr_backfill", False):
+            rec.product_issue = "待补识别"
+        elif not rec.items and not rec.product_issue:
+            if rec.needs_review and not glyphs:
+                rec.product_issue = "证据不足，原页无法完整读取"
+            else:
+                rec.product_issue, rec.product_source = missing_goods_evidence(xml_bytes, glyphs, pw, ph)
+        elif rec.items and not rec.product_source:
+            rec.product_source = "面单文字"
         apply_safety_review_policy(rec)
         records.append(rec)
     return records

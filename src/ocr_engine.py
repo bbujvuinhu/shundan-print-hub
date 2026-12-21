@@ -112,6 +112,12 @@ OCR_PACK_DIR_NAME = "ocr_pack"
 OCR_WORKER_EXE_NAME = "shundan_ocr_worker.exe"
 
 
+def missing_media():
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    return os.name == "nt" and any(not (system / dll).is_file() for dll in
+                                     ("mf.dll","mfplat.dll","mfreadwrite.dll"))
+
+
 def find_ocr_pack_worker() -> tuple[Path | None, Path | None]:
     """按优先级探测独立额外 OCR 增强包目录与 worker 可执行文件。
 
@@ -121,6 +127,8 @@ def find_ocr_pack_worker() -> tuple[Path | None, Path | None]:
     3. 程序根目录 ocr_pack\\shundan_ocr_worker.exe
     4. 自定义数据根目录 ocr_pack\\shundan_ocr_worker.exe
     """
+    if missing_media():
+        return None, None
     candidates: list[Path] = []
     env_dir = os.environ.get("SHUNDAN_OCR_PACK_DIR", "").strip()
     if env_dir:
@@ -129,7 +137,7 @@ def find_ocr_pack_worker() -> tuple[Path | None, Path | None]:
         if p.name.lower() != OCR_PACK_DIR_NAME:
             candidates.append(p / OCR_PACK_DIR_NAME)
 
-    for root in (get_exe_dir(), get_app_dir(), get_base_dir()):
+    for root in (get_exe_dir(), get_app_dir()):
         cand = root / OCR_PACK_DIR_NAME
         if cand not in candidates:
             candidates.append(cand)
@@ -158,7 +166,7 @@ class PersistentRapidOcrPackWorker:
         self,
         worker_exe: Path,
         *,
-        idle_timeout_sec: float = 180.0,
+        idle_timeout_sec: float = 60.0,
         request_timeout_sec: float = 25.0,
     ) -> None:
         self.worker_exe = Path(worker_exe).resolve()
@@ -171,16 +179,21 @@ class PersistentRapidOcrPackWorker:
 
     @property
     def pid(self) -> int | None:
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return int(self._proc.pid)
-            return None
+        # UI status must never wait for an in-flight OCR pipe read.
+        proc = self._proc
+        return proc.pid if proc is not None and proc.poll() is None else None
 
     def _spawn_locked(self) -> subprocess.Popen[bytes]:
-        cmd = [str(self.worker_exe), "--idle-timeout", str(int(max(60, self.idle_timeout_sec)))]
+        cmd = [str(self.worker_exe), "--idle-timeout", str(int(max(60, self.idle_timeout_sec))), "--threads", "1"]
         env = os.environ.copy()
+        env.pop("DEEPSEEK_API_KEY", None)
+        env.pop("DASHSCOPE_API_KEY", None)
+        env.update(CUDA_VISIBLE_DEVICES="-1", OPENCV_OPENCL_RUNTIME="disabled",
+                   OPENCV_FOR_THREADS_NUM="1", OMP_NUM_THREADS="1",
+                   OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
         # 确保子进程临时目录不落 C 盘
-        tmp_dir = str((get_base_dir() / "tmp").resolve())
+        from . import runtime
+        tmp_dir = str(runtime.local(get_base_dir() / "tmp"))
         try:
             Path(tmp_dir).mkdir(parents=True, exist_ok=True)
             env["TEMP"] = tmp_dir
@@ -473,10 +486,9 @@ class PersistentWindowsOcrWorker:
 
     @property
     def pid(self) -> int | None:
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return int(self._proc.pid)
-            return None
+        # UI status must never wait for an in-flight OCR pipe read.
+        proc = self._proc
+        return proc.pid if proc is not None and proc.poll() is None else None
 
     def _spawn_locked(self) -> subprocess.Popen[bytes]:
         ps = Path(os.environ.get("SystemRoot", r"C:\Windows")) / r"System32\WindowsPowerShell\v1.0\powershell.exe"
@@ -641,6 +653,10 @@ class OcrEngineManager:
 
         self._max_cache_size = max(16, int(max_cache_size))
         self._cache: OrderedDict[tuple[str, int, str], Any] = OrderedDict()
+        self._proofs = OrderedDict()
+        self._revision = None
+        self._epoch = 0
+        self._model_index = None
 
         self._call_count: int = 0
         self._total_ms: float = 0.0
@@ -687,8 +703,13 @@ class OcrEngineManager:
         """快速检测当前可用 OCR 引擎与统计指标（默认不拉起 PowerShell，0 阻塞）。"""
         with self._lock:
             pack_dir, pack_exe = find_ocr_pack_worker()
+            if refresh or pack_exe != self._pack_exe:
+                self._revision = None
+                self._epoch += 1
+                self._cache.clear()
+                self._proofs.clear()
             if pack_exe is not None and (refresh or self._pack_exe != pack_exe):
-                if self._pack_worker is not None and self._pack_exe != pack_exe:
+                if self._pack_worker is not None and (refresh or self._pack_exe != pack_exe):
                     self._pack_worker.shutdown()
                     self._pack_worker = None
                 self._pack_dir = pack_dir
@@ -790,6 +811,41 @@ class OcrEngineManager:
                     status.detail = f"Windows 原生 OCR 不可用：{resp.get('error', '')}"
         return status
 
+    def cache_identity(self):
+        # File metadata is cheap to recheck. A replacement, refresh, model
+        # set or path change retires the old session and all derived evidence.
+        with self._lock:
+            root = os.environ.get("SHUNDAN_OCR_PACK_DIR", "")
+            if self._revision is None or self._revision[0] != root or not self._pack_exe or not self._pack_exe.is_file():
+                status = self.detect_engine()
+                self._engine_name = status.engine_id
+            rev = [root,self._engine_name,self._pack_exe]
+            if self._pack_exe:
+                base = self._pack_exe.parent/"_internal"/"rapidocr_onnxruntime"
+                models = base/"models"
+                try:
+                    directory_stamp = (models, os.stat(models).st_mtime_ns)
+                except FileNotFoundError:
+                    directory_stamp = (models, None)
+                if not self._model_index or self._model_index[0]!=directory_stamp:
+                    self._model_index = (directory_stamp, tuple(sorted(models.glob("*.onnx"))))
+                for path in (self._pack_exe, base/"config.yaml", *self._model_index[1]):
+                    try:
+                        info = path.stat()
+                        rev.append((path.name, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+                    except FileNotFoundError:
+                        rev.append((path.name,None))
+            identity = tuple(rev)
+            if self._revision is not None and self._revision != identity:
+                self._epoch += 1
+                self._cache.clear()
+                self._proofs.clear()
+                if self._pack_worker:
+                    self._pack_worker.shutdown()
+                    self._pack_worker = None
+            self._revision = identity
+            return identity,self._epoch
+
     def record_blank_skip(self) -> None:
         with self._lock:
             self._blank_skips += 1
@@ -809,9 +865,28 @@ class OcrEngineManager:
             while len(self._cache) > self._max_cache_size:
                 self._cache.popitem(last=False)
 
+    def remember_evidence(self, digest, page, policy, proof):
+        key=(digest,page,policy)
+        with self._lock:
+            self._proofs[key]=(time.monotonic(),proof)
+            self._proofs.move_to_end(key)
+            while len(self._proofs)>16:
+                self._proofs.popitem(last=False)
+
+    def evidence(self, digest, page):
+        self.cache_identity()
+        with self._lock:
+            for key in reversed(self._proofs):
+                stamp,value=self._proofs[key]
+                if key[:2]==(digest,page) and time.monotonic()-stamp<300:
+                    return value
+        return None
+
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._proofs.clear()
+            self._epoch += 1
 
     def recognize_pil(
         self,
@@ -820,6 +895,7 @@ class OcrEngineManager:
         use_cls: bool = False,
         max_side_len: int = 960,
         allow_winrt_fallback: bool = True,
+        verbatim: bool = False,
     ) -> OcrRunResult:
         """对单个裁剪 ROI 图像执行高速 OCR（自动选择 Tier 1 RapidOCR 包 -> 本地 RapidOCR -> Tier 2 Windows OCR）。"""
         png_bytes = _encode_pil_fast_png(pil_img)
@@ -828,6 +904,7 @@ class OcrEngineManager:
             use_cls=use_cls,
             max_side_len=max_side_len,
             allow_winrt_fallback=allow_winrt_fallback,
+            verbatim=verbatim,
         )
 
     def recognize_image_bytes(
@@ -837,6 +914,7 @@ class OcrEngineManager:
         use_cls: bool = False,
         max_side_len: int = 960,
         allow_winrt_fallback: bool = True,
+        verbatim: bool = False,
     ) -> OcrRunResult:
         t0 = time.perf_counter()
         # 1. 优先独立 ocr_pack RapidOCR 常驻子进程
@@ -865,8 +943,10 @@ class OcrEngineManager:
             if resp.get("ok"):
                 items: list[OcrTextItem] = []
                 for raw in resp.get("items") or []:
-                    txt = str(raw.get("text") or "").strip()
-                    if not txt:
+                    txt = str(raw.get("text") or "")
+                    if not verbatim:
+                        txt = txt.strip()
+                    if not txt.strip():
                         continue
                     box = raw.get("box") or []
                     xs = [float(pt[0]) for pt in box] if box else [0.0]
@@ -897,7 +977,7 @@ class OcrEngineManager:
                     try:
                         from rapidocr_onnxruntime import RapidOCR
 
-                        self._local_rapid_engine = RapidOCR()
+                        self._local_rapid_engine = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1, det_limit_type="max")
                     except Exception:
                         self._local_rapid_engine = None
                 eng = self._local_rapid_engine
@@ -909,8 +989,10 @@ class OcrEngineManager:
                     dt = round((time.perf_counter() - t0) * 1000.0, 2)
                     items = []
                     for entry in res or []:
-                        box, txt, sc = entry[0], str(entry[1] or "").strip(), float(entry[2])
-                        if not txt:
+                        box, txt, sc = entry[0], str(entry[1] or ""), float(entry[2])
+                        if not verbatim:
+                            txt = txt.strip()
+                        if not txt.strip():
                             continue
                         xs = [float(pt[0]) for pt in box]
                         ys = [float(pt[1]) for pt in box]
@@ -947,8 +1029,10 @@ class OcrEngineManager:
             if resp.get("ok"):
                 items = []
                 for raw in resp.get("items") or []:
-                    txt = clean_winrt_ocr_text(str(raw.get("text") or ""))
-                    if not txt:
+                    txt = str(raw.get("text") or "")
+                    if not verbatim:
+                        txt = clean_winrt_ocr_text(txt)
+                    if not txt.strip():
                         continue
                     items.append(
                         OcrTextItem(

@@ -96,17 +96,19 @@ COL_PRODUCTS = 5
 COL_REMARK = 6
 COL_STATUS = 7
 COL_SOURCE = 8
+COL_AI = 9
 
 TABLE_COLUMNS: list[str] = [
     "选/序",
     "快递",
-    "运单号",
+    "运单号 · 看原件",
     "三段码",
     "省 / 市",
     "发货商品明细",
     "备注",
     "状态",
     "来源",
+    "AI 状态",
 ]
 
 ROLE_ROW_KIND = int(Qt.ItemDataRole.UserRole) + 1
@@ -120,6 +122,7 @@ ROLE_ITEM_EXTRA_COUNT = int(Qt.ItemDataRole.UserRole) + 8
 ROLE_HAS_TRACKING = int(Qt.ItemDataRole.UserRole) + 9
 ROLE_ROW_CHECKED = int(Qt.ItemDataRole.UserRole) + 10
 ROLE_SCREEN_SEQ = int(Qt.ItemDataRole.UserRole) + 11
+ROLE_AI = ROLE_SCREEN_SEQ + 1
 
 _MIME_DRAG_PAGE_ID = "application/x-shundan-waybill-page-id"
 
@@ -137,13 +140,23 @@ class DisplayRow:
 
 
 def resolve_record_status(rec: WaybillRecord) -> tuple[str, str]:
-    """统一语义状态判定（优先级：重复 > 中断未知 > 待核 > 失败 > 已打印 > 子母件 > 待打印）。"""
+    """正在提交及待核实优先展示，再按页展示补打和其他状态。"""
+    if getattr(rec,"_trial",""):
+        return "submitted","已模拟"
+    if rec.batch_state == "submitting":
+        return "unknown","正在提交"
+    if rec.batch_state == BATCH_STATE_UNKNOWN:
+        return "unknown","未知 · 待核实"
+    if rec.batch_state in ("submitted","confirmed") and "补打" in rec.print_status:
+        return "submitted",rec.print_status
     if rec.is_duplicate or rec.duplicate_kind != DUPLICATE_KIND_NONE:
         cnt = max(2, int(rec.duplicate_count or 2))
         return "duplicate", f"重复 ×{cnt}"
-    if rec.batch_state == BATCH_STATE_UNKNOWN:
-        return "unknown", "未知 · 待核实"
     if rec.needs_review:
+        if not (rec.tracking_no or "").strip():
+            return "needs_review", "缺运单号"
+        if rec.carrier in ("待确认", "未知", ""):
+            return "needs_review", "缺快递"
         return "needs_review", "待核"
     if rec.batch_state == BATCH_STATE_FAILED:
         return "failed", "失败"
@@ -344,6 +357,7 @@ class WaybillTableModel(QAbstractTableModel):
 
         # 统计 reset 次数供测试与压测断言（增量追加与原地刷新严格保持不变）
         self._model_reset_count: int = 0
+        self.reading = {}  # Ephemeral marks. Never part of a print or export record.
 
         # Pause Guard 暂存缓冲
         self._mutations_paused: bool = False
@@ -534,6 +548,9 @@ class WaybillTableModel(QAbstractTableModel):
         if appends:
             appended_cnt = self.append_records(appends, _bypass_pause=True)
         for rec in updates:
+            check = getattr(self, "accept_update", None)
+            if check and not check(rec):
+                continue
             if self.update_record_in_place(rec, _bypass_pause=True):
                 updated_cnt += 1
 
@@ -646,6 +663,20 @@ class WaybillTableModel(QAbstractTableModel):
         self.records_changed.emit()
         return len(to_insert)
 
+    def apply_reading(self, records):
+        # One notification per chunk. Checked state and row ordering stay with the live view.
+        rows=[]
+        for rec in records:
+            i=self._id_to_index[rec.page_id]
+            rec.seq=i+1
+            rec.selected=self._records[i].selected
+            self._records[i]=rec
+            self._search_blobs[rec.page_id]=_build_search_blob(rec)
+            rows.append(self._page_to_display_row[rec.page_id])
+        if rows:
+            self.dataChanged.emit(self.index(min(rows),0),self.index(max(rows),len(TABLE_COLUMNS)-1))
+            self.records_changed.emit()
+
     def update_record_in_place(
         self,
         record: WaybillRecord,
@@ -654,6 +685,8 @@ class WaybillTableModel(QAbstractTableModel):
     ) -> bool:
         """按 page_id 原地刷新单行数据并精准发射 dataChanged（model_reset_count 严格不变）。"""
         pid = ensure_record_page_id(record)
+        if _bypass_pause:
+            self._pending_updates.pop(pid, None)
         if self._mutations_paused and not _bypass_pause:
             self._pending_updates[pid] = record
             return True
@@ -718,6 +751,7 @@ class WaybillTableModel(QAbstractTableModel):
 
     def set_page_ids_selected(self, page_ids: Sequence[str], checked: bool) -> int:
         changed = 0
+        dirty=[]
         target = bool(checked)
         for pid in page_ids:
             rec = self.get_record(pid)
@@ -726,9 +760,11 @@ class WaybillTableModel(QAbstractTableModel):
             rec.selected = target
             drow = self._page_to_display_row.get(pid, -1)
             if drow >= 0:
-                idx = self.index(drow, COL_SELECT)
-                self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.CheckStateRole, ROLE_ROW_CHECKED])
+                dirty.append(drow)
             changed += 1
+        if dirty:
+            self.dataChanged.emit(self.index(min(dirty),COL_SELECT),self.index(max(dirty),COL_SELECT),
+                                  [Qt.ItemDataRole.CheckStateRole, ROLE_ROW_CHECKED])
         if changed:
             self.selection_state_changed.emit()
         return changed
@@ -859,7 +895,7 @@ class WaybillTableModel(QAbstractTableModel):
             if role == Qt.ItemDataRole.DisplayRole and 0 <= section < len(TABLE_COLUMNS):
                 return TABLE_COLUMNS[section]
             if role == Qt.ItemDataRole.TextAlignmentRole:
-                if section in (COL_SELECT, COL_STATUS):
+                if section in (COL_SELECT, COL_STATUS, COL_AI):
                     return int(Qt.AlignmentFlag.AlignCenter)
                 return int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
         return None
@@ -907,6 +943,14 @@ class WaybillTableModel(QAbstractTableModel):
         if rec is None:
             return None
 
+        if col == COL_AI:
+            mark = self.reading.get(dr.page_id)
+            if mark and mark[0]() is not rec:
+                mark = None
+            if role == ROLE_AI:
+                return mark[1:] if mark else None
+            if role in (Qt.DisplayRole, Qt.ToolTipRole):
+                return " · ".join(filter(None,mark[1:3])) if mark else "—"
         if role == ROLE_PAGE_ID:
             return dr.page_id
         if role == ROLE_RECORD:
@@ -917,6 +961,8 @@ class WaybillTableModel(QAbstractTableModel):
             return bool((rec.tracking_no or "").strip())
 
         status_key, status_text = resolve_record_status(rec)
+        if status_key == "pending" and rec.goods_review:
+            status_key, status_text = "needs_review", "商品待补" if rec.goods_reason!="关联冲突" else "归属冲突"
         if role == ROLE_STATUS_KEY:
             return status_key
         if role == ROLE_STATUS_TEXT:
@@ -953,10 +999,12 @@ class WaybillTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ToolTipRole:
             if col == COL_PRODUCTS:
                 _, _, tip = _format_product_cell(rec)
-                return tip or None
+                return "\n".join(filter(None, (tip, rec.goods_origin, rec.goods_review))) or None
+            if col == COL_STATUS and rec.goods_review:
+                return "\n".join([*(redact_free_text(r) for r in rec.review_reasons), rec.goods_review])
             if col == COL_TRACKING:
                 tn = (rec.tracking_no or "").strip()
-                return f"运单号：{tn}（点击右侧图标复制）" if tn else "缺失运单号，请人工核正或重识别"
+                return f"点单号看原件：{tn}（右侧图标复制）" if tn else "没有读出单号，点此查看原件"
             if col == COL_STATUS and rec.review_reasons:
                 return "；".join(redact_free_text(r) for r in rec.review_reasons)
             if col == COL_REMARK and rec.order_remark:
@@ -984,6 +1032,7 @@ class WaybillTableModel(QAbstractTableModel):
 class WaybillFilterProxyModel(QSortFilterProxyModel):
     """多词 AND 搜索 + 状态快筛 + 分组自动隐藏空组头 + 筛选态安全打印/调序代理模型。"""
 
+    filter_rebuilt = Signal()
     filter_changed = Signal()
 
     def __init__(self, parent=None):
@@ -1026,11 +1075,16 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
 
     def _refresh_filter(self) -> None:
         self._seq_cache_dirty = True
-        if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
-            self.beginFilterChange()
-            self.endFilterChange()
-        else:
-            self.invalidateFilter()
+        self.rebuilding=True
+        try:
+            if hasattr(self, "beginFilterChange") and hasattr(self, "endFilterChange"):
+                self.beginFilterChange()
+                self.endFilterChange()
+            else:
+                self.invalidateFilter()
+        finally:
+            self.rebuilding=False
+        self.filter_rebuilt.emit()
 
     def set_search_query(self, query: str) -> None:
         norm = (query or "").strip()
@@ -1043,7 +1097,7 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
 
     def set_status_filter(self, status_key: str) -> None:
         key = (status_key or "all").strip().lower()
-        if key not in ("all", "printable", "review", "duplicate", "submitted", "unknown"):
+        if key not in ("all", "printable", "review", "goods", "duplicate", "submitted", "unknown", "failed"):
             key = "all"
         if key == self._status_filter:
             return
@@ -1068,16 +1122,22 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
         st = self._status_filter
         if st == "all":
             return True
+        if getattr(rec,"_trial","") and st in ("printable","submitted"):
+            return st=="submitted"
         if st == "printable":
             return is_record_safe_printable(rec) and rec.batch_state == BATCH_STATE_PENDING
+        if st == "goods":
+            return bool(rec.goods_review)
         if st == "review":
-            return bool(rec.needs_review)
+            return bool(rec.needs_review and rec.batch_state=="pending" and not getattr(rec,"_trial",""))
         if st == "duplicate":
             return bool(rec.is_duplicate or rec.duplicate_kind != DUPLICATE_KIND_NONE)
         if st == "submitted":
             return rec.batch_state in (BATCH_STATE_SUBMITTED, BATCH_STATE_PRINTED, BATCH_STATE_CONFIRMED)
         if st == "unknown":
             return rec.batch_state == BATCH_STATE_UNKNOWN
+        if st == "failed":
+            return rec.batch_state == BATCH_STATE_FAILED
         return True
 
     def _is_unfiltered(self) -> bool:
@@ -1244,7 +1304,8 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
         if self._status_filter != "all":
             labels = {
                 "printable": "可打",
-                "review": "待核",
+                "review": "打印待核",
+                "goods": "商品待核",
                 "duplicate": "重复",
                 "submitted": "已打印",
                 "unknown": "中断未知",
@@ -1351,6 +1412,8 @@ class WaybillItemDelegate(QStyledItemDelegate):
             remark_txt = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
             color = COLORS["amber"] if remark_txt else COLORS["ink_muted"]
             self._paint_text(painter, rect, remark_txt or "—", color)
+        elif col == COL_AI:
+            self._paint_reading(painter,rect,index.data(ROLE_AI))
         elif col == COL_STATUS:
             self._paint_status_pill(painter, rect, status_key, str(index.data(ROLE_STATUS_TEXT) or "待打印"))
         elif col == COL_SOURCE:
@@ -1489,7 +1552,7 @@ class WaybillItemDelegate(QStyledItemDelegate):
                 painter,
                 rect.left() + 8,
                 rect.center().y(),
-                "缺单号 · 待核",
+                f"查看原件 · {str(index.data(ROLE_PAGE_ID))[3:7]}-{str(index.data(ROLE_PAGE_ID))[-4:]}",
                 COLORS["amber"],
                 COLORS["amber_bg"],
                 COLORS["amber_border"],
@@ -1499,9 +1562,9 @@ class WaybillItemDelegate(QStyledItemDelegate):
         btn_rect = self.copy_button_rect(rect)
         txt_rect = QRect(rect.left() + 8, rect.top(), max(20, btn_rect.left() - rect.left() - 12), rect.height())
         painter.setFont(self._mono_font)
-        painter.setPen(QColor(COLORS["ink_primary"]))
+        painter.setPen(QColor(COLORS["primary"]))
         fm = QFontMetrics(self._mono_font)
-        elided = fm.elidedText(tn, Qt.TextElideMode.ElideRight, txt_rect.width())
+        elided = fm.elidedText(tn, Qt.TextElideMode.ElideMiddle, txt_rect.width())
         painter.drawText(txt_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
 
         # 右侧清爽复制微按钮（悬停更清晰，常态极轻描边方便随时点击）
@@ -1562,6 +1625,27 @@ class WaybillItemDelegate(QStyledItemDelegate):
                 COLORS["primary_border"],
             )
         painter.restore()
+
+    def _paint_reading(self,painter,rect,mark):
+        if not mark:
+            painter.setFont(self._ui_font)
+            painter.setPen(QColor(COLORS["ink_muted"]))
+            painter.drawText(rect,Qt.AlignCenter,"—")
+            return
+        title,hint,color=mark
+        fg,bg={"blue":("#124db9","#dceaff"),"green":("#00634f","#d8f5eb"),
+               "gold":("#904200","#ffefd3"),"red":("#a51c32","#ffe3e7")}[color]
+        painter.setClipRect(rect)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(bg))
+        badge=rect.adjusted(4,2 if hint else 7,-4,-3 if hint else -8)
+        painter.drawRoundedRect(badge,5,5)
+        painter.setPen(QColor(fg))
+        painter.setFont(self._ui_bold if rect.width()>=58 else self._pill_font)
+        painter.drawText(rect.adjusted(0,0,0,-14 if hint else 0),Qt.AlignCenter,title)
+        if hint:
+            painter.setFont(self._pill_font)
+            painter.drawText(rect.adjusted(0,15,0,0),Qt.AlignCenter,hint)
 
     def _paint_status_pill(self, painter: QPainter, rect: QRect, status_key: str, text: str) -> None:
         st = get_status_style(status_key)
@@ -2018,6 +2102,8 @@ class WaybillHeaderView(QHeaderView):
 class WaybillTableView(QTableView):
     """高性能面单视图：三态表头全选、Shift两点区间勾选、表头右键隐藏/拖拽重排、复制单号、右键菜单。"""
 
+    read_requested = Signal(str)
+    original_requested = Signal(str)
     tracking_copied = Signal(str)
     page_selected = Signal(str)  # current page_id
     drag_reordered = Signal(str, str)  # (src_page_id, dst_page_id)
@@ -2046,6 +2132,7 @@ class WaybillTableView(QTableView):
         self.setShowGrid(False)
         self.setMouseTracking(True)
         self.setWordWrap(False)
+        self._empty_message = ("队列为空", "导入面单，或在打单软件中选择聚合单打印助手。")
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.verticalHeader().setVisible(False)
@@ -2105,7 +2192,7 @@ class WaybillTableView(QTableView):
         proxy_model.rowsRemoved.connect(self._on_proxy_rows_removed)
         proxy_model.modelReset.connect(self._on_proxy_reset_or_layout)
         proxy_model.layoutChanged.connect(self._on_proxy_reset_or_layout)
-        proxy_model.filter_changed.connect(self._on_proxy_filter_changed)
+        proxy_model.filter_rebuilt.connect(self._on_proxy_filter_changed)
         source_model.records_changed.connect(self.sync_header_check_state)
         source_model.selection_state_changed.connect(self.sync_header_check_state)
         source_model.order_changed.connect(self._on_source_order_changed)
@@ -2137,10 +2224,12 @@ class WaybillTableView(QTableView):
         self._check_anchor_target = None
 
     def _on_proxy_structure_changed(self, *args) -> None:
+        if getattr(self._proxy_model,"rebuilding",False): return
         self._sync_group_spans()
         self.sync_header_check_state()
 
     def _on_proxy_rows_removed(self, *args) -> None:
+        if getattr(self._proxy_model,"rebuilding",False): return
         self.clear_check_anchor()
         self._sync_group_spans()
         self.sync_header_check_state()
@@ -2329,7 +2418,7 @@ class WaybillTableView(QTableView):
         if not (0 <= col < len(TABLE_COLUMNS)):
             return False
         if col in REQUIRED_VISIBLE_COLUMNS and not visible:
-            # 必显 3 列（选/序、快递、运单号）严格禁止隐藏
+            # 必显列（选/序、快递、运单号、AI 状态）严格禁止隐藏
             return False
 
         currently_hidden = self.isColumnHidden(col)
@@ -2371,7 +2460,7 @@ class WaybillTableView(QTableView):
         return exported
 
     def apply_column_config(self, cfg: TableColumnConfig) -> None:
-        """从持久化配置安全恢复列顺序、隐藏列与列宽（保证选/序在位 0 且必显 3 列永不隐藏）。"""
+        """从持久化配置安全恢复列顺序、隐藏列与列宽（保证选/序在位 0 且必显列永不隐藏）。"""
         norm = normalize_table_column_config(
             order=cfg.order,
             hidden=cfg.hidden,
@@ -2441,7 +2530,13 @@ class WaybillTableView(QTableView):
             flex_col = movable_vis[-1]
 
         other_sum = sum(self.columnWidth(c) for c in vis_cols if c != flex_col)
-        min_flex = 132 if flex_col == COL_PRODUCTS else int(DEFAULT_COLUMN_WIDTHS.get(flex_col, 80))
+        min_flex = (94 if len(vis_cols)<=6 else 132) if flex_col == COL_PRODUCTS else int(DEFAULT_COLUMN_WIDTHS.get(flex_col, 80))
+        if flex_col == COL_PRODUCTS and COL_TRACKING in vis_cols:
+            old = self.columnWidth(COL_TRACKING)
+            gain = min(181 - old, vp_w - other_sum - min_flex - 2)
+            if gain > 0 and old >= 145:
+                self.setColumnWidth(COL_TRACKING, old + gain)
+                other_sum += gain
         target_w = max(min_flex, vp_w - other_sum - 2)
         if abs(self.columnWidth(flex_col) - target_w) >= 2:
             self.setColumnWidth(flex_col, target_w)
@@ -2457,6 +2552,8 @@ class WaybillTableView(QTableView):
         if new_size > 0:
             self._remembered_widths[logical_col] = int(new_size)
         self._user_resized_columns = True
+        if hasattr(self,"expanded_widths"):
+            self.expanded_widths[logical_col]=new_size
         self._sync_group_spans()
         self.viewport().update()
         if not self._applying_col_config:
@@ -2576,6 +2673,18 @@ class WaybillTableView(QTableView):
     # 键盘与鼠标交互：Ctrl+A 全选、复选框点击、Shift 两下区间选、复制微按钮、整行拖拽
     # ------------------------------------------------------------------
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.modifiers()==Qt.AltModifier and event.key() in (Qt.Key_Up,Qt.Key_Down) and self.current_page_id():
+            self.action_move_requested.emit(self.current_page_id(),"up" if event.key()==Qt.Key_Up else "down")
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return,Qt.Key.Key_Enter,Qt.Key.Key_Space) and self.current_page_id():
+            pid=self.current_page_id()
+            if event.key()==Qt.Key.Key_Space:
+                self._source_model.set_record_selected(pid,not self._source_model.get_record(pid).selected)
+            else:
+                self.original_requested.emit(pid)
+            event.accept()
+            return
         if event.matches(QKeySequence.StandardKey.SelectAll):
             self.select_all_visible()
             event.accept()
@@ -2588,6 +2697,10 @@ class WaybillTableView(QTableView):
         proxy = getattr(self, "_proxy_model", None)
         src_model = getattr(self, "_source_model", None)
 
+        # Right-click acts on the page under the pointer, independent of the current row.
+        if event.button() == Qt.MouseButton.RightButton:
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and idx.isValid() and proxy is not None and src_model is not None:
             kind = proxy.data(idx, ROLE_ROW_KIND)
             if kind == "group":
@@ -2626,6 +2739,13 @@ class WaybillTableView(QTableView):
                     self.setFocus()
                     self.setCurrentIndex(idx)
                     self.selectRow(idx.row())
+                return
+
+            if idx.column()==COL_TRACKING and pid:
+                self.setFocus()
+                self.setCurrentIndex(idx)
+                self.original_requested.emit(pid)
+                event.accept()
                 return
 
             # 4. 普通单击非复选框区域 -> 仅高亮/预览并准备整行拖拽，绝不改勾选态也不污染复选框锚点
@@ -2746,8 +2866,25 @@ class WaybillTableView(QTableView):
                 self.drag_reordered.emit(src_pid, dst_pid)
         event.acceptProposedAction()
 
+    def set_empty_message(self, message: tuple[str, str]) -> None:
+        if self._empty_message != message:
+            self._empty_message = message
+            self.viewport().update()
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
+        if self.model() is not None and self.model().rowCount() == 0:
+            painter = QPainter(self.viewport())
+            rect = self.viewport().rect()
+            title, detail = self._empty_message
+            painter.setPen(QColor(COLORS["ink_primary"]))
+            painter.setFont(get_ui_font(17, bold=True))
+            top = max(12, rect.height() // 2 - 34)
+            painter.drawText(QRect(9, top, rect.width() - 18, 27), Qt.AlignmentFlag.AlignCenter, title)
+            painter.setFont(get_ui_font(12))
+            painter.setPen(QColor(COLORS["ink_secondary"]))
+            painter.drawText(QRect(9, top + 27, rect.width() - 18, 25), Qt.AlignmentFlag.AlignCenter, detail)
+            painter.end()
         if self._drop_indicator_y >= 0:
             painter = QPainter(self.viewport())
             painter.setPen(QPen(QColor(COLORS["primary"]), 2))
@@ -2768,13 +2905,15 @@ class WaybillTableView(QTableView):
         pid = proxy.page_id_at_proxy_row(idx.row())
         if not pid:
             return
-        self.select_page_id(pid, scroll=False)
         rec = src_model.get_record(pid)
         if rec is None:
             return
 
         menu = QMenu(self)
 
+        seq = idx.data(ROLE_SCREEN_SEQ) or idx.row()+1
+        target = f"第 {seq} 行"+(f" · {rec.tracking_no[-4:]}" if rec.tracking_no else "")
+        menu.addAction("AI 读写\t"+target,lambda:self.read_requested.emit(pid))
         act_copy = QAction("复制运单号", menu)
         tn = (rec.tracking_no or "").strip()
         act_copy.setEnabled(bool(tn))

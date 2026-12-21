@@ -15,6 +15,7 @@ from __future__ import annotations
 import atexit
 import base64
 import io
+import hashlib
 import json
 import os
 import subprocess
@@ -76,7 +77,7 @@ while ($true) {
 
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $xpsPath = [string]$req.xps_path
-        if ([string]::IsNullOrWhiteSpace($xpsPath) -or -not (Test-Path -LiteralPath $xpsPath)) {
+        if (-not $req.bytes -and -not (Test-Path -LiteralPath $xpsPath)) {
             Write-JsonLine @{ ok = $false; error = "xps file not found: $xpsPath"; pid = $PID }
             continue
         }
@@ -89,14 +90,23 @@ while ($true) {
         $maxDim = 0.0
         if ($null -ne $req.max_dim) { $maxDim = [double]$req.max_dim }
 
-        $doc = [Windows.Xps.Packaging.XpsDocument]::new($xpsPath, [IO.FileAccess]::Read)
+        $pkg = $null
+        if ($req.bytes) {
+            $msIn = [IO.MemoryStream]::new([Convert]::FromBase64String($req.bytes))
+            $pkg = [IO.Packaging.Package]::Open($msIn, [IO.FileMode]::Open, [IO.FileAccess]::Read)
+            $uri = [uri]("memorystream://shundan/" + [Guid]::NewGuid().ToString() + ".xps")
+            [IO.Packaging.PackageStore]::AddPackage($uri, $pkg)
+            $doc = [Windows.Xps.Packaging.XpsDocument]::new($pkg, [IO.Packaging.CompressionOption]::NotCompressed, $uri.AbsoluteUri)
+        } else {
+            $doc = [Windows.Xps.Packaging.XpsDocument]::new($xpsPath, [IO.FileAccess]::Read)
+        }
         try {
             $paginator = $doc.GetFixedDocumentSequence().DocumentPaginator
             $page = $paginator.GetPage($pageIdx)
             try {
                 $rect = [Windows.Rect]::new(0, 0, $page.Size.Width, $page.Size.Height)
                 $bounds = [Windows.Media.VisualTreeHelper]::GetDescendantBounds($page.Visual)
-                if (-not $bounds.IsEmpty -and $bounds.Width -gt 20 -and $bounds.Height -gt 20) {
+                if (-not $req.full_page -and -not $bounds.IsEmpty -and $bounds.Width -gt 20 -and $bounds.Height -gt 20) {
                     $bounds.Inflate(10, 10)
                     $rect.Intersect($bounds)
                 }
@@ -145,7 +155,7 @@ while ($true) {
                     $ms.Dispose()
                 }
                 $sw.Stop()
-                Write-JsonLine @{
+                $reply = @{
                     ok = $true
                     png_b64 = $b64
                     width = $pw
@@ -158,7 +168,13 @@ while ($true) {
             }
         } finally {
             $doc.Close()
+            if ($pkg) {
+                [IO.Packaging.PackageStore]::RemovePackage($uri)
+                $pkg.Close()
+                $msIn.Dispose()
+            }
         }
+        Write-JsonLine $reply
     } catch {
         $msg = $_.Exception.Message
         if ([string]::IsNullOrWhiteSpace($msg)) { $msg = "$_" }
@@ -245,6 +261,11 @@ class _PendingPreviewRequest:
     on_done: Callable[[PreviewRenderResult], None] | None = None
 
 
+def _content_id(path):
+    from .history_db import compute_file_sha256
+    return compute_file_sha256(path)
+
+
 class PersistentWpfPreviewWorker:
     """唯一无窗口常驻 PowerShell STA + WPF 渲染器，带 64 页 LRU 缓存与最新请求优先防抖队列。"""
 
@@ -265,7 +286,7 @@ class PersistentWpfPreviewWorker:
 
         # 64 页 OrderedDict LRU 缓存，key 为 (page_id_or_path_page, dpi)
         self._cache_lock = threading.RLock()
-        self._cache: OrderedDict[tuple[str, int], PreviewRenderResult] = OrderedDict()
+        self._cache: OrderedDict[tuple[tuple, int], PreviewRenderResult] = OrderedDict()
 
         # 最新请求优先调度状态
         self._queue_cond = threading.Condition()
@@ -436,7 +457,7 @@ class PersistentWpfPreviewWorker:
         """发送心跳并确保常驻 PowerShell 子进程处于健康可用状态。"""
         return self._send_command({"cmd": "ping"}, timeout_sec=timeout_sec)
 
-    def _cache_get(self, key: tuple[str, int]) -> PreviewRenderResult | None:
+    def _cache_get(self, key: tuple[tuple, int]) -> PreviewRenderResult | None:
         with self._cache_lock:
             hit = self._cache.get(key)
             if hit is None:
@@ -456,11 +477,12 @@ class PersistentWpfPreviewWorker:
                 error=hit.error,
             )
 
-    def _cache_put(self, key: tuple[str, int], value: PreviewRenderResult) -> None:
+    def _cache_put(self, key: tuple[tuple, int], value: PreviewRenderResult) -> None:
         with self._cache_lock:
             self._cache[key] = value
             self._cache.move_to_end(key)
-            while len(self._cache) > self.max_cache_size:
+            while (len(self._cache) > self.max_cache_size or
+                   sum(len(v.png_bytes or b"") for v in self._cache.values()) > 16*1024*1024):
                 self._cache.popitem(last=False)
 
     def render_standard_xps(
@@ -473,6 +495,7 @@ class PersistentWpfPreviewWorker:
         max_dim: int = 0,
         page_id: str = "",
         trim_margins: bool = True,
+        full_page: bool = False,
         use_cache: bool = True,
         timeout_sec: float | None = None,
     ) -> PreviewRenderResult:
@@ -480,12 +503,15 @@ class PersistentWpfPreviewWorker:
         if os.name != "nt":
             return PreviewRenderResult(ok=False, error="仅支持 Windows 平台")
 
-        src = Path(xps_path).resolve()
-        if not src.is_file():
+        from . import vault
+        src = Path("memory.xps") if isinstance(xps_path, bytes) else Path(xps_path).resolve()
+        payload = xps_path if isinstance(xps_path, bytes) else vault.read(src) if vault.managed(src) else None
+        if payload is None and not src.is_file():
             return PreviewRenderResult(ok=False, error=f"文件不存在: {src}")
 
         id_key = (page_id or "").strip() or f"{src}#p{int(page_index_0based) + 1}"
-        cache_key = (id_key, int(dpi))
+        digest = hashlib.sha256(payload).hexdigest() if payload else _content_id(src) if use_cache else ""
+        cache_key = ((id_key, digest, page_index_0based, max_width, max_dim, trim_margins, full_page), int(dpi))
         if use_cache:
             cached = self._cache_get(cache_key)
             if cached is not None:
@@ -495,7 +521,9 @@ class PersistentWpfPreviewWorker:
         resp = self._send_command(
             {
                 "cmd": "render",
+                "full_page": full_page,
                 "xps_path": str(src),
+                "bytes": base64.b64encode(payload).decode() if payload else "",
                 "page_index": int(page_index_0based),
                 "dpi": int(dpi),
                 "max_width": int(max_width),
@@ -539,6 +567,8 @@ class PersistentWpfPreviewWorker:
             cache_key=id_key,
         )
         if use_cache:
+            if not isinstance(xps_path, bytes) and _content_id(src) != digest:
+                return PreviewRenderResult(ok=False, cache_key=id_key, error="渲染期间原件已变")
             self._cache_put(cache_key, res)
         return res
 
@@ -564,16 +594,18 @@ class PersistentWpfPreviewWorker:
             return PreviewRenderResult(ok=False, error=f"文件不存在: {src}")
 
         id_key = (page_id or "").strip() or f"{src}#p{int(page_index_1based)}"
-        cache_key = (id_key, int(dpi))
+        digest = _content_id(src)
+        cache_key = ((id_key, digest, page_index_1based, max_width, max_dim, trim_margins, "single"), int(dpi))
         if use_cache:
             cached = self._cache_get(cache_key)
             if cached is not None:
                 return cached
 
-        with tempfile.TemporaryDirectory(prefix="shundan-wpf-") as tmpdir:
-            single_xps = Path(tmpdir) / "page.xps"
+        from .xps_rewriter import build_reordered_xps_bytes
+        from contextlib import nullcontext
+        with nullcontext():
             try:
-                build_reordered_xps_file([PageSpec(src, int(page_index_1based))], single_xps)
+                single_xps = build_reordered_xps_bytes([PageSpec(src, int(page_index_1based), expected_sha=digest)])
             except Exception as exc:  # noqa: BLE001
                 return PreviewRenderResult(ok=False, cache_key=id_key, error=f"抽取单页 XPS 失败: {exc}")
 
@@ -589,6 +621,8 @@ class PersistentWpfPreviewWorker:
                 timeout_sec=timeout_sec,
             )
             res.cache_key = id_key
+            if res.ok and _content_id(src) != digest:
+                return PreviewRenderResult(ok=False, cache_key=id_key, error="渲染期间原件已变")
             if res.ok and use_cache:
                 self._cache_put(cache_key, res)
             return res

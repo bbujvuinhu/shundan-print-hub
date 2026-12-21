@@ -9,6 +9,9 @@ import os
 import sys
 import tempfile
 import unittest
+import pytest
+import hashlib
+from tests.approval014 import approved_output
 import zipfile
 from ctypes import wintypes
 from pathlib import Path
@@ -283,7 +286,7 @@ class TestGdiFallbackChains(unittest.TestCase):
             fake_gdi.EndDoc.assert_called_once_with(2001)
             fake_gdi.AbortDoc.assert_not_called()
 
-    def test_win32_gdi_failure_falls_back_to_qt_painter(self) -> None:
+    def test_win32_gdi_failure_after_start_does_not_double_print_via_qt(self) -> None:
         cfg = PrinterPrintSettings(dpi=203)
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "p1.png"
@@ -328,13 +331,15 @@ class TestGdiFallbackChains(unittest.TestCase):
                     qt_fallback_fn=qt_mock,
                 )
 
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["channel"], "GDI(Qt)")
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["unknown"])
+            self.assertEqual(res["job_id"], 77)
             fake_gdi.AbortDoc.assert_called_once_with(3001)
             fake_gdi.DeleteDC.assert_called_once_with(3001)
-            qt_mock.assert_called_once()
+            qt_mock.assert_not_called()
 
 
+@pytest.mark.usefixtures("formal_session")
 class TestXpsSinglePrintTicketAndGdiMemory(unittest.TestCase):
     def test_xps_rewriter_never_emits_duplicate_page_print_ticket(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -371,6 +376,7 @@ class TestXpsSinglePrintTicketAndGdiMemory(unittest.TestCase):
                 page_index=1,
                 source_format="XPS",
                 tracking_no="TEST000000001",
+                file_sha256=hashlib.sha256(src_xps.read_bytes()).hexdigest(),
             )
 
             xps_calls: list[str] = []
@@ -393,11 +399,7 @@ class TestXpsSinglePrintTicketAndGdiMemory(unittest.TestCase):
                 mock.patch.object(batch_printer, "print_xps_bytes", side_effect=_fake_xps),
                 mock.patch.object(batch_printer, "print_xps_via_gdi", side_effect=_fake_gdi),
             ):
-                res1 = batch_printer.execute_batch_print(
-                    [rec],
-                    "QR-368BT",
-                    print_settings_store=store,
-                )
+                res1 = approved_output([rec], "QR-368BT", store=store)
                 self.assertTrue(res1["ok"])
                 self.assertTrue(res1["auto_prefer_gdi"])
                 self.assertIn("0x80520205", res1["auto_prefer_gdi_reason"])
@@ -411,11 +413,7 @@ class TestXpsSinglePrintTicketAndGdiMemory(unittest.TestCase):
                 self.assertIn("0x80520205", cfg_saved.gdi_auto_enabled_reason)
 
                 # 第二次打印同一台热敏机：直接走 GDI，绝不再白撞 XPS！
-                res2 = batch_printer.execute_batch_print(
-                    [rec],
-                    "QR-368BT",
-                    print_settings_store=reloaded,
-                )
+                res2 = approved_output([rec], "QR-368BT", store=reloaded)
                 self.assertTrue(res2["ok"])
                 self.assertEqual(len(xps_calls), 1)  # 未增加！
                 self.assertEqual(len(gdi_calls), 2)
@@ -484,7 +482,20 @@ class TestCleanupConfirmDialogAndAllHistoryPurge(unittest.TestCase):
                 db.upsert_pages_batch([rec_active, rec_done], is_active=True)
 
                 batch = db.begin_print_batch("idem_001", [rec_done.page_id], "QR-368BT", channel="gdi")
+                db.update_batch_attempts(
+                    batch["batch_id"],
+                    [{"attempt_id": batch["attempts"][0]["attempt_id"],
+                      "page_id": rec_done.page_id, "status": "submitted"}],
+                    batch_status="submitted",
+                )
+                db.update_batch_verification(batch["batch_id"], verify_status="verified", log_event=False)
                 db.record_printed_batch([rec_done], "QR-368BT")
+                from copy import deepcopy
+                stale = deepcopy(rec_done)
+                stale.last_attempt_id = "a-different-submission"
+                with self.assertRaisesRegex(ValueError, "已有新任务"):
+                    db.archive_pages_to_completed([stale], batch_id=batch["batch_id"], printer_name="QR-368BT")
+                self.assertEqual(db.count_completed_tasks(), 0)
                 db.archive_pages_to_completed([rec_done], batch_id=batch["batch_id"], printer_name="QR-368BT")
                 db.add_operation_log("print_submit", item_count=1, batch_id=batch["batch_id"], printer_name="QR-368BT", summary="测试打印")
 
@@ -494,6 +505,7 @@ class TestCleanupConfirmDialogAndAllHistoryPurge(unittest.TestCase):
                 self.assertGreaterEqual(preview["operation_log_count"], 1)
                 self.assertEqual(preview["history_count"], 1)
                 self.assertEqual(preview["candidate_file_count"], 1)
+                self.assertEqual(preview["inactive_page_count"], 1)
                 # dry_run 不删除任何文件
                 self.assertTrue(archived_file.is_file())
                 self.assertTrue(active_file.is_file())

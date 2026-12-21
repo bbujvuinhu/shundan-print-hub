@@ -14,20 +14,21 @@ TCP_PORT_NAME_PREFIX = "ShunDan_TCP_"
 DEFAULT_SORT_RULE_ID = "builtin:sku_cluster_default"
 
 # 主表格列契约常量（与 src/ui/table_model.py 保持一致）
-TABLE_COLUMN_COUNT = 9
+TABLE_COLUMN_COUNT = 10
 FIXED_LEFT_COLUMN = 0
-REQUIRED_VISIBLE_COLUMNS: frozenset[int] = frozenset({0, 1, 2})  # 选/序、快递、运单号
-DEFAULT_COLUMN_ORDER: tuple[int, ...] = tuple(range(TABLE_COLUMN_COUNT))
+REQUIRED_VISIBLE_COLUMNS: frozenset[int] = frozenset({0, 1, 2, 9})  # 选/序、快递、运单号、AI 状态
+DEFAULT_COLUMN_ORDER: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 9, 7, 8)
 DEFAULT_COLUMN_WIDTHS: dict[int, int] = {
-    0: 72,   # 选/序（含表头三态复选框）
-    1: 66,   # 快递
-    2: 172,  # 运单号
-    3: 88,   # 三段码
+    0: 66,   # 选/序（含表头三态复选框）
+    1: 62,   # 快递
+    2: 160,  # 运单号
+    3: 74,   # 三段码
     4: 76,   # 省 / 市
-    5: 196,  # 发货商品明细
-    6: 72,   # 备注
-    7: 86,   # 状态
-    8: 72,   # 来源
+    5: 132,  # 发货商品明细，宽屏自动扩展
+    6: 64,   # 备注
+    7: 82,   # 状态
+    8: 70,   # 来源
+    9: 80,  # AI 状态，旧列编号不动
 }
 MIN_COLUMN_WIDTH = 46
 MIN_SELECT_COLUMN_WIDTH = 64
@@ -151,7 +152,7 @@ def normalize_table_column_config(
     fixed_left: int = FIXED_LEFT_COLUMN,
     required_visible: frozenset[int] = REQUIRED_VISIBLE_COLUMNS,
 ) -> dict:
-    """安全规范化主表格列配置：确保选/序恒在视觉位 0、必显 3 列永不隐藏、损坏/新增列自动兼容补齐。"""
+    """安全规范化主表格列配置：确保选/序恒在视觉位 0、必显列永不隐藏、损坏/新增列自动兼容补齐。"""
     n = max(1, int(total_columns))
     clean_order: list[int] = []
     seen: set[int] = set()
@@ -179,6 +180,10 @@ def normalize_table_column_config(
     for col in range(n):
         if col not in seen:
             clean_order.append(col)
+
+    if n==TABLE_COLUMN_COUNT and 9 not in seen:
+        clean_order.remove(9)
+        clean_order.insert(clean_order.index(7),9)
 
     clean_hidden_set: set[int] = set()
     if hidden is not None and not isinstance(hidden, (str, bytes, dict)):

@@ -27,7 +27,7 @@ _EPL_RE = re.compile(rb"(?m)(?:^N\r?\n.*^[AB]\d+,\d+.*^P\d+)", re.DOTALL | re.MU
 
 # TSPL 二进制 BITMAP 指令头与全局初始化指令
 _TSPL_BITMAP_HDR_RE = re.compile(
-    rb"^[ \t]*BITMAP\s+\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*\d+\s*,",
+    rb"[ \t]*BITMAP\s+\d+\s*,\s*\d+\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*\d+\s*,",
     re.IGNORECASE,
 )
 _TSPL_PRINT_LINE_RE = re.compile(rb"^[ \t]*PRINT\b", re.IGNORECASE)
@@ -521,3 +521,61 @@ def parse_raw_bytes(
             )
         )
     return records
+
+def read_tspl_goods(record: WaybillRecord, *, enable_ocr: bool, defer_ocr: bool=False) -> bool:
+    """仅识别未压缩模式 0 的独立位图。只读原始指令，不参与拼版。"""
+    if (record.raw_lang!="TSPL" or record.items or record.manual_verified or record.erp_product
+            or not record.raw_payload):
+        return False
+    from PIL import Image,ImageOps
+    from .image_xps import _run_adaptive_roi_ocr,_ocr_items_to_lines
+    from .mdparse import parse_product_items
+    lines=[]
+    attempted=False
+    size=0
+    for _,_,image,chunk in _iter_tspl_chunks(record.raw_payload):
+        if not image:
+            continue
+        header=_TSPL_BITMAP_HDR_RE.match(chunk)
+        w,h=int(header[1]),int(header[2])
+        length=w*h
+        if (not (16<=w<=512 and 30<=h<=4096 and length<=len(chunk)-header.end())
+                or header[0].split(b",")[-2].strip()!=b"0"):
+            continue
+        if not enable_ocr or defer_ocr:
+            if enable_ocr:
+                record._needs_ocr_backfill=True
+            record.product_issue="待补识别" if enable_ocr else "位图商品需启用本地识别"
+            return False
+        size+=length
+        if size>3000000:
+            record.product_issue="位图过大，请核对原件"
+            return False
+        attempted=True
+        img=Image.frombytes("1",(w*8,h),chunk[header.end():header.end()+length]).convert("L")
+        if img.resize((1,1)).getpixel((0,0))<128:
+            img=ImageOps.invert(img)
+        if h>w*8:
+            img=img.crop((0,int(h*.46),img.width,h))
+        from .ocr_engine import get_default_ocr_manager
+        revision=get_default_ocr_manager().cache_identity()
+        result=_run_adaptive_roi_ocr(img.convert("RGB"))
+        if not result.ok:
+            record.product_issue="商品识别失败，可重试"
+            return False
+        for line in _ocr_items_to_lines(result.items):
+            items,_=parse_product_items([line],tracking_no=record.tracking_no)
+            lines.extend(i for i in items if i.name and (i.sku or i.quantity))
+    if not lines:
+        if attempted:
+            record.product_issue="图片商品区没读清，请核对原件"
+        return False
+    record.items=lines
+    record.product_info="；".join(i.text for i in lines)
+    record.sku=",".join(dict.fromkeys(i.sku for i in lines if i.sku))
+    record.product_issue=""
+    if h <= w*8 and length == size:
+        from .page_evidence import remember_strip
+        remember_strip(record,img,result,revision)
+    record.product_source="TSPL 局部识别"
+    return True

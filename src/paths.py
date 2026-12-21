@@ -39,10 +39,7 @@ def get_exe_dir() -> Path:
 def get_app_dir() -> Path:
     """返回程序自身所在根目录（默认数据目录；不受 storage_path.json 重定向影响）。"""
     if getattr(sys, "frozen", False):
-        exe_dir = Path(sys.executable).resolve().parent
-        # 若在项目 dist\ 目录下运行，优先复用项目根目录的数据目录
-        if exe_dir.name.lower() == "dist" and (exe_dir.parent / "src").is_dir():
-            return exe_dir.parent
+        exe_dir = Path(sys.executable).parent
         return exe_dir
 
     return Path(__file__).resolve().parent.parent
@@ -193,25 +190,21 @@ def _can_use_storage_root(candidate: Path) -> bool:
         return False
 
 
+def is_isolated_smoke_test() -> bool:
+    return os.environ.get("SHUNDAN_ISOLATED_SMOKE_TEST") == "1"
+
+
 def get_base_dir() -> Path:
-    """返回应用数据根目录（存放 inbox / data / logs / exports / tmp / spool / config / rules）。
-
-    解析优先级：
-    1. 环境变量 JUHE_BASE_DIR（自动化测试与显式隔离优先）；
-    2. 程序目录 config/storage_path.json 中的自定义 storage_root（不可达时自动安全回退程序目录）；
-    3. 程序所在目录（默认 D:\\反重力文件夹\\顺单聚合打印台）。
-    """
-    env_override = os.environ.get("JUHE_BASE_DIR", "").strip()
-    if env_override:
-        return Path(env_override).resolve()
-
-    app_dir = get_app_dir()
-    custom_root = load_storage_root(app_dir)
-    if custom_root:
-        cand = Path(custom_root).resolve()
-        if _can_use_storage_root(cand):
-            return cand
-    return app_dir
+    """常规启动不采纳旧版配置或环境。隔离自测也必须通过目录所有权检查。"""
+    from . import runtime
+    if runtime.root() is not None:
+        return runtime.root()
+    if is_isolated_smoke_test():
+        path = os.environ.get("JUHE_BASE_DIR", "").strip()
+        if not path:
+            raise ValueError("隔离验收需要通过 JUHE_BASE_DIR 指定独立数据目录")
+        return runtime.local(path)
+    return runtime.local(get_app_dir() / runtime.TRIAL)
 
 
 def get_resource_path(relative_path: str | Path) -> Path:
@@ -294,6 +287,7 @@ def configure_runtime_temp_dir(base_dir: str | Path | None = None) -> Path:
     tmp_str = str(tmp_dir)
     os.environ["TEMP"] = tmp_str
     os.environ["TMP"] = tmp_str
+    os.environ["TMPDIR"] = tmp_str
     tempfile.tempdir = tmp_str
     return tmp_dir
 
@@ -307,6 +301,10 @@ def cleanup_stale_temp_files(
 
     max_age_seconds <= 0 表示清理所有未锁定条目（适用于程序优雅退出阶段）。
     """
+    from . import vault
+    if vault.active:
+        # 不递归删除正式库中来源不明的临时目录。
+        return {"removed": 0, "skipped": 0}
     target = Path(tmp_dir).resolve() if tmp_dir is not None else (get_base_dir() / "tmp").resolve()
     removed = 0
     skipped = 0
@@ -452,7 +450,7 @@ def cleanup_stale_meipass_dirs(
 def _backup_sqlite_file(src_db: Path, dst_db: Path) -> None:
     """使用 SQLite 在线 backup API 安全快照复制数据库（兼容 WAL 打开状态，绝不损坏原库）。"""
     dst_db.parent.mkdir(parents=True, exist_ok=True)
-    src_conn = sqlite3.connect(str(src_db), timeout=5.0)
+    src_conn = sqlite3.connect(src_db.as_uri() + "?mode=ro", uri=True, timeout=5.0)
     try:
         dst_conn = sqlite3.connect(str(dst_db), timeout=5.0)
         try:
@@ -471,10 +469,11 @@ def migrate_storage_data(
     subdirs: Sequence[str] = DEFAULT_MIGRATE_SUBDIRS,
 ) -> dict[str, Any]:
     """将源数据目录中的面单/历史库/日志/导出/配置安全复制到新目录（绝不删除源目录已有数据）。"""
-    src = Path(src_root).resolve()
-    dst = Path(dst_root).resolve()
-    if os.path.normcase(str(src)) == os.path.normcase(str(dst)):
-        return {"copied_files": 0, "copied_bytes": 0, "skipped_files": 0, "errors": []}
+    from . import runtime
+    src, dst = runtime.local(src_root, tree=True), runtime.local(dst_root, tree=True)
+    runtime.distinct(src, dst)
+    if dst.exists() and any(dst.iterdir()):
+        raise ValueError("迁移目标必须是新目录")
 
     ensure_app_dirs(dst)
     copied_files = 0

@@ -11,13 +11,14 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from . import vault
 import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from .carriers import is_valid_tracking_no
 from .models import (
@@ -42,6 +43,7 @@ from .privacy import redact_free_text
 
 # 严禁写入操作日志或已完成台账 meta/snapshot 的 PII 键名集合
 _FORBIDDEN_PII_KEYS = frozenset({"recipient", "privacy_phone", "phone", "mobile", "address", "full_address"})
+DOCUMENT_TRACKING_CONFLICT = "文档助手发现运单号冲突"
 
 OP_LOG_CATEGORY_EVENT_TYPES: dict[str, tuple[str, ...]] = {
     "capture": ("capture",),
@@ -146,6 +148,8 @@ def compute_bytes_sha256(data: bytes) -> str:
 
 
 def compute_file_sha256(path: str | Path) -> str:
+    if vault.managed(path):
+        return compute_bytes_sha256(vault.read(path))
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
@@ -190,6 +194,16 @@ class SourceFileLoadDecision:
     existing_record: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class DocumentPageVersion:
+    page_id: str
+    file_hash: str
+    source_path: str
+    page_index: int
+    field_version: str
+    tracking_no: str
+
+
 def _now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -203,20 +217,24 @@ class HistoryDB:
         self._lock = threading.RLock()
         self._tx_depth = 0
         self._closed = False
-        self._conn = sqlite3.connect(
+        self._conn = vault.connect(
             str(self.db_path),
             timeout=10.0,
             isolation_level=None,  # 显式事务控制，便于可重入 batch_transaction()
             check_same_thread=False,
         )
-        self._conn.row_factory = sqlite3.Row
+        self._conn.row_factory = vault.row_type(self._conn)
         self._configure_pragmas()
         self._init_schema()
+        from . import runtime
+        if runtime.root() and self.db_path == runtime.root() / "data/history.sqlite":
+            if not self._conn.execute("PRAGMA user_version").fetchone()[0]:
+                self._conn.execute("PRAGMA user_version=601")
 
     def _configure_pragmas(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA synchronous=FULL;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
 
@@ -252,12 +270,12 @@ class HistoryDB:
             pass
 
     @contextmanager
-    def batch_transaction(self) -> Iterator[sqlite3.Connection]:
+    def batch_transaction(self, *, read_only=False) -> Iterator[sqlite3.Connection]:
         """可重入批量事务上下文：嵌套调用复用同一外层事务，仅在最外层提交/回滚。"""
         with self._lock:
             is_outer = self._tx_depth == 0
             if is_outer:
-                self._conn.execute("BEGIN IMMEDIATE;")
+                self._conn.execute("BEGIN;" if read_only else "BEGIN IMMEDIATE;")
             self._tx_depth += 1
             try:
                 yield self._conn
@@ -272,7 +290,12 @@ class HistoryDB:
             else:
                 self._tx_depth -= 1
                 if is_outer:
-                    self._conn.execute("COMMIT;")
+                    try:
+                        self._conn.execute("COMMIT;")
+                    except Exception:
+                        if self._conn.in_transaction:
+                            self._conn.execute("ROLLBACK;")
+                        raise
 
     def _table_columns(self, table_name: str) -> set[str]:
         rows = self._conn.execute(f"PRAGMA table_info({table_name})").fetchall()
@@ -302,6 +325,8 @@ class HistoryDB:
             if "last_loaded_at" not in sf_cols:
                 conn.execute("ALTER TABLE source_files ADD COLUMN last_loaded_at TEXT NOT NULL DEFAULT '';")
 
+            conn.execute("CREATE TABLE IF NOT EXISTS completed_reprint(batch TEXT,task INTEGER,PRIMARY KEY(batch,task))")
+            conn.execute("CREATE TABLE IF NOT EXISTS dispatch_lock(parcel TEXT PRIMARY KEY,batch TEXT,page_id TEXT,seq INTEGER)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS pages (
@@ -332,6 +357,32 @@ class HistoryDB:
                 conn.execute("ALTER TABLE pages ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]';")
             if "order_remark" not in pg_cols:
                 conn.execute("ALTER TABLE pages ADD COLUMN order_remark TEXT NOT NULL DEFAULT '';")
+            if "field_version" not in pg_cols:
+                conn.execute("ALTER TABLE pages ADD COLUMN field_version TEXT NOT NULL DEFAULT '';")
+                conn.execute("UPDATE pages SET field_version = lower(hex(randomblob(16)));")
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS pages_field_version_insert AFTER INSERT ON pages
+                BEGIN
+                    UPDATE pages SET field_version = lower(hex(randomblob(16))) WHERE page_id = NEW.page_id;
+                END;
+            """)
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS pages_field_version_update AFTER UPDATE OF
+                    file_hash, source_path, source_format, raw_lang, page_index,
+                    parsed_snapshot_json, manual_overrides_json, items_json, order_remark,
+                    is_active, batch_state, last_batch_id, last_attempt_id ON pages
+                WHEN OLD.file_hash IS NOT NEW.file_hash OR OLD.source_path IS NOT NEW.source_path
+                    OR OLD.source_format IS NOT NEW.source_format OR OLD.raw_lang IS NOT NEW.raw_lang
+                    OR OLD.page_index IS NOT NEW.page_index
+                    OR OLD.parsed_snapshot_json IS NOT NEW.parsed_snapshot_json
+                    OR OLD.manual_overrides_json IS NOT NEW.manual_overrides_json
+                    OR OLD.items_json IS NOT NEW.items_json OR OLD.order_remark IS NOT NEW.order_remark
+                    OR OLD.is_active IS NOT NEW.is_active OR OLD.batch_state IS NOT NEW.batch_state
+                    OR OLD.last_batch_id IS NOT NEW.last_batch_id OR OLD.last_attempt_id IS NOT NEW.last_attempt_id
+                BEGIN
+                    UPDATE pages SET field_version = lower(hex(randomblob(16))) WHERE page_id = NEW.page_id;
+                END;
+            """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pages_file_hash ON pages(file_hash);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pages_active_order ON pages(is_active, sort_order);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_pages_batch_state ON pages(batch_state);")
@@ -483,6 +534,8 @@ class HistoryDB:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_completed_tasks_batch_id ON completed_tasks(batch_id);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_completed_tasks_tracking ON completed_tasks(tracking_no);")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_completed_tasks_carrier ON completed_tasks(carrier);")
+            from .print_receipts import install
+            install(conn)
 
     # ------------------------------------------------------------------
     # 原件哈希查重与 active/cleared/printed 生命周期
@@ -683,6 +736,13 @@ class HistoryDB:
             "items": [it.to_dict() for it in (rec.items or [])],
             "order_remark": rec.order_remark or "",
             "manual_verified": bool(rec.manual_verified),
+            "product_issue": rec.product_issue,
+            "product_source": rec.product_source,
+            "shop_platform": rec.shop_platform,
+            "shop_name": rec.shop_name,
+            "parcel_ref": rec.parcel_ref,
+            "label_location": rec.label_location,
+            "label_wave": rec.label_wave,
             "piece_index": int(rec.piece_index or 0),
             "piece_total": int(rec.piece_total or 0),
             "is_multi_piece": bool(rec.is_multi_piece),
@@ -734,6 +794,11 @@ class HistoryDB:
                         last_batch_id = excluded.last_batch_id,
                         last_attempt_id = excluded.last_attempt_id,
                         updated_at = excluded.updated_at
+                    WHERE pages.last_attempt_id='' OR
+                          (pages.last_attempt_id=excluded.last_attempt_id AND
+                           (pages.batch_state=excluded.batch_state OR
+                            (excluded.is_active=0 AND excluded.batch_state='confirmed'
+                            AND pages.batch_state IN ('submitted','confirmed'))))
                     """,
                     (
                         page_id,
@@ -786,6 +851,11 @@ class HistoryDB:
                         last_batch_id = excluded.last_batch_id,
                         last_attempt_id = excluded.last_attempt_id,
                         updated_at = excluded.updated_at
+                    WHERE pages.last_attempt_id='' OR
+                          (pages.last_attempt_id=excluded.last_attempt_id AND
+                           (pages.batch_state=excluded.batch_state OR
+                            (excluded.is_active=0 AND excluded.batch_state='confirmed'
+                            AND pages.batch_state IN ('submitted','confirmed'))))
                     """,
                     (
                         page_id,
@@ -858,6 +928,148 @@ class HistoryDB:
         with self._lock:
             row = self._conn.execute("SELECT * FROM pages WHERE page_id = ?", (page_id,)).fetchone()
             return dict(row) if row else None
+
+    @staticmethod
+    def _document_fields(row: sqlite3.Row) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        try:
+            fields = json.loads(row["parsed_snapshot_json"])
+            overrides = json.loads(row["manual_overrides_json"])
+            if not isinstance(fields, dict) or not isinstance(overrides, dict):
+                return None
+        except ValueError:
+            return None
+        if (fields.get("is_archived_reloaded") or overrides.get("is_archived_reloaded")
+                or overrides.get("print_status", fields.get("print_status", "待打印")) != "待打印"):
+            return None
+        return fields, overrides
+
+    @staticmethod
+    def _document_page(row: sqlite3.Row) -> tuple[DocumentPageVersion, dict[str, Any]] | None:
+        versions = HistoryDB._document_fields(row)
+        if versions is None or not row["source_path"] or len(row["file_hash"]) != 64 or int(row["page_index"]) <= 0:
+            return None
+        fields, overrides = versions
+        snapshot = DocumentPageVersion(row["page_id"], row["file_hash"], row["source_path"],
+                                       int(row["page_index"]), row["field_version"],
+                                       str(overrides.get("tracking_no", fields.get("tracking_no")) or ""))
+        return snapshot, overrides
+
+    _DOCUMENT_PENDING_SQL = """
+        SELECT p.* FROM pages p WHERE p.is_active = 1 AND p.batch_state = ?
+        AND NOT EXISTS (SELECT 1 FROM completed_tasks c WHERE c.page_id = p.page_id)
+        AND NOT EXISTS (SELECT 1 FROM dispatch_lock d WHERE d.page_id = p.page_id)
+        AND NOT EXISTS(SELECT 1 FROM print_attempts a WHERE a.attempt_id=p.last_attempt_id AND a.status='submitting')
+    """
+
+    def pending_document_page(self, pid: str) -> DocumentPageVersion | None:
+        """One inspector needs one version, even when the queue has thousands of pages."""
+        with self._lock:
+            row = self._conn.execute(self._DOCUMENT_PENDING_SQL + " AND p.page_id = ?",
+                                     (BATCH_STATE_PENDING, pid)).fetchone()
+            page = self._document_page(row) if row is not None else None
+            return page[0] if page else None
+
+    def pending_document_pages(self, page_ids: Sequence[str]) -> list[DocumentPageVersion]:
+        ids = dict.fromkeys(page_ids)
+        if not ids:
+            return []
+        with self._lock:
+            rows = self._conn.execute(self._DOCUMENT_PENDING_SQL, (BATCH_STATE_PENDING,)).fetchall()
+        found = {}
+        for row in rows:
+            if row["page_id"] in ids and (page := self._document_page(row)) is not None:
+                found[row["page_id"]] = page[0]
+        return [found[pid] for pid in ids if pid in found]
+
+    def document_page_matches(self, page: DocumentPageVersion) -> bool:
+        with self._lock:
+            row = self._conn.execute(self._DOCUMENT_PENDING_SQL + " AND p.page_id = ?",
+                                     (BATCH_STATE_PENDING, page.page_id)).fetchone()
+            return row is not None and (fields := self._document_page(row)) is not None and fields[0] == page
+
+    def apply_document_tracking(
+        self, page: DocumentPageVersion, observed_hash: str, value: str, *, conflict: bool,
+        cancelled: Callable[[], bool],
+    ) -> tuple[str, str]:
+        """Compare and merge only an eligible page. Return the committed field version."""
+        if observed_hash != page.file_hash or cancelled():
+            return "stale", ""
+        with self.batch_transaction() as conn:
+            row = conn.execute(self._DOCUMENT_PENDING_SQL + " AND p.page_id = ?",
+                               (BATCH_STATE_PENDING, page.page_id)).fetchone()
+            current = self._document_page(row) if row is not None else None
+            if current is None or current[0] != page or cancelled():
+                return "stale", ""
+            _, overrides = current
+            record = self._row_to_waybill_record(row)
+            if "tracking_no" in overrides or record.manual_verified:
+                return "manual", ""
+            before = json.loads(row["parsed_snapshot_json"])
+            if conflict:
+                record.add_review_reason(DOCUMENT_TRACKING_CONFLICT)
+            elif value and not page.tracking_no and is_valid_tracking_no(value) and value == value.strip():
+                from .reprocess import _recompute_duplicate_and_review
+
+                matching = conn.execute("""
+                    SELECT * FROM pages WHERE is_active = 1 AND page_id <> ? AND ? = coalesce(
+                        CASE WHEN json_valid(manual_overrides_json) THEN json_extract(manual_overrides_json, '$.tracking_no') END,
+                        CASE WHEN json_valid(parsed_snapshot_json) THEN json_extract(parsed_snapshot_json, '$.tracking_no') END
+                    )
+                """, (page.page_id, value)).fetchall()
+                record.tracking_no = value
+                _recompute_duplicate_and_review(record, history_db=self,
+                                                existing_records=[self._row_to_waybill_record(peer) for peer in matching],
+                                                preserve_selection=True)
+                if record.history_row_id <= 0:
+                    record.history_row_id = self.record_received(
+                        tracking_no=value, carrier=record.carrier, source_file=record.source_file,
+                        source_hash=page.file_hash, page_index=page.page_index, page_id=page.page_id,
+                    )
+            else:
+                return "unchanged", ""
+            if cancelled():
+                # Rolling back also discards a receipt added by this transaction.
+                raise InterruptedError
+            if record.needs_review:
+                record.selected = False
+            snapshot = self._record_to_snapshot(record)
+            for key in ("tracking_no", "review_reasons", "needs_review", "is_duplicate", "duplicate_count",
+                        "duplicate_info", "duplicate_kind", "history_row_id"):
+                before[key] = snapshot[key]
+            conn.execute("UPDATE pages SET parsed_snapshot_json=?, selected=?, updated_at=? WHERE page_id=?",
+                         (json.dumps(before, ensure_ascii=False), int(record.selected), _now_str(), page.page_id))
+            version = conn.execute("SELECT field_version FROM pages WHERE page_id=?", (page.page_id,)).fetchone()[0]
+        return "committed", version
+
+    def document_updated_record(self, page_id: str, field_version: str) -> WaybillRecord | None:
+        with self._lock:
+            row = self._conn.execute(self._DOCUMENT_PENDING_SQL + " AND p.page_id = ? AND p.field_version = ?",
+                                     (BATCH_STATE_PENDING, page_id, field_version)).fetchone()
+            return self._row_to_waybill_record(row) if row is not None else None
+
+    def reorder_document_pages(self, expected: Sequence[str], ordered: Sequence[str]) -> bool:
+        """Permute only the selected pending slots, transactionally checking the prior order."""
+        ids = set(expected)
+        if len(ids) != len(expected) or len(ordered) != len(expected) or ids != set(ordered):
+            return False
+        with self.batch_transaction() as conn:
+            rows = conn.execute(self._DOCUMENT_PENDING_SQL + " ORDER BY p.sort_order, p.page_index",
+                                (BATCH_STATE_PENDING,)).fetchall()
+            scope = [row for row in rows if row["page_id"] in ids and self._document_fields(row) is not None]
+            positions = [row["sort_order"] for row in scope]
+            if [row["page_id"] for row in scope] != list(expected) or len(set(positions)) != len(positions):
+                return False
+            conn.executemany("UPDATE pages SET sort_order=?, updated_at=? WHERE page_id=?",
+                             [(position, _now_str(), pid) for position, pid in zip(positions, ordered)])
+        return True
+
+    def sortable_document_page_ids(self, page_ids: Sequence[str]) -> set[str]:
+        ids = set(page_ids)
+        if not ids:
+            return set()
+        with self._lock:
+            rows = self._conn.execute(self._DOCUMENT_PENDING_SQL, (BATCH_STATE_PENDING,)).fetchall()
+        return {row["page_id"] for row in rows if row["page_id"] in ids and self._document_fields(row) is not None}
 
     def load_active_pages(self) -> list[WaybillRecord]:
         """重启后按 sort_order 恢复未完成工作台队列及人工核正覆盖值。"""
@@ -944,11 +1156,22 @@ class HistoryDB:
                 history_row_id=int(merged.get("history_row_id", 0) or 0),
                 items=items_list,
                 order_remark=str(order_remark_val or ""),
-                manual_verified=bool(merged.get("manual_verified", False)),
+                manual_verified=bool(merged.get("manual_verified") or {"items","product_info","sku"} & overrides.keys()),
+                product_issue=str(merged.get("product_issue") or ""),
+                product_source=str(merged.get("product_source") or ""),
+                shop_platform=str(merged.get("shop_platform") or ""),
+                shop_name=str(merged.get("shop_name") or ""),
+                parcel_ref=str(merged.get("parcel_ref") or ""),
+                label_location=str(merged.get("label_location") or ""),
+                label_wave=str(merged.get("label_wave") or ""),
                 piece_index=int(merged.get("piece_index", 0) or 0),
                 piece_total=int(merged.get("piece_total", 0) or 0),
                 is_multi_piece=bool(merged.get("is_multi_piece", False)),
             )
+            if rec.batch_state in ("submitting","submitted","confirmed","failed"):
+                from .print_receipts import status_text
+                rec.print_status = status_text(rec.batch_state, "补打" in rec.print_status)
+                rec.selected = False
             if rec.batch_state == BATCH_STATE_UNKNOWN:
                 apply_safety_review_policy(rec, preserve_manual_selection=False)
                 rec.print_status = "中断未知（需人工核对）"
@@ -1117,77 +1340,8 @@ class HistoryDB:
         batch_status: str | None = None,
         error_message: str = "",
     ) -> dict[str, Any]:
-        """更新批次下各页尝试状态及批次汇总状态。"""
-        now = _now_str()
-        with self.batch_transaction() as conn:
-            for item in attempt_updates:
-                aid = str(item.get("attempt_id") or "")
-                pid = str(item.get("page_id") or "")
-                st = str(item.get("status") or BATCH_STATE_SUBMITTED)
-                spool_job_id = str(item.get("spool_job_id") or "")
-                err = str(item.get("error_message") or "")
-                if aid:
-                    conn.execute(
-                        """
-                        UPDATE print_attempts
-                        SET status = ?, spool_job_id = ?, error_message = ?, updated_at = ?
-                        WHERE attempt_id = ?
-                        """,
-                        (st, spool_job_id, err, now, aid),
-                    )
-                elif pid:
-                    conn.execute(
-                        """
-                        UPDATE print_attempts
-                        SET status = ?, spool_job_id = ?, error_message = ?, updated_at = ?
-                        WHERE batch_id = ? AND page_id = ?
-                        """,
-                        (st, spool_job_id, err, now, batch_id, pid),
-                    )
-                if pid:
-                    conn.execute(
-                        """
-                        UPDATE pages
-                        SET batch_state = ?, last_batch_id = ?, updated_at = ?
-                        WHERE page_id = ?
-                        """,
-                        (st, batch_id, now, pid),
-                    )
-
-            rows = conn.execute(
-                "SELECT status FROM print_attempts WHERE batch_id = ?",
-                (batch_id,),
-            ).fetchall()
-            statuses = [str(r["status"]) for r in rows]
-            if batch_status is None:
-                if not statuses:
-                    computed = BATCH_STATE_FAILED
-                elif all(s == BATCH_STATE_CONFIRMED for s in statuses):
-                    computed = BATCH_STATE_CONFIRMED
-                elif all(s in (BATCH_STATE_SUBMITTED, BATCH_STATE_CONFIRMED) for s in statuses):
-                    computed = BATCH_STATE_SUBMITTED
-                elif all(s == BATCH_STATE_FAILED for s in statuses):
-                    computed = BATCH_STATE_FAILED
-                elif any(s == BATCH_STATE_UNKNOWN for s in statuses):
-                    computed = BATCH_STATE_UNKNOWN
-                else:
-                    computed = "partial_failed"
-            else:
-                computed = batch_status
-
-            conn.execute(
-                """
-                UPDATE print_batches
-                SET status = ?, error_message = ?, updated_at = ?
-                WHERE batch_id = ?
-                """,
-                (computed, error_message or "", now, batch_id),
-            )
-            batch_row = conn.execute(
-                "SELECT * FROM print_batches WHERE batch_id = ?",
-                (batch_id,),
-            ).fetchone()
-            return dict(batch_row) if batch_row else {"batch_id": batch_id, "status": computed}
+        from .print_receipts import update
+        return update(self,batch_id,attempt_updates,_now_str(),error_message)
 
     def get_print_batch(self, batch_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1247,236 +1401,20 @@ class HistoryDB:
                 ).fetchall()
             return [dict(r) for r in rows]
 
-    def recover_interrupted_batches(self) -> list[dict[str, Any]]:
-        """启动恢复：扫描所有停留在 submitting 的批次/尝试/页面，统一转为 unknown 并取消默认勾选。
+    def unresolved(self):
+        with self._lock:
+            return [dict(batch,status="unknown") for row in self._conn.execute(
+                "SELECT DISTINCT batch_id FROM print_attempts WHERE status='unknown'")
+                if (batch:=self.get_print_batch(row[0]))]
 
-        绝不自动重打，返回所有待人工核对的批次列表。
-        """
-        now = _now_str()
-        recovered_ids: list[str] = []
-        with self.batch_transaction() as conn:
-            submitting_batches = conn.execute(
-                "SELECT batch_id FROM print_batches WHERE status = 'submitting' ORDER BY created_at ASC"
-            ).fetchall()
-            for b_row in submitting_batches:
-                bid = str(b_row["batch_id"])
-                recovered_ids.append(bid)
-                conn.execute(
-                    """
-                    UPDATE print_batches
-                    SET status = 'unknown',
-                        error_message = CASE WHEN error_message = '' THEN '进程异常中断，出纸结果未知，需人工核对' ELSE error_message END,
-                        updated_at = ?
-                    WHERE batch_id = ?
-                    """,
-                    (now, bid),
-                )
-                att_rows = conn.execute(
-                    "SELECT attempt_id, page_id FROM print_attempts WHERE batch_id = ? AND status = 'submitting'",
-                    (bid,),
-                ).fetchall()
-                conn.execute(
-                    """
-                    UPDATE print_attempts
-                    SET status = 'unknown',
-                        error_message = CASE WHEN error_message = '' THEN '进程中断状态未知' ELSE error_message END,
-                        updated_at = ?
-                    WHERE batch_id = ? AND status = 'submitting'
-                    """,
-                    (now, bid),
-                )
-                for a_row in att_rows:
-                    pid = str(a_row["page_id"])
-                    p_row = conn.execute(
-                        "SELECT parsed_snapshot_json FROM pages WHERE page_id = ?",
-                        (pid,),
-                    ).fetchone()
-                    if p_row is not None:
-                        try:
-                            snap = json.loads(p_row["parsed_snapshot_json"] or "{}")
-                        except ValueError:
-                            snap = {}
-                        reasons = list(snap.get("review_reasons") or [])
-                        if "上次打印中断状态未知" not in reasons:
-                            reasons.append("上次打印中断状态未知")
-                        snap["review_reasons"] = reasons
-                        snap["needs_review"] = True
-                        snap["print_status"] = "中断未知（需人工核对）"
-                        conn.execute(
-                            """
-                            UPDATE pages
-                            SET batch_state = 'unknown',
-                                selected = 0,
-                                last_batch_id = ?,
-                                last_attempt_id = ?,
-                                parsed_snapshot_json = ?,
-                                updated_at = ?
-                            WHERE page_id = ?
-                            """,
-                            (bid, str(a_row["attempt_id"]), json.dumps(snap, ensure_ascii=False), now, pid),
-                        )
+    def recover_interrupted_batches(self):
+        from .print_receipts import recover
+        return recover(self,_now_str())
 
-        return [b for bid in recovered_ids if (b := self.get_print_batch(bid)) is not None]
+    def reconcile_batch(self, batch_id, resolution, *, attempt_ids=None):
+        from .print_receipts import reconcile
+        return reconcile(self,batch_id,resolution,attempt_ids,_now_str())
 
-    def reconcile_batch(
-        self,
-        batch_id: str,
-        resolution: str,
-        *,
-        attempt_ids: Sequence[str] | None = None,
-    ) -> dict[str, Any]:
-        """按 batch_id（或指定 attempt_ids）人工核对中断未知批次。
-
-        resolution:
-        - "confirmed": 人工确认已出纸 -> 置 attempts/pages 为 confirmed，补记 waybill_history print_count + 1
-        - "not_printed": 人工确认未出纸 -> 置 attempts 为 failed，pages 恢复为 pending（selected=0，由操作员手动重勾），绝不自动重打
-        """
-        res_norm = (resolution or "").strip().lower()
-        if res_norm not in ("confirmed", "not_printed"):
-            raise ValueError(f"不支持的对账结论: {resolution}（仅支持 confirmed / not_printed）")
-
-        batch = self.get_print_batch(batch_id)
-        if batch is None:
-            raise KeyError(f"未找到打印批次: {batch_id}")
-
-        target_att_set = set(attempt_ids) if attempt_ids is not None else None
-        now = _now_str()
-        printer_name = str(batch.get("printer_name") or "")
-        reconciled_pages: list[str] = []
-        confirmed_file_hashes: list[str] = []
-
-        with self.batch_transaction() as conn:
-            for att in batch["attempts"]:
-                aid = str(att["attempt_id"])
-                pid = str(att["page_id"])
-                if target_att_set is not None and aid not in target_att_set:
-                    continue
-
-                reconciled_pages.append(pid)
-                p_row = conn.execute("SELECT * FROM pages WHERE page_id = ?", (pid,)).fetchone()
-                snap: dict[str, Any] = {}
-                if p_row is not None:
-                    try:
-                        snap = json.loads(p_row["parsed_snapshot_json"] or "{}")
-                    except ValueError:
-                        snap = {}
-                reasons = [r for r in (snap.get("review_reasons") or []) if r != "上次打印中断状态未知"]
-
-                if res_norm == "confirmed":
-                    prev_att_status = str(att.get("status") or "").strip().lower()
-                    conn.execute(
-                        "UPDATE print_attempts SET status = 'confirmed', error_message = '', updated_at = ? WHERE attempt_id = ?",
-                        (now, aid),
-                    )
-                    snap["review_reasons"] = reasons
-                    snap["needs_review"] = bool(reasons)
-                    snap["print_status"] = "已确认出纸"
-                    if p_row is not None:
-                        conn.execute(
-                            """
-                            UPDATE pages
-                            SET batch_state = 'confirmed',
-                                selected = 0,
-                                parsed_snapshot_json = ?,
-                                updated_at = ?
-                            WHERE page_id = ?
-                            """,
-                            (json.dumps(snap, ensure_ascii=False), now, pid),
-                        )
-                        fhash = str(p_row["file_hash"] or "")
-                        if fhash:
-                            confirmed_file_hashes.append(fhash)
-                        # 仅当此前尝试尚未计入提交次数（如崩溃中断 unknown/submitting/failed）时补记 print_count，
-                        # 防止正常 submitted -> confirmed 对账造成 print_count 双重累加
-                        if prev_att_status not in (BATCH_STATE_SUBMITTED, BATCH_STATE_CONFIRMED):
-                            tn = str(snap.get("tracking_no") or "").strip()
-                            if is_valid_tracking_no(tn):
-                                self._increment_history_print_count_in_tx(
-                                    conn,
-                                    tracking_no=tn,
-                                    carrier=str(snap.get("carrier") or ""),
-                                    source_file=str(p_row["source_file"] or ""),
-                                    source_hash=fhash,
-                                    page_index=int(p_row["page_index"] or 0),
-                                    page_id=pid,
-                                    history_row_id=int(snap.get("history_row_id") or 0),
-                                    received_at=str(snap.get("received_at") or now),
-                                    printed_at=now,
-                                    printer_name=printer_name,
-                                )
-                else:
-                    # not_printed: 允许人工重新勾选重打，但保持 selected=0 绝不自动重打
-                    conn.execute(
-                        """
-                        UPDATE print_attempts
-                        SET status = 'failed', error_message = '人工核对确认未出纸', updated_at = ?
-                        WHERE attempt_id = ?
-                        """,
-                        (now, aid),
-                    )
-                    snap["review_reasons"] = reasons
-                    snap["needs_review"] = bool(reasons)
-                    snap["print_status"] = "待打印（已核对未出纸）"
-                    if p_row is not None:
-                        conn.execute(
-                            """
-                            UPDATE pages
-                            SET batch_state = 'pending',
-                                selected = 0,
-                                parsed_snapshot_json = ?,
-                                updated_at = ?
-                            WHERE page_id = ?
-                            """,
-                            (json.dumps(snap, ensure_ascii=False), now, pid),
-                        )
-
-            if confirmed_file_hashes:
-                self.mark_source_files_printed(confirmed_file_hashes)
-
-            # 重新汇总批次状态
-            att_statuses = [
-                str(r["status"])
-                for r in conn.execute(
-                    "SELECT status FROM print_attempts WHERE batch_id = ?",
-                    (batch_id,),
-                ).fetchall()
-            ]
-            if all(s == BATCH_STATE_CONFIRMED for s in att_statuses):
-                new_batch_status = BATCH_STATE_CONFIRMED
-            elif all(s == BATCH_STATE_FAILED for s in att_statuses):
-                new_batch_status = BATCH_STATE_FAILED
-            elif any(s == BATCH_STATE_UNKNOWN for s in att_statuses):
-                new_batch_status = BATCH_STATE_UNKNOWN
-            else:
-                new_batch_status = "partial_failed"
-
-            conn.execute(
-                "UPDATE print_batches SET status = ?, updated_at = ? WHERE batch_id = ?",
-                (new_batch_status, now, batch_id),
-            )
-            self.add_operation_log(
-                "print_reconcile",
-                item_count=len(reconciled_pages),
-                batch_id=batch_id,
-                printer_name=printer_name,
-                status=new_batch_status,
-                summary=(
-                    f"批次人工对账：已确认出纸（{len(reconciled_pages)} 单 · 打印机：{printer_name}）"
-                    if res_norm == "confirmed"
-                    else f"批次人工对账：确认未出纸，已恢复待打队列（{len(reconciled_pages)} 单 · 打印机：{printer_name}）"
-                ),
-                meta={"resolution": res_norm, "reconciled_count": len(reconciled_pages)},
-                created_at=now,
-            )
-
-        updated = self.get_print_batch(batch_id) or {}
-        updated["resolution"] = res_norm
-        updated["reconciled_page_ids"] = reconciled_pages
-        return updated
-
-    # ------------------------------------------------------------------
-    # 运单号历史查询与写入（严格仅用经校验的真实 tracking_no）
-    # ------------------------------------------------------------------
     def _increment_history_print_count_in_tx(
         self,
         conn: sqlite3.Connection,
@@ -1934,10 +1872,14 @@ class HistoryDB:
             FROM operation_logs ol
             LEFT JOIN print_batches pb ON ol.batch_id <> '' AND pb.batch_id = ol.batch_id
             {where_sql}
-            ORDER BY ol.created_at DESC, ol.id DESC
+            ORDER BY CASE WHEN EXISTS(SELECT 1 FROM print_attempts a WHERE a.batch_id=ol.batch_id
+                     AND a.status='unknown') THEN 0 ELSE 1 END, ol.created_at DESC, ol.id DESC
             LIMIT ?
         """
-        params.append(max(1, int(limit or 400)))
+        with self._lock:
+            extra = self._conn.execute("""SELECT count(*) FROM operation_logs o WHERE EXISTS(
+                SELECT 1 FROM print_attempts a WHERE a.batch_id=o.batch_id AND a.status='unknown')""").fetchone()[0]
+        params.append(max(1, int(limit or 400))+extra)
 
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -1995,7 +1937,8 @@ class HistoryDB:
 
         with self.batch_transaction() as conn:
             row = conn.execute("SELECT * FROM print_batches WHERE batch_id = ?", (bid,)).fetchone()
-            if row is None:
+            if (row is None or row["verify_status"] or row["status"] in ("confirmed","reverted","submitting")
+                    or (row["status"]!="submitted" and vstat in ("verified","verified_by_submit"))):
                 return None
             jids_json = (
                 json.dumps([int(x) for x in spool_job_ids if int(x) > 0], ensure_ascii=False)
@@ -2010,6 +1953,8 @@ class HistoryDB:
                 """,
                 (vstat, vdetail, jids_json, now, bid),
             )
+            from .print_receipts import ledger
+            ledger(self,conn,bid)
             if log_event:
                 is_err = vstat in ("verify_failed", "printer_fault", "spooler_error", "job_cancelled", "render_failed", "failed")
                 et = "print_error" if is_err else "print_verify"
@@ -2042,18 +1987,19 @@ class HistoryDB:
                     """
                     SELECT batch_id FROM print_batches
                     WHERE status NOT IN ('reverted')
-                    ORDER BY created_at DESC LIMIT 1
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1
                     """
                 ).fetchone()
             else:
                 row = self._conn.execute(
-                    "SELECT batch_id FROM print_batches ORDER BY created_at DESC LIMIT 1"
+                    "SELECT batch_id FROM print_batches ORDER BY created_at DESC, rowid DESC LIMIT 1"
                 ).fetchone()
         if row is None:
             return None
         return self.get_print_batch(str(row["batch_id"]))
 
-    def _row_to_waybill_record(self, row: sqlite3.Row, seq: int = 1) -> WaybillRecord:
+    @staticmethod
+    def _row_to_waybill_record(row: sqlite3.Row, seq: int = 1) -> WaybillRecord:
         snap: dict[str, Any] = {}
         overrides: dict[str, Any] = {}
         try:
@@ -2128,7 +2074,14 @@ class HistoryDB:
             history_row_id=int(merged.get("history_row_id", 0) or 0),
             items=items_list,
             order_remark=str(order_remark_val or ""),
-            manual_verified=bool(merged.get("manual_verified", False)),
+            manual_verified=bool(merged.get("manual_verified") or {"items","product_info","sku"} & overrides.keys()),
+            product_issue=str(merged.get("product_issue") or ""),
+            product_source=str(merged.get("product_source") or ""),
+            shop_platform=str(merged.get("shop_platform") or ""),
+            shop_name=str(merged.get("shop_name") or ""),
+            parcel_ref=str(merged.get("parcel_ref") or ""),
+            label_wave=str(merged.get("label_wave") or ""),
+            label_location=str(merged.get("label_location") or ""),
             piece_index=int(merged.get("piece_index", 0) or 0),
             piece_total=int(merged.get("piece_total", 0) or 0),
             is_multi_piece=bool(merged.get("is_multi_piece", False)),
@@ -2180,6 +2133,19 @@ class HistoryDB:
             for idx, rec in enumerate(recs, start=1):
                 pid = ensure_record_page_id(rec)
                 eff_bid = bid or str(rec.last_batch_id or "")
+                if eff_bid and conn.execute("SELECT 1 FROM print_batches WHERE batch_id=?", (eff_bid,)).fetchone():
+                    page = conn.execute(
+                        """SELECT p.* FROM print_attempts a JOIN pages p ON p.last_attempt_id=a.attempt_id
+                           JOIN print_batches b ON b.batch_id=a.batch_id
+                           WHERE a.batch_id=? AND p.page_id=? AND a.page_id=p.page_id
+                             AND (a.status='confirmed' OR (a.status='submitted' AND b.verify_status IN
+                             ('verified','verified_by_submit','archived')))""", (eff_bid, pid)
+                    ).fetchone()
+                    if page is None or (rec.last_attempt_id and rec.last_attempt_id != page["last_attempt_id"]):
+                        raise ValueError("本页未核验或已有新任务，不能归档")
+                    # 旧界面可能保留提交前的行。只使用同一事务核实过的页，避免已归档仍可选。
+                    if not rec.last_attempt_id:
+                        rec = self._row_to_waybill_record(page)
                 eff_printer = pname
                 if not eff_printer and eff_bid:
                     brow = conn.execute(
@@ -2198,8 +2164,8 @@ class HistoryDB:
                 tn = (rec.tracking_no or "").strip()
                 if tn and is_valid_tracking_no(tn):
                     hrow = conn.execute(
-                        "SELECT COALESCE(SUM(print_count), 0) AS total_p FROM waybill_history WHERE page_id = ? OR (tracking_no = ? AND source_hash = ?)",
-                        (pid, tn, rec.file_sha256 or rec.source_hash or ""),
+                        "SELECT COALESCE(SUM(print_count), 0) AS total_p FROM waybill_history WHERE page_id = ? OR ((page_id IS NULL OR page_id = '') AND tracking_no = ? AND source_hash = ? AND page_index = ?)",
+                        (pid, tn, rec.file_sha256 or rec.source_hash or "", int(rec.page_index or 0)),
                     ).fetchone()
                     if hrow is not None and int(hrow["total_p"] or 0) > 0:
                         print_cnt = int(hrow["total_p"])
@@ -2309,6 +2275,8 @@ class HistoryDB:
                 rec.print_status = "已打印"
                 rec.selected = False
                 self.upsert_page(rec, sort_order=orig_sort, is_active=False)
+                if conn.execute("SELECT 1 FROM pages WHERE page_id=? AND is_active=1", (pid,)).fetchone():
+                    raise ValueError("当前任务已变化，未归档。请刷新工作台")
 
                 saved = conn.execute("SELECT * FROM completed_tasks WHERE page_id = ?", (pid,)).fetchone()
                 if saved is not None:
@@ -2459,6 +2427,10 @@ class HistoryDB:
                     """,
                     (bid,),
                 ).fetchall()
+            actual = {row["page_id"]: row["seq_in_batch"] for row in self._conn.execute(
+                "SELECT page_id,seq_in_batch FROM print_attempts WHERE batch_id=?", (bid,))}
+            if actual:
+                rows.sort(key=lambda row: actual.get(row["page_id"],float("inf")))
         out: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
@@ -2655,7 +2627,7 @@ class HistoryDB:
         return rec
 
     def restore_completed_tasks_to_workbench(self, task_ids: Sequence[int]) -> list[WaybillRecord]:
-        """将选中的已完成面单移回待打工作台（is_active=1，删除 completed_tasks 行）。"""
+        """已完成面单移回工作台后仍为已打，须显式授权重复。"""
         tasks = self.get_completed_tasks_by_ids(task_ids)
         if not tasks:
             return []
@@ -2667,11 +2639,15 @@ class HistoryDB:
                 p_row = conn.execute("SELECT * FROM pages WHERE page_id = ?", (pid,)).fetchone()
                 if p_row is not None:
                     rec = self._row_to_waybill_record(p_row, seq=idx)
-                    rec.batch_state = BATCH_STATE_PENDING
-                    rec.print_status = "待打印"
-                    rec.selected = True
+                    if rec.batch_state in ("submitting","unknown"):
+                        continue
+                    rec.selected = False
                 else:
                     rec = self.completed_task_to_waybill_record(task, seq=idx)
+                rec.is_duplicate = True
+                rec.print_status = "已打印，请授权补打"
+                rec.batch_state = "confirmed"
+                rec.selected = False
                 orig_sort = float(task.get("orig_sort_order") or idx)
                 self.upsert_page(rec, sort_order=orig_sort, is_active=True)
                 conn.execute("DELETE FROM completed_tasks WHERE id = ?", (int(task["id"]),))
@@ -2693,239 +2669,32 @@ class HistoryDB:
         printer_name: str = "",
         batch_id: str = "",
     ) -> int:
-        """打印台账右键重打成功后，累加已完成面单的打印次数并刷新最近打印机与批次号。"""
+        """重打只累加打印次数。批次号与归档时间始终属于原批。"""
         clean_ids = [int(i) for i in task_ids if int(i) > 0]
         if not clean_ids:
             return 0
-        placeholders = ",".join("?" for _ in clean_ids)
-        now = _now_str()
+        updates = 0
         with self.batch_transaction() as conn:
-            cur = conn.execute(
-                f"""
-                UPDATE completed_tasks
-                SET print_count = print_count + 1,
-                    printer_name = CASE WHEN ? <> '' THEN ? ELSE printer_name END,
-                    batch_id = CASE WHEN ? <> '' THEN ? ELSE batch_id END,
-                    completed_at = ?
-                WHERE id IN ({placeholders})
-                """,
-                [printer_name, printer_name, batch_id, batch_id, now, *clean_ids],
-            )
-            return int(cur.rowcount or 0)
+            for ident in set(clean_ids):
+                if batch_id and not conn.execute(
+                    "INSERT OR IGNORE INTO completed_reprint SELECT ?,id FROM completed_tasks WHERE id=?",
+                    (batch_id,ident),
+                ).rowcount:
+                    continue
+                updates += conn.execute(
+                    "UPDATE completed_tasks SET print_count=print_count+1, "
+                    "printer_name=CASE WHEN ?<>'' THEN ? ELSE printer_name END WHERE id=?",
+                    (printer_name,printer_name,ident),
+                ).rowcount
+        return updates
 
     # ------------------------------------------------------------------
     # 任务四：「这次打印不算」错打批次完整无损回退
     # ------------------------------------------------------------------
-    def revert_print_batch(
-        self,
-        batch_id: str,
-        *,
-        cancelled_spool_jobs: Sequence[int] = (),
-    ) -> dict[str, Any]:
-        """「这次打印不算」：无损回退该批次全部面单至打印前状态、拉回工作台、回滚 print_count 与查重标记。"""
-        bid = (batch_id or "").strip()
-        batch = self.get_print_batch(bid)
-        if batch is None:
-            raise KeyError(f"未找到打印批次: {bid}")
+    def revert_print_batch(self, batch_id, *, cancelled_spool_jobs=()):
+        from .print_receipts import revert
+        return revert(self,batch_id,cancelled_spool_jobs,_now_str())
 
-        if str(batch.get("status") or "") == BATCH_STATE_REVERTED:
-            return {
-                "batch_id": bid,
-                "already_reverted": True,
-                "reverted_count": 0,
-                "restored_from_completed_count": 0,
-                "restored_records": [],
-                "cancelled_spool_jobs": list(cancelled_spool_jobs),
-            }
-
-        now = _now_str()
-        locked_ids = [str(x) for x in (batch.get("locked_page_ids") or []) if x]
-        printer_name = str(batch.get("printer_name") or "")
-        try:
-            pre_snapshot: dict[str, Any] = json.loads(str(batch.get("pre_print_snapshot_json") or "{}"))
-        except ValueError:
-            pre_snapshot = {}
-
-        restored_records: list[WaybillRecord] = []
-        restored_from_completed = 0
-        touched_file_hashes: dict[str, str] = {}
-
-        with self.batch_transaction() as conn:
-            for seq_idx, pid in enumerate(locked_ids, start=1):
-                snap_before = pre_snapshot.get(pid) if isinstance(pre_snapshot, dict) else None
-                if not isinstance(snap_before, dict):
-                    snap_before = {}
-
-                prev_batch_state = str(snap_before.get("batch_state") or BATCH_STATE_PENDING)
-                if prev_batch_state in (BATCH_STATE_SUBMITTED, BATCH_STATE_CONFIRMED, "submitting", "printed"):
-                    prev_batch_state = BATCH_STATE_PENDING
-                prev_print_status = str(snap_before.get("print_status") or "待打印")
-                if prev_print_status in ("已提交", "已打印", "已确认出纸", "已提交(补打)", "已打印(补打)"):
-                    prev_print_status = "待打印"
-                prev_selected = int(snap_before.get("selected", 1))
-                prev_sort_order = float(snap_before.get("sort_order", seq_idx))
-
-                # 1. 若该页已归档到 completed_tasks，自动拉回待打工作台并从 completed_tasks 删除
-                ct_row = conn.execute("SELECT * FROM completed_tasks WHERE page_id = ?", (pid,)).fetchone()
-                if ct_row is not None:
-                    restored_from_completed += 1
-                    conn.execute("DELETE FROM completed_tasks WHERE page_id = ?", (pid,))
-
-                # 2. 恢复 pages 行（is_active=1、打印前状态、打印前顺序、打印前勾选态）
-                p_row = conn.execute("SELECT * FROM pages WHERE page_id = ?", (pid,)).fetchone()
-                tracking_no = str(snap_before.get("tracking_no") or "").strip()
-                history_row_id = int(snap_before.get("history_row_id") or 0)
-                fhash = str(snap_before.get("file_hash") or "").strip()
-
-                if p_row is not None:
-                    rec = self._row_to_waybill_record(p_row, seq=seq_idx)
-                    tracking_no = tracking_no or (rec.tracking_no or "").strip()
-                    history_row_id = history_row_id or int(rec.history_row_id or 0)
-                    fhash = fhash or str(rec.file_sha256 or rec.source_hash or "")
-                    rec.batch_state = prev_batch_state
-                    rec.print_status = prev_print_status
-                    rec.selected = bool(prev_selected)
-                    rec.last_batch_id = ""
-                    rec.last_attempt_id = ""
-                    self.upsert_page(rec, sort_order=prev_sort_order, is_active=True)
-                    restored_records.append(rec)
-                elif ct_row is not None:
-                    rec = self.completed_task_to_waybill_record(dict(ct_row), seq=seq_idx)
-                    tracking_no = tracking_no or (rec.tracking_no or "").strip()
-                    fhash = fhash or str(rec.file_sha256 or rec.source_hash or "")
-                    rec.batch_state = prev_batch_state
-                    rec.print_status = prev_print_status
-                    rec.selected = bool(prev_selected)
-                    rec.last_batch_id = ""
-                    rec.last_attempt_id = ""
-                    self.upsert_page(rec, sort_order=prev_sort_order, is_active=True)
-                    restored_records.append(rec)
-
-                if fhash:
-                    touched_file_hashes[fhash] = str(snap_before.get("source_status") or SOURCE_STATUS_ACTIVE)
-
-                # 3. 回滚 waybill_history 本次打印累加的 print_count（最低 0），若归 0 撤销已打印标记以防查重误拦
-                if tracking_no and is_valid_tracking_no(tracking_no):
-                    target_wh = None
-                    if history_row_id > 0:
-                        target_wh = conn.execute(
-                            "SELECT id, print_count FROM waybill_history WHERE id = ? AND tracking_no = ?",
-                            (history_row_id, tracking_no),
-                        ).fetchone()
-                    if target_wh is None:
-                        target_wh = conn.execute(
-                            """
-                            SELECT id, print_count FROM waybill_history
-                            WHERE page_id = ? AND tracking_no = ? AND print_count > 0
-                            ORDER BY id DESC LIMIT 1
-                            """,
-                            (pid, tracking_no),
-                        ).fetchone()
-                    if target_wh is None:
-                        target_wh = conn.execute(
-                            """
-                            SELECT id, print_count FROM waybill_history
-                            WHERE tracking_no = ? AND print_count > 0
-                            ORDER BY id DESC LIMIT 1
-                            """,
-                            (tracking_no,),
-                        ).fetchone()
-                    if target_wh is not None:
-                        new_cnt = max(0, int(target_wh["print_count"] or 0) - 1)
-                        if new_cnt == 0:
-                            conn.execute(
-                                """
-                                UPDATE waybill_history
-                                SET print_count = 0, printed_at = '', printer_name = ''
-                                WHERE id = ?
-                                """,
-                                (int(target_wh["id"]),),
-                            )
-                        else:
-                            conn.execute(
-                                "UPDATE waybill_history SET print_count = ? WHERE id = ?",
-                                (new_cnt, int(target_wh["id"])),
-                            )
-
-            # 4. 恢复原件 source_files 状态（若无其他未回退已打印页引用该原件，则从 printed 恢复回 active）
-            for fhash, prev_sf_st in touched_file_hashes.items():
-                still_printed = conn.execute(
-                    """
-                    SELECT COUNT(*) AS cnt FROM pages
-                    WHERE file_hash = ? AND batch_state IN ('submitted', 'confirmed', 'printed')
-                    """,
-                    (fhash,),
-                ).fetchone()
-                still_ct = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM completed_tasks WHERE file_hash = ?",
-                    (fhash,),
-                ).fetchone()
-                if (still_printed["cnt"] if still_printed else 0) == 0 and (still_ct["cnt"] if still_ct else 0) == 0:
-                    target_sf = prev_sf_st if prev_sf_st in (SOURCE_STATUS_ACTIVE, SOURCE_STATUS_CLEARED) else SOURCE_STATUS_ACTIVE
-                    conn.execute(
-                        "UPDATE source_files SET status = ? WHERE file_hash = ?",
-                        (target_sf, fhash),
-                    )
-
-            # 5. 标记批次与逐页尝试为 reverted
-            conn.execute(
-                """
-                UPDATE print_batches
-                SET status = ?, verify_status = 'reverted',
-                    verify_detail = '已回退：这次打印不算',
-                    error_message = '已回退：这次打印不算',
-                    updated_at = ?
-                WHERE batch_id = ?
-                """,
-                (BATCH_STATE_REVERTED, now, bid),
-            )
-            conn.execute(
-                """
-                UPDATE print_attempts
-                SET status = ?, error_message = '已回退：这次打印不算', updated_at = ?
-                WHERE batch_id = ?
-                """,
-                (BATCH_STATE_REVERTED, now, bid),
-            )
-
-            # 6. 写入操作日志
-            cancel_note = (
-                f"；已取消队列残留作业 {','.join(f'#{j}' for j in cancelled_spool_jobs)}"
-                if cancelled_spool_jobs
-                else ""
-            )
-            archive_note = (
-                f"（含从完成任务迁回 {restored_from_completed} 张）"
-                if restored_from_completed > 0
-                else ""
-            )
-            self.add_operation_log(
-                "print_revert",
-                item_count=len(restored_records),
-                batch_id=bid,
-                printer_name=printer_name,
-                status=BATCH_STATE_REVERTED,
-                summary=f"错打回退（这次打印不算）：已无损还原 {len(restored_records)} 张面单至打印前状态并撤销查重标记{archive_note}{cancel_note}",
-                meta={
-                    "reverted_count": len(restored_records),
-                    "restored_from_completed": restored_from_completed,
-                    "cancelled_spool_jobs": list(cancelled_spool_jobs),
-                },
-                created_at=now,
-            )
-
-        return {
-            "batch_id": bid,
-            "already_reverted": False,
-            "reverted_count": len(restored_records),
-            "restored_from_completed_count": restored_from_completed,
-            "restored_records": restored_records,
-            "cancelled_spool_jobs": list(cancelled_spool_jobs),
-        }
-
-    # ------------------------------------------------------------------
-    # 任务四：按保留天数清理超期「已完成任务（打印台账）」面单信息与不再引用的原件
-    # ------------------------------------------------------------------
     def cleanup_completed_tasks_and_originals(
         self,
         inbox_dir: str | Path,
@@ -3115,6 +2884,9 @@ class HistoryDB:
 
         with self._lock:
             completed_cnt = int(self._conn.execute("SELECT COUNT(*) FROM completed_tasks").fetchone()[0] or 0)
+            if self._conn.execute("""SELECT 1 FROM print_attempts a JOIN print_batches b USING(batch_id)
+                     WHERE a.status IN ('submitting','unknown') OR (a.status='submitted' AND b.verify_status='')""").fetchone():
+                raise ValueError("尚有提交中或未核实的面单，不能清空历史")
             batch_cnt = int(self._conn.execute("SELECT COUNT(*) FROM print_batches").fetchone()[0] or 0)
             attempt_cnt = int(self._conn.execute("SELECT COUNT(*) FROM print_attempts").fetchone()[0] or 0)
             oplog_cnt = int(self._conn.execute("SELECT COUNT(*) FROM operation_logs").fetchone()[0] or 0)
@@ -3231,6 +3003,9 @@ class HistoryDB:
         # 事务清空全部历史表（严格保留 pages.is_active = 1 及对应 source_files）
         with self.batch_transaction() as conn:
             conn.execute("DELETE FROM completed_tasks")
+            for table in ("print_manifest","run_source","print_evidence","completed_reprint","book_stamp","book_event","desk_trial","goods_note"):
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                    conn.execute("DELETE FROM "+table)
             conn.execute("DELETE FROM print_attempts")
             conn.execute("DELETE FROM print_batches")
             conn.execute("DELETE FROM operation_logs")

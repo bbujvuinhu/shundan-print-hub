@@ -32,12 +32,12 @@ def _base_dir_digest(app_base_dir: str | Path) -> str:
 
 def make_instance_mutex_name(app_base_dir: str | Path) -> str:
     """根据规范化后的应用根目录生成 Local\\ 命名互斥量名称。"""
-    return f"Local\\ShunDanAggregator_{_base_dir_digest(app_base_dir)}"
+    return f"Local\\ShunDanIndependent061_{_base_dir_digest(app_base_dir)}"
 
 
 def make_instance_pipe_name(app_base_dir: str | Path) -> str:
     """根据规范化后的应用根目录生成 Windows 命名管道名称（供二次双击唤醒主窗）。"""
-    return rf"\\.\pipe\ShunDanAggregator_IPC_{_base_dir_digest(app_base_dir)}"
+    return rf"\\.\pipe\ShunDanIndependent061_IPC_{_base_dir_digest(app_base_dir)}"
 
 
 def _get_kernel32():
