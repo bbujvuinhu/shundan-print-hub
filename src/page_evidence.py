@@ -103,6 +103,7 @@ class Sheet:
     shape:str=""
     duplicate:str=""
     merchant:str=""
+    separate_detail:bool=False
 
     def add(self,s,rect,confidence,source,role=None):
         s=" ".join(str(s).split())
@@ -119,6 +120,26 @@ class Sheet:
         else:
             s=clean(s)
         self.words.append(Word(role,s,box,confidence,source))
+
+    def sized(self,rows,rec,source):
+        from .size_lines import block
+        # Parse before privacy redaction, store only checked product fields, never source lines.
+        found=block([r[0] for r in rows],(rec.recipient,rec.address,rec.privacy_phone,rec.tracking_no))
+        if found is None:return
+        selected=rows[found.start:found.stop]
+        if (getattr(self,"size_block",None) is not None or not selected
+                or any(not .95<=score<=1 for _,top,score in selected)
+                or any(b[1]-a[1]>110 for a,b in zip(selected,selected[1:]))):
+            self.note="商品行位置、来源或置信度待核"
+            self.size_block=found
+            self.size_top=round(selected[0][1]) if selected else 0
+            self.size_source=source
+            self.crop=b""
+            return
+        self.size_block=found
+        self.size_source=source
+        self.size_top=round(selected[0][1])
+        self.crop=b""
 
     def goods(self):
         return [w for w in self.words if w.role=="商品/数量" and w.score>=.75]
@@ -150,6 +171,10 @@ class Sheet:
         if not result.ok:
             self.note="本机 OCR 未能读取本区"
             return
+        if source=="CPU" and not symbols:
+            from .image_xps import confirm_size_strip
+            result,extra=confirm_size_strip(im,result)
+            self.calls+=extra
         # OCR often separates a name, qualifier and count. Only join co-linear fragments.
         boxes=[]
         for word in sorted(result.items,key=lambda b:(round((b.y+b.height/2)/16),b.x)):
@@ -173,6 +198,9 @@ class Sheet:
                 if b.score>=.96 and GOODS.search(b.text) and not PRIVATE.search(b.text) and not AD.search(b.text):
                     self.add(b.text,rect(im.width-b.x-b.width,im.height-b.y-b.height,b.width,b.height),b.score,"本机旋转 OCR")
                     return
+        from .mdparse import has_detail_notice
+        self.separate_detail |= has_detail_notice(b.text if b.score >= .90 else "?" for b in boxes)
+        self.sized([(b.text,rect(b.x,b.y,b.width,b.height)[1],b.score) for b in boxes],rec,source)
         pair=None if symbols else caption_pair(boxes,source,y,h)
         for b in ([pair] if pair else boxes):
             self.add(b.text,rect(b.x,b.y,b.width,b.height),round(b.score,3),source)
@@ -187,7 +215,7 @@ class Sheet:
                     and not (AD.search(value) or PRIVATE.search(value) or sensitive.search(value))
                     and not re.search("店|商|客服|公司|厂|货|收件|收货|专营|批发|品牌|印章|实业|中心",value)):
                 self._local_clue=(value,self.words[-1].box)
-        safe=private_crop(im,boxes,known=known)
+        safe=None if getattr(self,"size_block",None) else private_crop(im,boxes,known=known)
         if safe and not self.crop:
             self.crop,self.visible=safe
         elif safe:
@@ -251,6 +279,11 @@ def raw_sheet(rec):
 
 def native(rec,glyphs,w,h):
     page=Sheet(round(w),round(h),"XPS")
+    from .mdparse import _group_visual_lines, has_detail_notice
+    page.separate_detail = has_detail_notice(g.text for g in glyphs)
+    if any("(" in g.text or "（" in g.text for g in glyphs):
+        rows=_group_visual_lines(list(enumerate(glyphs)),y_tolerance=4)
+        page.sized([(" ".join(g.text for _,g in row),top*1000/h,1) for top,row in rows],rec,"原文")
     for g in glyphs:
         page.add(g.text,(g.x*1000/w,(g.y-g.font_size)*1000/h,(g.x+len(g.text)*g.font_size)*1000/w,g.y*1000/h),1,"原文")
     return page.finish(rec)
@@ -267,6 +300,8 @@ def extract(rec,xml,part,data,resources=None,*,raster=True,images=None):
     if raster:
         if images is None:
             images=extract_page_images_with_names(data,part,xml,resources)
+        need_render=hints.missing_unicode_glyph_count or hints.custom_area_has_text_paths or hints.header_area_has_text_paths
+        rendered=_render_xps_page_for_ocr(rec.source_path,rec.page_index) if need_render else None
         for name,raw in images:
             im,_=getattr(images,"open",_open_image_safe)(raw)
             if im is None:
@@ -276,14 +311,20 @@ def extract(rec,xml,part,data,resources=None,*,raster=True,images=None):
                      name.rsplit("/",1)[-1]==box.image_source.rsplit("/",1)[-1]]
             box=regions[0] if len(regions)==1 else None
             rect=(1000*box.x/w,1000*box.y/h,1000*box.w/w,1000*box.h/h) if box else (0,0,1000,1000)
+            # A full WPF render already covers icons and narrow footer barcodes.
+            # Keep the original pixels of wider merchandise strips for local OCR.
+            if rendered is not None and regions and all(
+                    (b.w<=68 and b.h<=68) or
+                    (b.aspect>=3 and b.y>=hints.content_y0+hints.content_height*.82)
+                    for b in regions):
+                continue
             page.raster(im,rec,rect)
             if not box:
                 page.crop=b""
                 page.note="图片位置不唯一，保留本地"
-        if hints.missing_unicode_glyph_count or hints.custom_area_has_text_paths or hints.header_area_has_text_paths:
-            im=_render_xps_page_for_ocr(rec.source_path,rec.page_index)
-            if im is not None:
-                page.raster(im,rec,source="转曲 OCR")
+        if need_render:
+            if rendered is not None:
+                page.raster(rendered,rec,source="转曲 OCR")
             else:
                 page.note="转曲部分未读出，请核原页"
     return page.finish(rec)

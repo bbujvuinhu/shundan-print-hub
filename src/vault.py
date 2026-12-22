@@ -315,6 +315,24 @@ def start(*, locked=False):
     return active.root
 
 
+PROTECTED_IMPORT = "顺单加密原件未导入。请在原机勾选面单，用「更多 → 导出当前已选排序 XPS」导出后再导入。"
+
+
+class ProtectedOriginal(ValueError):
+    """An opaque archive cannot be treated as a printer job."""
+
+
+def check_import(data):
+    if data.startswith(HEADER):
+        raise ProtectedOriginal(PROTECTED_IMPORT)
+
+
+def check_import_file(path):
+    # Manual selection is not a trusted vault read, even inside our own inbox.
+    with Path(path).open("rb") as stream:
+        check_import(stream.read(len(HEADER)))
+
+
 def managed(path):
     return active is not None and any(Path(path).is_relative_to(active.root / sub)
                                       for sub in ("inbox", "恢复区", "logs/non_xps", "tmp/受保护"))

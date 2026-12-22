@@ -21,6 +21,28 @@ py -3.11 -m venv .venv
 
 测试按模块启动独立进程，使用临时数据和 Qt 离屏界面。网关测试只使用本机动态端口，设备与云端请求在测试中截获。`main.py` 是正式入口，不要把它作为隔离测试命令。
 
+只复核合单、三行读取、加密误导入防护和 GitHub 更新时，可以在上述环境中运行下面的命令。测试会生成合成 XPS、一次性测试签名和模拟 HTTP 响应，不连接发布服务。
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_paired_pages.py tests/test_public_updates.py
+```
+
+完整回归中的 `test_live_restart` 需要两个独立进程。默认未指定重开目录时会跳过该用例。需要复测时，在仓库同级的 `qa` 目录下使用新的临时目录，两个进程共用该目录。请在隔离副本执行。
+
+```powershell
+$qa = Join-Path (Split-Path -Parent (Get-Location).Path) 'qa'
+New-Item -ItemType Directory -Force -Path $qa | Out-Null
+$env:TEST_REOPEN = Join-Path $qa ("live-reopen-" + [guid]::NewGuid().ToString("N"))
+try {
+    foreach ($pass in 1, 2) {
+        .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_matrix.py::test_live_restart
+        if ($LASTEXITCODE -ne 0) { throw "重开测试失败" }
+    }
+} finally {
+    Remove-Item Env:TEST_REOPEN
+}
+```
+
 构建命令默认在 `release_pkg` 下新建输出目录，成品位于其中的 `dist`。构建同样支持 `-OcrArchive`，本机需可用的 .NET Framework 编译器。自建包不带官方发布签名。请参阅 [校验与发布说明](docs/release.md)。
 
 ## 3. 提交 Pull Request 规范

@@ -1,7 +1,7 @@
 """可折叠右侧安全核验抽屉（WaybillDetailDrawer）。
 
 核心安全与交互契约：
-- 固定优雅宽度（约 330px），支持一键折叠/展开；
+- 与同屏原件共用可调分栏，支持一键折叠/展开；
 - 页头卡：快递色点徽标 + 状态胶囊 + 大号等宽运单号（附复制按钮）+ 不可变 page_id 与来源页标；
 - 风险/待核动作条（仅存在 needs_review / 重复 / unknown 时显现）：列出全部 review_reasons + 「重新识别本页」「人工核正」直达按钮；
 - 一单多款完整发货商品区：按原序逐款编号卡片 (#1, #2...) + 独立订单备注高亮框；
@@ -12,7 +12,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QMouseEvent, QPixmap
+from PySide6.QtGui import QPixmap
+from .verification import build_tools
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -38,13 +39,9 @@ from .table_model import resolve_record_status
 from .theme import COLORS, get_carrier_color, get_status_style
 
 
-class _ClickableImageLabel(QLabel):
-    double_clicked = Signal()
-
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.double_clicked.emit()
-        super().mouseDoubleClickEvent(event)
+def break_long_words(text):
+    import re
+    return re.sub(r"([A-Za-z0-9_.-]{20})(?=[A-Za-z0-9_.-])", r"\1" + chr(0x200b), text)
 
 
 def _clear_layout(layout: QVBoxLayout | QHBoxLayout) -> None:
@@ -70,19 +67,20 @@ class WaybillDetailDrawer(QFrame):
     goods_requested = Signal(str)
     manual_override_requested = Signal(str)  # page_id
     preview_requested = Signal(str)  # page_id
-    full_preview_requested = Signal(str, bytes)  # (title, png_bytes)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("DetailDrawer")
-        self.setFixedWidth(332)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.setMinimumWidth(306)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
 
         self._record: WaybillRecord | None = None
         self._current_page_id: str = ""
         self._preview_unlocked_page_id: str = ""
         self._current_png_bytes: bytes = b""
         self._privacy_redacted: bool = True
+        self.display_width = 800
+        self.source_stamp = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -105,6 +103,11 @@ class WaybillDetailDrawer(QFrame):
         top_lay.addWidget(lbl_title)
         top_lay.addStretch(1)
 
+        self.original = QPushButton("看原单")
+        self.original.setEnabled(False)
+        self.original.setFixedHeight(26)
+        self.original.clicked.connect(self._on_view_hd_clicked)
+        top_lay.addWidget(self.original)
         self.btn_collapse = QPushButton("收起")
         self.btn_collapse.setProperty("variant", "subtle")
         self.btn_collapse.setFixedHeight(24)
@@ -133,7 +136,7 @@ class WaybillDetailDrawer(QFrame):
         # 可滚动详情内容区
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.scroll.hide()
 
         content = QWidget()
@@ -152,6 +155,22 @@ class WaybillDetailDrawer(QFrame):
 
         self.scroll.setWidget(content)
         root.addWidget(self.scroll, stretch=1)
+        self.preview = QWidget()
+        tools = QVBoxLayout(self.preview)
+        tools.setContentsMargins(8, 0, 8, 8)
+        tools.setSpacing(5)
+        build_tools(self,tools)
+        self.view.sharper.connect(self._refine)
+        self.preview_status = QLabel()
+        self.preview_status.setTextFormat(Qt.PlainText)
+        self.preview_status.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        tools.addWidget(self.preview_status)
+        self.btn_hide_preview = QPushButton("重新遮罩 · 返回详情")
+        self.btn_hide_preview.setFixedHeight(27)
+        self.btn_hide_preview.clicked.connect(self._remask_preview)
+        tools.addWidget(self.btn_hide_preview)
+        self.preview.hide()
+        root.addWidget(self.preview,1)
 
     # ------------------------------------------------------------------
     # 子卡片构建
@@ -189,6 +208,7 @@ class WaybillDetailDrawer(QFrame):
         row2 = QHBoxLayout()
         row2.setSpacing(6)
         self.lbl_tracking = QLabel("缺单号")
+        self.lbl_tracking.setWordWrap(True)
         self.lbl_tracking.setProperty("mono", "true")
         self.lbl_tracking.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.lbl_tracking.setStyleSheet(
@@ -205,6 +225,7 @@ class WaybillDetailDrawer(QFrame):
 
         # 三段码 + 不可变 page_id 与来源页标
         self.lbl_three_seg = QLabel("三段码：—")
+        self.lbl_three_seg.setWordWrap(True)
         self.lbl_three_seg.setProperty("mono", "true")
         self.lbl_three_seg.setStyleSheet(
             f"font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;"
@@ -416,7 +437,7 @@ class WaybillDetailDrawer(QFrame):
         lay.addWidget(self.preview_mask_box)
 
         # 解锁后的预览显示区
-        self.preview_image_label = _ClickableImageLabel()
+        self.preview_image_label = QLabel()
         self.preview_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_image_label.setMinimumHeight(180)
         self.preview_image_label.setStyleSheet(
@@ -424,19 +445,16 @@ class WaybillDetailDrawer(QFrame):
             f"color: {COLORS['ink_secondary']}; font-size: 11px;"
         )
         self.preview_image_label.setWordWrap(True)
-        self.preview_image_label.double_clicked.connect(self._on_preview_double_clicked)
         self.preview_image_label.hide()
         lay.addWidget(self.preview_image_label)
 
         self.btn_ad=QPushButton("去广告与替换文字")
         self.btn_ad.setMinimumHeight(28)
         lay.addWidget(self.btn_ad)
-        self.btn_hide_preview = QPushButton("重新遮罩原单预览")
-        self.btn_hide_preview.setProperty("variant", "subtle")
-        self.btn_hide_preview.setFixedHeight(24)
-        self.btn_hide_preview.clicked.connect(self._remask_preview)
-        self.btn_hide_preview.hide()
-        lay.addWidget(self.btn_hide_preview)
+        self.hide_raw = QPushButton("重新遮罩指令摘要")
+        self.hide_raw.clicked.connect(self._remask_preview)
+        self.hide_raw.hide()
+        lay.addWidget(self.hide_raw)
 
         self._content_lay.addWidget(card)
 
@@ -450,7 +468,9 @@ class WaybillDetailDrawer(QFrame):
 
     def set_record(self, record: WaybillRecord | None, *, keep_preview_state: bool = False) -> None:
         self._record = record
+        self.original.setEnabled(record is not None)
         if record is None:
+            self._remask_preview()
             self._current_page_id = ""
             self._current_png_bytes = b""
             self._preview_unlocked_page_id = ""
@@ -465,7 +485,10 @@ class WaybillDetailDrawer(QFrame):
             self._remask_preview()
 
         self.empty_box.hide()
-        self.scroll.show()
+        self.scroll.setVisible(self.preview.isHidden())
+        if not same_page:
+            self.scroll.verticalScrollBar().setValue(0)
+            self.scroll.horizontalScrollBar().setValue(0)
 
         # 严格经过隐私安全投影
         safe = project_safe_record(record, reveal_pii=(not self._privacy_redacted))
@@ -504,7 +527,7 @@ class WaybillDetailDrawer(QFrame):
             + (f"  ·  子母件 {safe['piece_label']}" if safe.get("piece_label") else "")
         )
         src_desc = f"{safe['source_file'] or safe['source_job'] or '未知来源'} · P{safe['page_index']}"
-        self.lbl_meta.setText(src_desc)
+        self.lbl_meta.setText(break_long_words(src_desc))
         self.lbl_meta.setToolTip(pid)
 
         # 2. 风险/待核动作条
@@ -545,11 +568,19 @@ class WaybillDetailDrawer(QFrame):
 
         # 3. 一单多款商品明细
         _clear_layout(self._items_container)
+        from ..mdparse import DETAIL_NOTICE
         safe_items = safe.get("items") or []
+        if record.detail.get("pages"):
+            caption = QLabel(f"同号详单 {len(record.detail['pages'])} 页 · 点击运单号查看原页、单打或拆分")
+            caption.setWordWrap(True)
+            caption.setStyleSheet("color:#146654;font-weight:600;")
+            self._items_container.addWidget(caption)
         if safe_items:
             self.lbl_items_badge.setText(f"{len(safe_items)} 款")
             for idx, item in enumerate(safe_items, start=1):
                 self._items_container.addWidget(self._make_item_card(idx, item))
+        elif record.goods_review == DETAIL_NOTICE:
+            self.lbl_items_badge.setText("等待详单")
         else:
             prod_text = (safe.get("product_info") or "").strip()
             self.lbl_items_badge.setText("1 项" if prod_text else "无明细")
@@ -567,6 +598,8 @@ class WaybillDetailDrawer(QFrame):
             if getattr(record, "_dispatch_issue", ""):
                 source += " + 装箱表"
             issue = QLabel(f"{record.goods_reason}  ·  原页 {record.page_index}  ·  {source}\n{record.goods_review}")
+            if record.goods_review == DETAIL_NOTICE:
+                issue.setText(DETAIL_NOTICE)
             issue.setTextFormat(Qt.TextFormat.PlainText)
             issue.setWordWrap(True)
             issue.setStyleSheet("color:#975A16;background:#FFF4DF;padding:5px;")
@@ -659,8 +692,8 @@ class WaybillDetailDrawer(QFrame):
             meta_parts.append(spec)
 
         if meta_parts:
-            lbl_meta = QLabel(" · ".join(meta_parts))
-            lbl_meta.setWordWrap(False)
+            lbl_meta = QLabel(break_long_words(" · ".join(meta_parts)))
+            lbl_meta.setWordWrap(True)
             lbl_meta.setMinimumHeight(16)
             lbl_meta.setStyleSheet(
                 f"font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;"
@@ -684,33 +717,30 @@ class WaybillDetailDrawer(QFrame):
             return
         self._preview_unlocked_page_id = page_id
         self._current_png_bytes = b""
-        self.preview_mask_box.hide()
-        self.preview_image_label.setPixmap(QPixmap())
-        self.preview_image_label.setText("正在通过常驻 WPF 引擎渲染原单高清预览…")
-        self.preview_image_label.show()
-        self.btn_hide_preview.show()
-        self.lbl_preview_hint.setText("渲染中")
+        self.original.hide()
+        self.scroll.hide()
+        self.preview.show()
+        self.view.clear_page()
+        self.preview_status.setText("正在读取原单…")
+        self.display_width = self.view.target()
+
+    def _refine(self, width):
+        if self._preview_unlocked_page_id and self.preview.isVisible():
+            self.display_width = width
+            self.preview_requested.emit(self._current_page_id)
 
     def show_preview_png(self, page_id: str, png_bytes: bytes | None, *, error: str = "") -> None:
-        if page_id != self._current_page_id:
+        if not page_id or page_id != self._current_page_id or page_id != self._preview_unlocked_page_id:
             return
-        self.preview_mask_box.hide()
-        self.preview_image_label.show()
-        self.btn_hide_preview.show()
-
-        if png_bytes:
-            pix = QPixmap()
-            if pix.loadFromData(png_bytes, "PNG"):
-                self._current_png_bytes = png_bytes
-                scaled = pix.scaledToWidth(286, Qt.TransformationMode.SmoothTransformation)
-                self.preview_image_label.setText("")
-                self.preview_image_label.setPixmap(scaled)
-                self.lbl_preview_hint.setText("双击查看大图")
-                return
-        self._current_png_bytes = b""
-        self.preview_image_label.setPixmap(QPixmap())
-        self.preview_image_label.setText(error or "暂无法渲染该页原单预览图")
-        self.lbl_preview_hint.setText("无图像")
+        pm = QPixmap()
+        if png_bytes and pm.loadFromData(png_bytes, "PNG"):
+            self._current_png_bytes = png_bytes
+            self.view.display(pm, self.display_width)
+            self.preview_status.setText("滚轮缩放 · 拖动平移 · 双击大图")
+        else:
+            self._current_png_bytes = b""
+            self.view.clear_page()
+            self.preview_status.setText(error or "暂无法渲染该页原单预览图")
 
     def show_raw_preview_summary(self, page_id: str, record: WaybillRecord) -> None:
         if page_id != self._current_page_id:
@@ -733,12 +763,14 @@ class WaybillDetailDrawer(QFrame):
             f"────────────────────────\n{safe_cmd or '（无文本预览）'}"
         )
         self.preview_image_label.show()
-        self.btn_hide_preview.show()
+        self.hide_raw.show()
+        self.scroll.ensureWidgetVisible(self.preview_image_label)
         self.lbl_preview_hint.setText("指令摘要")
 
     def request_hd_preview(self, *, skip_confirm: bool = False) -> None:
         if self._record is None or not self._current_page_id:
             return
+        pid = self._current_page_id
         if not skip_confirm:
             ans = QMessageBox.question(
                 self,
@@ -748,7 +780,7 @@ class WaybillDetailDrawer(QFrame):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
-            if ans != QMessageBox.StandardButton.Yes:
+            if ans != QMessageBox.StandardButton.Yes or self._current_page_id != pid:
                 return
 
         if (self._record.source_format or "XPS").upper() == "RAW":
@@ -777,7 +809,12 @@ class WaybillDetailDrawer(QFrame):
         self.preview_image_label.setPixmap(QPixmap())
         self.preview_image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_image_label.hide()
-        self.btn_hide_preview.hide()
+        self.preview.hide()
+        self.view.clear_page()
+        self.source_stamp = None
+        self.hide_raw.hide()
+        self.original.show()
+        self.scroll.setVisible(self._record is not None)
         self.preview_mask_box.show()
         self.lbl_preview_hint.setText("默认遮罩")
 
@@ -802,8 +839,3 @@ class WaybillDetailDrawer(QFrame):
 
     def _on_view_hd_clicked(self) -> None:
         self.request_hd_preview(skip_confirm=False)
-
-    def _on_preview_double_clicked(self) -> None:
-        if self._current_png_bytes and self._record is not None:
-            title = f"{self._record.carrier} · {self._record.tracking_no or self._current_page_id}"
-            self.full_preview_requested.emit(title, self._current_png_bytes)

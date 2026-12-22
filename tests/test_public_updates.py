@@ -15,7 +15,7 @@ PUBLIC = KEY.public_key().export_key(format="raw")
 DATA = b"synthetic fixture" * 48000
 
 
-def signed(version="0.3", **extra):
+def signed(version="0.4", **extra):
     release = dict(version=version, product="shundan", platform="windows-x64",
                    size=len(DATA), sha256=hashlib.sha256(DATA).hexdigest(),
                    file=f"shundan-{version}-x64.exe", notes="核对顺序\n保留原件")
@@ -27,8 +27,8 @@ def signed(version="0.3", **extra):
 
 def test_signed_release():
     raw = signed()
-    assert updates.verify(raw, PUBLIC).version == "0.3"
-    for invalid in (raw.replace(b"0.3", b"0.4"), signed(file="../app.exe"),
+    assert updates.verify(raw, PUBLIC).version == "0.4"
+    for invalid in (raw.replace(b"0.4", b"0.5"), signed(file="../app.exe"),
                     signed(product="other"), signed(platform="mac"), signed(size=True),
                     signed(size=2**40), signed(version="00.3"), signed(notes="<img>"),
                     raw.replace(b'"release":', b'"release":null,"release":'),
@@ -110,9 +110,9 @@ def http(monkeypatch):
 
 def test_public_check_only_sends_static_headers(http, tmp_path):
     replies, calls = http
-    raw = signed("0.2")
+    raw = signed(updates.__version__)
     root = updates.DEFAULT_SOURCE
-    replies.extend([Reply(b"", 302, Location=root.replace("/latest/download/", "/download/v0.2/")+"stable.json"),
+    replies.extend([Reply(b"", 302, Location=root.replace("/latest/download/", f"/download/v{updates.__version__}/")+"stable.json"),
                     Reply(b"", 302, Location=f"https://release-assets.githubusercontent.com/github-production-release-asset/{updates.REPOSITORY_ID}/abcd?x=1"),
                     Reply(raw)])
     client = updates.Client(tmp_path, PUBLIC)
@@ -140,7 +140,7 @@ def test_download_resume_verify_activate_and_revert(tmp_path, http):
     replies.append(Reply(DATA[400:], 206, **{"Content-Range": f"bytes 400-{len(DATA)-1}/{len(DATA)}"}))
     assert client.download(release).read_bytes() == DATA
     assert calls[-1][-1]["Range"] == "bytes=400-"
-    assert "/download/v0.3/" in calls[-1][2]
+    assert "/download/v0.4/" in calls[-1][2]
     with pytest.raises(updates.Failure, match="忙"):
         client.activate(release, busy=lambda: True)
     assert client.next_release() is None
@@ -153,8 +153,8 @@ def test_download_resume_verify_activate_and_revert(tmp_path, http):
     assert client.next_release().raw == release.raw
     client.rollback()
     assert client.next_release() is None
-    assert client.state()["floor"] == "0.2"
-    for alternate in (signed("0.1"), signed("0.3", notes="换包")):
+    assert client.state()["floor"] == updates.__version__
+    for alternate in (signed("0.1"), signed("0.4", notes="换包")):
         replies.append(Reply(alternate))
         with pytest.raises(updates.Failure):
             client.check(updates.DEFAULT_SOURCE)
@@ -175,8 +175,58 @@ def test_interruption_and_corrupt_package(tmp_path, http):
     assert not (tmp_path/r.name).exists() and client.next_release() is None
 
 
-def test_custom_mirror_may_not_redirect(tmp_path, http):
-    replies, _ = http
-    replies.append(Reply(b"", 302, Location=updates.DEFAULT_SOURCE+"stable.json"))
-    with pytest.raises(updates.Failure, match="跳转"):
-        updates.Client(tmp_path, PUBLIC).check("https://example.org/")
+def test_fixed_channel_ignores_old_custom_source(tmp_path, http):
+    replies, calls = http
+    client = updates.Client(tmp_path, PUBLIC)
+    raw = signed()
+    release = updates.verify(raw, PUBLIC)
+    client._commit(dict(source="https://example.org/", seen=raw.decode()))
+    assert client.address() == updates.DEFAULT_SOURCE
+    with pytest.raises(updates.Failure, match="GitHub"):
+        client.check("https://example.org/")
+    with pytest.raises(updates.Failure, match="重新检查"):
+        client.download(release)
+    assert not calls
+    replies.extend([Reply(raw), Reply(DATA)])
+    assert client.check().raw == raw and client.state()["source"] == ""
+    assert client.download(release).read_bytes() == DATA
+    assert all(host == "github.com" for host, *_ in calls)
+    assert calls[0][2].endswith("/releases/latest/download/stable.json")
+    assert calls[1][2].endswith("/releases/download/v0.4/" + release.name)
+
+
+def test_failed_checks_leave_selection_unchanged(tmp_path, http, monkeypatch):
+    replies, calls = http
+    client = updates.Client(tmp_path, PUBLIC)
+    client.started()
+    before = client.state_path.read_bytes()
+    stop = Event()
+    stop.set()
+    with pytest.raises(updates.Cancelled):
+        client.check(cancel=stop)
+    assert not calls
+    root = updates.DEFAULT_SOURCE.replace("/latest/download/", "/download/")
+    for tag in ("draft", "v0.4-rc.1", "v0.4-beta"):
+        replies.append(Reply(b"", 302, Location=root + tag + "/stable.json"))
+        with pytest.raises(updates.Failure, match="跳转"):
+            client.check()
+    replies.extend([Reply(b"", 302, Location=root + "v0.5/stable.json"), Reply(signed())])
+    with pytest.raises(updates.Failure, match="标签"):
+        client.check()
+    replies.append(Reply(signed().replace(b"0.4", b"0.5")))
+    with pytest.raises(updates.Failure, match="签名"):
+        client.check()
+
+    def offline(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(updates.http.client, "HTTPSConnection", offline)
+    with pytest.raises(updates.Failure, match="连接中断"):
+        client.check()
+    assert client.state_path.read_bytes() == before
+    assert client.next_release() is None
+
+
+def test_public_version_order():
+    assert updates.parts("0.2") < updates.parts("0.3.3") < updates.parts("0.3.4")
+    assert updates.parts("0.3.4") < updates.parts("0.3.10")

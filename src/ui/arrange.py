@@ -152,7 +152,7 @@ class Assistant(QStackedWidget):
         if self.isHidden():return
         rows=self.rows()
         mode="勾选" if any(r.selected for r in self.w.records) else "可见"
-        via="DeepSeek" if self.granted is not None else "离线"
+        via="DeepSeek" if self.granted is not None and self.granted==self.w.recognition.generation else "离线"
         self.range.setText(f"{via}  ·  {self.scope.currentData() or mode}  ·  可调 {len(rows)} 张  ·  锁定与复收留位")
         self.keep.setVisible(self.train.isChecked())
         if not self.ref and not self.job:self.tip.setText("拖入图表或文字 PDF，本机核对、补缺或排单。")
@@ -278,7 +278,12 @@ class Assistant(QStackedWidget):
             if self.granted!=self.w.recognition.generation or not self.w.recognition.meter.status()[0].mode:
                 raise ValueError("授权已失效")
             if self.kind=="test":
-                self.status.setText("连接通过 · 已收到有效结构化回复")
+                value,live=value
+                if value!={"op":"why","order":[],"level":""}:
+                    raise ValueError("文字测试未收到预期结构，请核对接口与模型")
+                state="文字连接通过" if live else "文字测试命中缓存，本次未联网"
+                grant="已授权" if self.w.recognition.reading_token else "未授权"
+                self.status.setText(f"{state} · {self.test_model}。未测图片，商品读写{grant}。")
                 return
             if (self.token!=core.stamp(self.rows()) or not self.isVisible() or self.currentWidget()!=self.chat):
                 raise ValueError("范围已改变，未采用回复")
@@ -300,7 +305,12 @@ class Assistant(QStackedWidget):
               "" if testing else self.previous,None if testing else self.ref,self.vision.isChecked() and not testing)
         generation=self.granted
         self.vision.setChecked(False)
-        self.start("test" if testing else "cloud",lambda cancel:intent.interpret(api,generation,cancel,*args))
+        self.test_model=args[0]
+        def run(cancel):
+            before=api.activity()
+            value=intent.interpret(api,generation,cancel,*args)
+            return (value,api.activity()[0]>before[0]) if testing else value
+        self.start("test" if testing else "cloud",run)
 
     def send(self):
         if self.job:
@@ -471,13 +481,21 @@ class Assistant(QStackedWidget):
         self.vision=QCheckBox("下一条允许上传所选纯排序图（Flash）")
         v.addWidget(self.vision)
         h=row(v)
-        self.test=action(h,"测试连接",lambda:self.configure(True))
+        self.test=action(h,"测试文字连接",lambda:self.configure(True))
         action(h,"清除密钥",self.erase)
+        self.recognition_link=action(row(v),"识别设置 · 右键合成自检",self.open_recognition)
         v.addWidget(self.status)
         v.addStretch()
         h=row(v)
         action(h,"返回",self.show_panel)
         action(h,"保存设置",lambda:self.configure(False),True)
+
+    def open_recognition(self):
+        if self.job or self.key.text():
+            self.status.setText("请先结束测试并保存设置，或清空未应用的输入。")
+            return
+        self.w.open_recognition(self)
+        self.setup()
 
     def setup(self):
         self.setCurrentWidget(self.cfg)
@@ -485,7 +503,7 @@ class Assistant(QStackedWidget):
         self.calls.setValue(p.calls)
         self.cents.setValue(p.cents)
         self.key.clear()
-        self.status.setText("与识别共用密钥及预算，测试也计费。" if runtime.formal() else "试用仅离线。正式模式可配置、授权和测试。")
+        self.status.setText("测试会应用会话密钥与共享预算并计费。换密钥会撤销商品授权。右键图片需单独授权。" if runtime.formal() else "试用仅离线。正式模式可配置、授权和测试。")
         self.vision.setEnabled(bool(runtime.formal() and self.ref and self.ref["image"]))
         for b in (self.test,self.authorize,self.key,self.calls,self.cents):b.setEnabled(runtime.formal())
 
@@ -509,6 +527,8 @@ class Assistant(QStackedWidget):
             if runtime.formal():
                 api=self.w.recognition
                 p,_=api.meter.status()
+                changed_key=bool(self.key.text() and self.key.text().strip()!=api.key() and
+                                 (api.reading_token or api.auto_generation is not None))
                 if self.key.text():
                     api.set_key(self.key.text())
                     self.key.clear()
@@ -518,8 +538,10 @@ class Assistant(QStackedWidget):
                 self.granted=api.generation if active else None
                 if testing:
                     self.request("连通测试",True)
-                    self.status.setText("正在测试…")
+                    self.status.setText("正在测试文字连接…")
                     return
+                if changed_key:
+                    self.say("密钥已更换，商品授权已撤销。请在识别设置重新授权并应用。")
             self.show_panel()
         except ValueError as exc:self.status.setText(str(exc))
 

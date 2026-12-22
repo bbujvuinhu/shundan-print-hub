@@ -189,6 +189,7 @@ class WaybillRecord:
     parcel_ref: str = ""
     label_location: str = ""
     label_wave: str = ""
+    detail: dict = field(default_factory=dict)  # role evidence and linked immutable page ids
 
     @property
     def goods_review(self) -> str:

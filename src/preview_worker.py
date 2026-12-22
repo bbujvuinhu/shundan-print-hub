@@ -121,8 +121,17 @@ while ($true) {
                 if ($maxDim -gt 0 -and ([Math]::Max($rect.Width, $rect.Height) * $scale) -gt $maxDim) {
                     $scale = $maxDim / [Math]::Max($rect.Width, $rect.Height)
                 }
-                if ($scale -lt 0.5) { $scale = 0.5 }
-                if ($scale -gt 3.0) { $scale = 3.0 }
+                if ($req.display_width -gt 0) {
+                    # Interactive verification only. Never change the print/OCR path.
+                    $scale = [Math]::Min(8.0, [double]$req.display_width / $rect.Width)
+                    $scale = [Math]::Min($scale, 3072.0 / [Math]::Max($rect.Width, $rect.Height))
+                    $scale = [Math]::Min($scale, [Math]::Sqrt(4800000.0 / ($rect.Width * $rect.Height)))
+                    $ctxMode = [Windows.Media.BitmapScalingMode]::HighQuality
+                    [Windows.Media.RenderOptions]::SetBitmapScalingMode($page.Visual, $ctxMode)
+                } else {
+                    if ($scale -lt 0.5) { $scale = 0.5 }
+                    if ($scale -gt 3.0) { $scale = 3.0 }
+                }
 
                 $view = [Windows.Rect]::new(0, 0, $rect.Width, $rect.Height)
                 $brush = [Windows.Media.VisualBrush]::new($page.Visual)
@@ -496,6 +505,7 @@ class PersistentWpfPreviewWorker:
         page_id: str = "",
         trim_margins: bool = True,
         full_page: bool = False,
+        display_width: int = 0,
         use_cache: bool = True,
         timeout_sec: float | None = None,
     ) -> PreviewRenderResult:
@@ -511,7 +521,7 @@ class PersistentWpfPreviewWorker:
 
         id_key = (page_id or "").strip() or f"{src}#p{int(page_index_0based) + 1}"
         digest = hashlib.sha256(payload).hexdigest() if payload else _content_id(src) if use_cache else ""
-        cache_key = ((id_key, digest, page_index_0based, max_width, max_dim, trim_margins, full_page), int(dpi))
+        cache_key = ((id_key, digest, page_index_0based, max_width, max_dim, trim_margins, full_page, display_width), int(dpi))
         if use_cache:
             cached = self._cache_get(cache_key)
             if cached is not None:
@@ -522,6 +532,7 @@ class PersistentWpfPreviewWorker:
             {
                 "cmd": "render",
                 "full_page": full_page,
+                "display_width": display_width,
                 "xps_path": str(src),
                 "bytes": base64.b64encode(payload).decode() if payload else "",
                 "page_index": int(page_index_0based),
@@ -582,6 +593,7 @@ class PersistentWpfPreviewWorker:
         max_width: int = 720,
         max_dim: int = 0,
         trim_margins: bool = True,
+        display_width: int = 0,
         use_cache: bool = True,
         timeout_sec: float | None = None,
     ) -> PreviewRenderResult:
@@ -595,7 +607,7 @@ class PersistentWpfPreviewWorker:
 
         id_key = (page_id or "").strip() or f"{src}#p{int(page_index_1based)}"
         digest = _content_id(src)
-        cache_key = ((id_key, digest, page_index_1based, max_width, max_dim, trim_margins, "single"), int(dpi))
+        cache_key = ((id_key, digest, page_index_1based, max_width, max_dim, trim_margins, "single", display_width), int(dpi))
         if use_cache:
             cached = self._cache_get(cache_key)
             if cached is not None:
@@ -617,6 +629,8 @@ class PersistentWpfPreviewWorker:
                 max_dim=max_dim,
                 page_id=id_key,
                 trim_margins=trim_margins,
+                full_page=display_width > 0,
+                display_width=display_width,
                 use_cache=False,
                 timeout_sec=timeout_sec,
             )

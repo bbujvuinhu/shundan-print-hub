@@ -266,7 +266,10 @@ class DeskFlow(QObject):
     def labels_ready(self, result):
         self.new_records=list(result["records"])
         self.details.append(f"新增 {len(result['records'])} 页面单，跳过 {len(result['skipped_files'])} 份重复文件")
-        self.details.extend(result.get("errors") or [])
+        if result.get("protected_count"):
+            self.details[:0] = result["errors"]
+        else:
+            self.details.extend(result.get("errors") or [])
         self.errors = bool(result.get("errors"))
         if result.get("ocr_job"):
             self.job = result["ocr_job"]

@@ -284,6 +284,30 @@ def _run_adaptive_roi_ocr(
     return res
 
 
+def confirm_size_strip(image,result):
+    """One bounded retry. Require the same printed codes, sizes, counts and grand total."""
+    if (result.engine_id!="rapidocr_pack" or not result.items or max(image.size)>800 or
+            image.height>image.width*.5 or not .90<=min(b.score for b in result.items)<.95):
+        return result,0
+    from .size_lines import block
+    before=block(_ocr_items_to_lines(result.items))
+    if not before or not before.items:return result,0
+    scale=1.65
+    enlarged=image.resize(tuple(round(v*scale) for v in image.size),Image.Resampling.LANCZOS)
+    after=get_default_ocr_manager().recognize_pil(enlarged,use_cls=True,max_side_len=1340,
+                                                  allow_winrt_fallback=False,verbatim=True)
+    if after.ok and after.items and all(.95<=b.score<=1 for b in after.items):
+        again=block(_ocr_items_to_lines(after.items))
+        if again and again.items==before.items:
+            # Preserve original coordinate space. This retry is local-only.
+            words=[OcrTextItem(b.text,b.x/scale,b.y/scale,b.width/scale,b.height/scale,b.score)
+                   for b in after.items]
+            checked=OcrRunResult(True,words,*image.size,engine_id=after.engine_id)
+            checked.enhanced=True
+            return checked,1
+    return result,1
+
+
 def _crop_normalized(pil_img: Image.Image, box: NormalizedBox) -> Image.Image:
     px_box = box.to_pixel_box(pil_img.width, pil_img.height)
     return pil_img.crop(px_box)
@@ -365,12 +389,23 @@ def _render_xps_page_for_ocr(source_path: str, page_index_1based: int, *, dpi: i
             Path(source_path),
             int(page_index_1based),
             dpi=int(dpi),
-            max_width=900,
+            # Retain native label resolution even when the canvas is US Letter.
+            max_width=1600,
+            max_dim=2200,
             trim_margins=True,
             use_cache=True,
         )
         if res.ok and res.png_bytes:
             pil, _ = _open_image_safe(res.png_bytes)
+            if pil is not None and min(pil.size)>300:
+                # A 1 px grey page border can defeat whitespace removal. Trim only
+                # large white margins of an otherwise intact, portrait label.
+                ink=pil.convert("L").point(lambda p:255 if p<235 else 0)
+                box=ink.crop((2,2,pil.width-2,pil.height-2)).getbbox()
+                if box:
+                    l,t,r,b=(v+2 for v in box)
+                    if r-l>=240 and b-t>=320 and r-l<pil.width*.68 and b-t<pil.height*.72 and .4<(r-l)/(b-t)<.92:
+                        pil=pil.crop((max(0,l-12),max(0,t-12),min(pil.width,r+12),min(pil.height,b+12)))
             return pil
     except Exception:
         return None
@@ -436,7 +471,11 @@ def page_needs_ocr_backfill(
 # ---------------------------------------------------------------------------
 # Layer 3+4 局部 ROI OCR 精准补全（零 PII，带缓存，不污染正常矢量单备注）
 # ---------------------------------------------------------------------------
-def product_lines(lines, record):
+def product_lines(lines, record, *, exact=True):
+    from .mdparse import printed_count, clean_detail_lines
+    lines = clean_detail_lines(lines)
+    if exact and (caption:=printed_count(lines,record)):
+        return [caption], ""
     parsed_items, parsed_rem = parse_product_items(
         lines, tracking_no=record.tracking_no, three_seg_code=record.three_seg_code,
         recipient=record.recipient, address=record.address, privacy_phone=record.privacy_phone)
@@ -679,9 +718,17 @@ def enrich_xps_page_with_roi_ocr(
             lines = []
             failures = 0
             uncertain = False
+            # WinRT provides a placeholder confidence; it may drop SKU punctuation.
+            # Keep it available for region hints but never use it for product writes.
+            fallback = False
             for crop in crops:
                 res = _run_adaptive_roi_ocr(crop, fast_max_side=820, retry_max_side=1280)
+                if res.engine_id=="windows_ocr":
+                    fallback=True
+                    break
                 failures += int(not res.ok)
+                if res.ok and res.items and len(crops)==1 and full is None:
+                    res,_=confirm_size_strip(crop,res)
                 if res.ok and res.items:
                     if full is None and len(crops) == 1 and len(named_images) == 1:
                         strip = crop, res
@@ -690,12 +737,15 @@ def enrich_xps_page_with_roi_ocr(
                     if len(crops)==1 and full is None and sha_key and not record.items:
                         from .goods_review import remember_caption
                         remember_caption(record,crop,res,sha_key,page_idx,policy)
-            if full is None and not lines and not record.items:
+            if not fallback and full is None and not lines and not record.items:
                 for box in _upper_strips(hints):
                     raster = _find_matching_image_pil(fpage_part_name, named_images, box.image_source)
                     if raster is None:
                         continue
                     result = _run_adaptive_roi_ocr(raster)
+                    if result.engine_id=="windows_ocr":
+                        fallback=True
+                        break
                     failures += int(not result.ok)
                     if result.ok:
                         if len(named_images) == 1:
@@ -705,27 +755,56 @@ def enrich_xps_page_with_roi_ocr(
                             if any(i.name and (i.quantity or i.sku) for i in parts):
                                 lines.append(line)
             # 上移商品区只接受带有明确商品信号的行。绝不回填收寄原文。
-            if not lines and full is not None and not failures:
+            if not fallback and not lines and full is not None and not failures:
                 upper = _crop_normalized(full, NormalizedBox(0., .40, 1., .63))
                 extra = _run_adaptive_roi_ocr(upper)
                 failures += int(not extra.ok)
-                if extra.ok:
+                fallback=extra.engine_id=="windows_ocr"
+                if extra.ok and not fallback:
                     lines.extend(line for line in _ocr_items_to_lines(extra.items) if has_product_evidence(line))
-            parsed_items, parsed_rem = product_lines(lines, record)
-            if uncertain:
+            from .size_lines import block
+            from .mdparse import clean_detail_lines, has_detail_notice, DETAIL_NOTICE
+            separate = has_detail_notice(lines)
+            if separate:
+                lines = clean_detail_lines(lines, confirmed=True)
+            sized = block(lines,(record.recipient,record.address,record.privacy_phone,record.tracking_no))
+            precise=bool(len(crops)==1 and res.items and len(res.items)==1 and res.items[0].score>=.98
+                         and lines==[res.items[0].text] and full is None)
+            parsed_items, parsed_rem = product_lines(lines, record,exact=precise)
+            if sized and (sized.reason or len(crops)!=1 or not res.items or any(i.score<.95 for i in res.items)):
+                parsed_items=[]
+                record.product_issue=sized.reason or "跨行证据不足，需核对原件"
+                uncertain=True
+            if uncertain and not (sized and sized.reason):
                 record.product_issue = "图片文字置信度低，请核对原件"
+            if fallback:
+                parsed_items, parsed_rem = [], ""
             if failures:
                 # A partial/failed page must not replace prior evidence.
                 parsed_items, parsed_rem = [], ""
             if key and parsed_items and not failures and not uncertain:
                 mgr.cache_put(key, {"items": [i.to_dict() for i in parsed_items], "order_remark": parsed_rem})
-            if failures:
+            if fallback:
+                record.product_issue = "仅有 Windows OCR，商品未回填，请检查随包引擎"
+            elif failures:
                 record.product_issue = "商品识别失败，可重试"
-            elif not parsed_items and not record.items:
+            elif separate and not uncertain and not parsed_items and not record.items:
+                record.product_issue = DETAIL_NOTICE
+                record.product_source = "局部识别"
+            elif not parsed_items and not record.items and not (sized and record.product_issue):
                 record.product_issue = ("疑似漏读，商品行未读全" if any(has_product_evidence(s) for s in lines)
                                         else "证据不足，图片未见可核实商品")
                 record.product_source = "局部识别"
+        # Verify all common rows before filling any gaps. Keep the original set
+        # intact if a later crop disagrees, even when earlier rows looked safe.
         existing = {(i.name, i.specification): i for i in record.items}
+        if parsed_items and (len(existing)!=len(record.items)
+                or len({(i.name,i.specification) for i in parsed_items})!=len(parsed_items)
+                or any((prior:=existing.get((it.name,it.specification))) and
+                       ((prior.quantity and it.quantity and prior.quantity!=it.quantity)
+                        or (prior.sku and it.sku and prior.sku!=it.sku)) for it in parsed_items)):
+            record.product_issue="商品数量或编码冲突，已保留原值"
+            parsed_items=[]
         more = []
         for item in parsed_items:
             known = existing.get((item.name, item.specification))
@@ -736,7 +815,7 @@ def enrich_xps_page_with_roi_ocr(
                     record.product_info = "; ".join(i.text or i.name for i in record.items)
                     record.product_source = "文字与局部识别"
                     ocr_used = changed = True
-                elif known.quantity != item.quantity or (known.sku and item.sku and known.sku != item.sku):
+                elif (known.quantity and item.quantity and known.quantity != item.quantity) or (known.sku and item.sku and known.sku != item.sku):
                     record.product_issue = "商品数量或编码冲突"
             else:
                 more.append(item)
@@ -746,6 +825,9 @@ def enrich_xps_page_with_roi_ocr(
             record.product_info = "; ".join(i.text or i.name for i in record.items)
             record.sku = ",".join(dict.fromkeys(i.sku for i in record.items if i.sku)) or record.sku
             ocr_used = changed = True
+        from .mdparse import DETAIL_NOTICE
+        if parsed_items and record.product_issue in ("待补识别", DETAIL_NOTICE):
+            record.product_issue=""
         if parsed_rem and not record.order_remark:
             record.order_remark = parsed_rem
             changed = True

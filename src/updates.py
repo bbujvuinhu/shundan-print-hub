@@ -98,20 +98,9 @@ def verify(raw, key=PUBLIC):
 
 
 def source(value):
-    value = value.strip()
-    try:
-        u = urlsplit(value)
-        if (len(value) > 1024 or not value.isascii() or any(c.isspace() for c in value)
-                or u.scheme != "https" or not u.hostname
-                or not re.fullmatch(r"[\w.\-:\[\]]+", u.netloc, re.ASCII)
-                or u.port in (0, runtime.PORT) or "?" in value or "#" in value
-                or not re.fullmatch(r"[/A-Za-z0-9._~-]*", u.path)
-                or any(p in (".", "..") for p in u.path.split("/"))):
-            raise ValueError()
-        path = u.path.removesuffix("/stable.json").rstrip("/")
-        return f"{u.scheme}://{u.netloc}{path}/"
-    except ValueError:
-        raise Failure("请输入 HTTPS 更新目录，可含端口和子目录，不能使用收单端口。") from None
+    if value != DEFAULT_SOURCE:
+        raise Failure("仅支持从本项目的 GitHub Releases 正式版更新。")
+    return DEFAULT_SOURCE
 
 
 def _cancelled(cancel):
@@ -125,15 +114,14 @@ _CDN = re.compile(rf"/github-production-release-asset/{REPOSITORY_ID}/[0-9a-fA-F
 
 
 def _asset_url(base, name):
+    source(base)
     if name == "stable.json":
         return base + name
     match = _FILE.fullmatch(name)
     if not match:
         raise Failure("更新文件名无效。")
-    if base == DEFAULT_SOURCE:
-        # Don't follow "latest" twice: a second release could appear mid-download.
-        return f"{_RELEASE_ROOT}download/v{match[1]}/{name}"
-    return base + name
+    # Pin the verified version even if a newer release appears mid-download.
+    return f"{_RELEASE_ROOT}download/v{match[1]}/{name}"
 
 
 def _github_redirect(current, location):
@@ -163,6 +151,7 @@ def _github_redirect(current, location):
 def _response(base, name, offset=0):
     base = source(base)
     url = _asset_url(base, name)
+    tagged = None
     headers = {"User-Agent": "ShunDan-Print-Hub", "Accept-Encoding": "identity",
                "Connection": "close", "Cache-Control": "no-cache"}
     if offset:
@@ -176,15 +165,17 @@ def _response(base, name, offset=0):
                 connection.request("GET", target, headers=headers)
                 with connection.getresponse() as response:
                     if 300 <= response.status < 400:
-                        if (base != DEFAULT_SOURCE or hop == 2
-                                or response.status not in (301, 302, 303, 307, 308)):
+                        if hop == 2 or response.status not in (301, 302, 303, 307, 308):
                             raise Failure("更新地址发生意外跳转，已停止下载。")
                         url = _github_redirect(url, response.getheader("Location", ""))
+                        if name == "stable.json" and hop == 0:
+                            tagged = url
                         continue
                     if response.status not in ((200, 206) if offset else (200,)):
                         raise Failure(f"更新服务器返回 HTTP {response.status}，请检查地址或稍后重试。")
                     if response.getheader("Content-Encoding", "identity").lower() != "identity":
                         raise Failure("更新文件经过额外压缩，请核对服务器设置。")
+                    response.release_tag_url = tagged
                     yield response
                     return
             finally:
@@ -280,12 +271,12 @@ class Client:
         vault.atomic(self.state_path, vault.protect(canonical(state)), replace=True)
 
     def address(self):
-        return self.state().get("source") or DEFAULT_SOURCE
+        return DEFAULT_SOURCE
 
     def cached(self):
         state = self.state()
         seen = self._known(state, "seen")
-        if (seen and parts(seen.version) > parts(__version__)
+        if (not state.get("source") and seen and parts(seen.version) > parts(__version__)
                 and runtime.local(self.folder/seen.name).is_file()):
             return seen
         return None
@@ -305,15 +296,20 @@ class Client:
             raise Failure("同一版本的内容已变化，已拒绝替换。")
         return release
 
-    def check(self, base, cancel=None):
+    def check(self, base=DEFAULT_SOURCE, cancel=None):
         base = source(base)
+        _cancelled(cancel)
         with self.exclusive():
             with _response(base, "stable.json") as response:
                 raw = b"".join(_read(response, MAX_MANIFEST, cancel, 20))
+                tagged = response.release_tag_url
             state = self.state()
             release = self._allowed(verify(raw, self.key), state, current_ok=True)
+            if tagged and tagged != f"{_RELEASE_ROOT}download/v{release.version}/stable.json":
+                raise Failure("GitHub 正式版标签与签名清单版本不一致，请稍后重试。")
             _cancelled(cancel)
-            state.update(source=base if base != DEFAULT_SOURCE else "", seen=raw.decode())
+            # Old launchers read this field. An empty value selects GitHub there, too.
+            state.update(source="", seen=raw.decode())
             self._commit(state)
             return release
 
@@ -321,7 +317,7 @@ class Client:
         with self.exclusive():
             state = self.state()
             release = self._allowed(release, state)
-            if state.get("seen") != release.raw.decode():
+            if state.get("source") or state.get("seen") != release.raw.decode():
                 raise Failure("请重新检查更新。")
             path = runtime.local(self.folder / release.name)
             if path.exists():
@@ -343,7 +339,7 @@ class Client:
                 offset = 0
             if shutil.disk_usage(self.folder).free < release.size - offset + (512 << 20):
                 raise Failure("用户目录空间不足，请释放空间后继续下载。")
-            with _response(state["source"] or DEFAULT_SOURCE, release.name, offset) as response:
+            with _response(DEFAULT_SOURCE, release.name, offset) as response:
                 if response.status == 206:
                     expected = f"bytes {offset}-{release.size-1}/{release.size}"
                     if response.getheader("Content-Range") != expected:
@@ -384,7 +380,7 @@ class Client:
         with self.exclusive():
             state = self.state()
             release = self._allowed(release, state)
-            if state.get("seen") != release.raw.decode():
+            if state.get("source") or state.get("seen") != release.raw.decode():
                 raise Failure("请重新检查更新。")
             with self.locked_package(release):
                 if busy():

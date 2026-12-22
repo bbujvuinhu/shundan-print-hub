@@ -58,7 +58,15 @@ def stage(parent: Path, archive: Path | None = None) -> Path:
             "顺单打印工作台内置 OCR 组件，使用 RapidOCR 和 PP-OCRv4 mobile，按 CPU 长边限制配置。\n"
             "随工作台整体升级，无需单独运行。模型来源及许可证见上级目录 _internal/licenses。\n",
             "utf-8-sig")
-        temp.rename(output)
+        # A newly extracted executable may be briefly busy on Windows.
+        import time
+        for n in range(16):
+            try:
+                temp.rename(output)
+                break
+            except PermissionError:
+                if n == 15 or output.exists():raise
+                time.sleep(.4)
     return output
 
 

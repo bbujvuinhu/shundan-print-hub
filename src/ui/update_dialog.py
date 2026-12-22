@@ -3,7 +3,7 @@ import queue
 import threading
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout)
 
 from .. import __version__, updates
@@ -17,7 +17,7 @@ def busy(w):
                 or flow and flow.job or w.async_jobs.busy or w.history_db.unresolved())
 
 
-def transfer(client, url, release, cancel, messages):
+def transfer(client, release, cancel, messages):
     try:
         if release:
             def progress(done, total):
@@ -25,7 +25,7 @@ def transfer(client, url, release, cancel, messages):
             client.download(release, cancel, progress)
             messages.put(("ready", release))
         else:
-            messages.put(("release", client.check(url, cancel)))
+            messages.put(("release", client.check(cancel=cancel)))
     except updates.Cancelled:
         messages.put(("error", "已取消，保留下载进度，可继续下载。" if release else "已取消检查。"))
     except updates.Failure as exc:
@@ -41,7 +41,7 @@ def open_updates(w):
     dialog.show()
     dialog.raise_()
     dialog.activateWindow()
-    if not dialog.running and dialog.phase == "check" and dialog.url.text():
+    if not dialog.running and dialog.phase == "check":
         dialog.check()
 
 
@@ -80,11 +80,10 @@ class UpdateDialog(QDialog):
         self.bar.setFixedHeight(20)
         self.bar.hide()
         box.addWidget(self.bar)
-        self.url = QLineEdit()
-        self.url.setPlaceholderText("HTTPS 更新目录或 stable.json 完整地址")
-        self.url.setAccessibleName("更新地址")
-        self.url.setMaxLength(1024)
-        box.addWidget(self.url)
+        self.origin = QLabel("GitHub 正式版  ·  bbujvuinhu/shundan-print-hub")
+        self.origin.setToolTip(updates.DEFAULT_SOURCE)
+        self.origin.setWordWrap(True)
+        box.addWidget(self.origin)
         self.hint = QLabel("只在手动检查时联网，下载后由你决定切换时间。")
         self.hint.setProperty("role", "secondary")
         self.hint.setWordWrap(True)
@@ -92,8 +91,6 @@ class UpdateDialog(QDialog):
 
         row = QHBoxLayout()
         box.addLayout(row)
-        self.address = QPushButton("更新地址")
-        row.addWidget(self.address)
         self.back = QPushButton("回退…")
         row.addWidget(self.back)
         row.addStretch()
@@ -102,17 +99,14 @@ class UpdateDialog(QDialog):
         self.action = QPushButton("检查更新")
         self.action.setProperty("variant", "primary")
         row.addWidget(self.action)
-        for b in (self.address, self.back, self.close_button, self.action):
+        for b in (self.back, self.close_button, self.action):
             b.setMinimumHeight(34)
             b.setAutoDefault(False)
-        self.address.clicked.connect(self.edit)
         self.action.clicked.connect(self.proceed)
         self.close_button.clicked.connect(self.reject)
         self.back.clicked.connect(self.rollback)
         self.back.hide()
         try:
-            self.url.setText(self.client.address())
-            self.url.setVisible(not self.url.text())
             self.back.setVisible(bool(self.client.previous()))
             selected = self.client.next_release()
             if selected:
@@ -120,15 +114,6 @@ class UpdateDialog(QDialog):
         except Exception:
             self.status.setText("更新设置无法读取，请检查本机用户目录。")
         self.resize(480, self.sizeHint().height())
-
-    def edit(self):
-        self.clear()
-        self.url.show()
-        self.url.setFocus()
-        self.url.selectAll()
-        self.status.setText("设置更新地址")
-        self.hint.setText("请输入发布方的 HTTPS 目录。清单签名通过后保存地址。")
-        self.adjustSize()
 
     def clear(self):
         self.phase = "check"
@@ -154,12 +139,6 @@ class UpdateDialog(QDialog):
         if self.running:
             return
         self.clear()
-        try:
-            self.url.setText(updates.source(self.url.text()))
-        except updates.Failure as error:
-            self.status.setText(str(error))
-            self.url.show()
-            return
         self.start(None)
 
     def start(self, release):
@@ -167,9 +146,7 @@ class UpdateDialog(QDialog):
         self.cancel.clear()
         self.status.setText("正在下载并校验…" if release else "正在检查更新…")
         self.action.setText("取消下载" if release else "取消检查")
-        self.address.setEnabled(False)
         self.back.setEnabled(False)
-        self.url.hide()
         self.close_button.setText("后台运行")
         self.hint.setText("可关闭此窗口继续工作，稍后从「更多」查看进度。")
         self.bar.setRange(0, 100 if release else 0)
@@ -177,7 +154,7 @@ class UpdateDialog(QDialog):
         self.bar.show()
         self.poll.start()
         threading.Thread(target=transfer, daemon=True, name="ShunDan-update",
-                         args=(self.client, self.url.text(), release, self.cancel, self.messages)).start()
+                         args=(self.client, release, self.cancel, self.messages)).start()
 
     def receive(self):
         while not self.messages.empty():
@@ -191,7 +168,6 @@ class UpdateDialog(QDialog):
             self.poll.stop()
             self.running = False
             self.action.setEnabled(True)
-            self.address.setEnabled(True)
             self.back.setEnabled(True)
             self.close_button.setText("关闭")
             self.bar.hide()
@@ -262,7 +238,6 @@ class UpdateDialog(QDialog):
         self.back.setText("取消切换")
         self.back.show()
         self.action.hide()
-        self.address.hide()
         self.parent()._version_change = True
 
     def rollback(self):
@@ -285,7 +260,6 @@ class UpdateDialog(QDialog):
             self.status.setText("已取消切换" if cancel else f"已允许打开 v{prior}")
             self.hint.setText("当前工作台继续运行。" if cancel else
                               f"作业完成后从托盘彻底退出，手动打开保留的 v{prior}。")
-            self.address.setVisible(cancel)
             self.action.setVisible(cancel)
             self.adjustSize()
         except Exception:

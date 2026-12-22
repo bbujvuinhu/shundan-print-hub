@@ -226,6 +226,10 @@ def _format_product_cell(rec: WaybillRecord) -> tuple[str, int, str]:
             tip_lines.append(line.strip())
         return summary, extra_cnt, "\n".join(tip_lines)
 
+    if "等待详单" in rec.product_issue:
+        return "等待详单", 0, rec.product_issue
+    if rec.detail.get("role")=="sheet":
+        return "详单待核", 0, rec.product_issue
     raw_prod = redact_free_text(rec.product_info or "").strip()
     if raw_prod:
         return raw_prod, 0, raw_prod
@@ -235,6 +239,10 @@ def _format_product_cell(rec: WaybillRecord) -> tuple[str, int, str]:
 
 
 def _format_source_cell(rec: WaybillRecord) -> str:
+    if rec.detail.get("pages"):
+        return f"主单 ＋ {len(rec.detail['pages'])} 页详单"
+    if rec.detail.get("role")=="sheet":
+        return "商品详单 · 待核"
     src = (rec.source_job or rec.source_file or "").strip()
     if src.lower().endswith((".xps", ".oxps", ".raw", ".spl", ".prn")):
         src = src.rsplit(".", 1)[0]
@@ -2113,6 +2121,7 @@ class WaybillTableView(QTableView):
     column_layout_changed = Signal(object)  # TableColumnConfig
 
     # 上下文菜单动作信号
+    read_three_requested = Signal(str)
     action_reprocess_requested = Signal(str)
     action_manual_override_requested = Signal(str)
     action_move_requested = Signal(str, str)  # (page_id, "top"|"up"|"down"|"bottom")
@@ -2534,7 +2543,13 @@ class WaybillTableView(QTableView):
         if flex_col == COL_PRODUCTS and COL_TRACKING in vis_cols:
             old = self.columnWidth(COL_TRACKING)
             gain = min(181 - old, vp_w - other_sum - min_flex - 2)
-            if gain > 0 and old >= 145:
+            # Undo only automatic growth when a splitter or vertical scrollbar
+            # takes space back. A user-resized column never comes through here.
+            if hasattr(self, "expanded_widths") and gain < 0:
+                gain = min(0, max(gain, 150 - old))
+            elif gain < 0:
+                gain = 0
+            if gain and old >= 145:
                 self.setColumnWidth(COL_TRACKING, old + gain)
                 other_sum += gain
         target_w = max(min_flex, vp_w - other_sum - 2)
@@ -2914,6 +2929,7 @@ class WaybillTableView(QTableView):
         seq = idx.data(ROLE_SCREEN_SEQ) or idx.row()+1
         target = f"第 {seq} 行"+(f" · {rec.tracking_no[-4:]}" if rec.tracking_no else "")
         menu.addAction("AI 读写\t"+target,lambda:self.read_requested.emit(pid))
+        menu.addAction("AI 读写 · 本单三行（商品、运单号、地址）",lambda:self.read_three_requested.emit(pid))
         act_copy = QAction("复制运单号", menu)
         tn = (rec.tracking_no or "").strip()
         act_copy.setEnabled(bool(tn))

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabe
                                QMessageBox, QPushButton, QSpinBox, QVBoxLayout)
 
 from .. import runtime,reading_cloud
-from ..goods_review import (Consent, commit, eligible, prepare, resolve, test_png, match_line)
+from ..goods_review import (Consent, commit, eligible, prepare, resolve, test_png, match_line, validate)
 from ..recognition_cloud import CloudError, MODES, Policy
 
 
@@ -40,7 +40,7 @@ class RecognitionDialog(QDialog):
         """)
         root=QVBoxLayout(self)
         root.setContentsMargins(22,16,22,16)
-        root.setSpacing(9)
+        root.setSpacing(6)
 
         def row():
             layout=QHBoxLayout()
@@ -90,8 +90,17 @@ class RecognitionDialog(QDialog):
         self.key.setMaxLength(512)
         auth.addWidget(self.key,1)
         self.remove=button(auth,"移除",self.erase)
+        self.local_test=button(top,"本机自测",self.test_local)
+        self.right_probe=button(top,"右键合成自检",self.test_right,True)
+        self.right_probe.setToolTip("按真实右键流程读取合成 XPS，核对脱敏裁片、Flash 返回及临时表，绝不改动订单。")
         self.probe=button(auth,"Flash 合成自测",self.test)
         self.probe_ocr=button(auth,"OCR 合成自测",lambda:self.test(ocr=True))
+        local=row()
+        self.pick=button(local,"检测并优选 OCR",self.pick_ocr)
+        self.details=button(local,"检测详情",self.ocr_detail)
+        self.restore=button(local,"恢复随包",lambda:self.pick_ocr(restore=True))
+        label(local,"仅首次从 PyPI 下载约 12 MB · 仅用合成图 · 本次会话有效","hint")
+        local.addStretch()
         config=row()
         self.pages=limit(config,"每日 OCR 页",5000,policy.pages)
         self.calls=limit(config,"模型次数",500,policy.calls)
@@ -101,10 +110,11 @@ class RecognitionDialog(QDialog):
         self.auto=QCheckBox("授权本次会话：新单疑难时自动发送已脱敏的单行商品裁片给 Flash，按预算计费，证据一致才回填")
         self.auto.setChecked(self.api.auto_generation==self.api.generation)
         root.addWidget(self.auto)
-        self.reading=QCheckBox("AI 读写 · 本次允许发送脱敏商品单行给 DeepSeek，缺字用 OCR，歧义用 Flash。参考附件只在本机核对")
+        self.reading=QCheckBox("AI 读写 · 授权本次右键与勾选读取发送脱敏商品单行到 DeepSeek，按预算计费。云端优先也核清晰裁片")
         self.reading.setChecked(self.api.reading_token is not None)
-        self.reading.toggled.connect(lambda on:None if on else reading_cloud.authorize(self.api,False))
+        self.reading.toggled.connect(self.revoke_reading)
         self.auto.toggled.connect(lambda on:None if on else setattr(self.api,"auto_generation",None))
+        self.key.textEdited.connect(self.edit_key)
         root.addWidget(self.reading)
         self.info=label(root,"","hint")
         self.info.setWordWrap(True)
@@ -128,6 +138,7 @@ class RecognitionDialog(QDialog):
         root.addWidget(self.flash)
         self.message=label(root,"","result")
         self.message.setMinimumHeight(40)
+        self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.message.setWordWrap(True)
         bottom=row()
         self.submit=button(bottom,"仅识别此图",self.send,True)
@@ -168,15 +179,20 @@ class RecognitionDialog(QDialog):
         self.submit.setEnabled(can and self.consent.isChecked())
         self.accept_item.setEnabled(bool(self.product) and not self.busy)
         self.probe_ocr.setEnabled(not self.busy)
+        self.local_test.setEnabled(not self.busy)
+        self.right_probe.setEnabled(not self.busy)
+        self.pick.setEnabled(not self.busy)
+        self.restore.setEnabled(not self.busy)
         if not runtime.formal():
-            for ctrl in (self.probe,self.probe_ocr,self.key,self.submit,self.auto,self.reading,self.consent,self.flash,self.remove):
+            for ctrl in (self.probe,self.probe_ocr,self.right_probe,self.key,self.submit,self.auto,self.reading,self.consent,self.flash,self.remove):
                 ctrl.setEnabled(False)
             self.info.setText("安全试用仅在本机阅读。正式模式可在此授权、设预算和测试合成图。")
 
     def status(self):
         p,stats=self.api.meter.status()
-        self.info.setText(f"已应用   {MODES[p.mode]}    ·    密钥 {self.api.key_source()}    ·    {self.api.state}    ·    "
-                          "无授权只在本地处理。移除会在本次会话停用环境变量。")
+        grant="已授权" if self.api.reading_token else "未授权"
+        self.info.setText(f"已应用 · {MODES[p.mode]} · 密钥 {self.api.key_source()} · 右键{grant} · {self.api.state}。"
+                          "重开后需重新授权，手填密钥仅本次有效。")
         def count(kind):
             return sum(n for k,s,n,c in stats if k==kind and s!="refused")
         total=sum(c for k,s,n,c in stats)
@@ -209,6 +225,18 @@ class RecognitionDialog(QDialog):
             self.page.addItem("暂无可核对的图片商品页")
         self.reset_candidate()
 
+    def revoke_reading(self,on):
+        if not on:
+            reading_cloud.authorize(self.api,False)
+            self.status()
+
+    def edit_key(self,value):
+        if (value and self.api.key() and value.strip()!=self.api.key() and
+                (self.api.reading_token or self.api.auto_generation is not None)):
+            self.reading.setChecked(False)
+            self.auto.setChecked(False)
+            self.message.setText("正在更换密钥，已撤销旧授权。请按需重新勾选并应用。")
+
     def apply(self):
         self.reset_candidate()
         try:
@@ -219,8 +247,11 @@ class RecognitionDialog(QDialog):
             self.auto.setChecked(self.api.auto_generation is not None)
             reading_cloud.authorize(self.api,self.reading.isChecked() and runtime.formal())
             self.reading.setChecked(bool(self.api.reading_token))
-            self.message.setText("预算已保存。AI 读写"+("允许脱敏补读" if self.reading.isChecked() else "仅本机")+
-                                 "，新单自动补读"+("已授权" if self.auto.isChecked() else "未启用")+"。")
+            if self.reading.isChecked():
+                detail="右键与勾选已授权。"+("可点右键合成自检。" if self.mode.currentIndex()==2 else "智能混合下清晰行仅本机处理。")
+            else:
+                detail="右键仅本机。"+reading_cloud.unavailable(self.api)+"。"
+            self.message.setText("预算已保存。"+detail+"新单自动补读"+("已授权" if self.auto.isChecked() else "未启用")+"。")
         except CloudError as e:
             self.message.setText(str(e))
         except Exception:
@@ -228,7 +259,6 @@ class RecognitionDialog(QDialog):
         finally:
             self.key.clear()
         self.status()
-        self.suggest_preview()
 
     def erase(self):
         self.api.set_key("")
@@ -293,10 +323,72 @@ class RecognitionDialog(QDialog):
         timer.start(40)
         threading.Thread(target=worker,daemon=True).start()
 
+    def pick_ocr(self,checked=False,*,restore=False):
+        from ..ocr_choice import choose
+        self.reset_candidate()
+        depth=self.host.async_jobs.recognition_depth
+        self.run(lambda cancel: choose(cancel,depth,restore=restore),self.message.setText,
+                 "正在恢复随包 OCR…" if restore else "正在检测本机并比较 10 张合成图，首次会下载模型。接单与打印可继续。")
+
+    def ocr_detail(self):
+        from ..ocr_choice import detail
+        box=QMessageBox(self)
+        box.setWindowTitle("本机 OCR 检测详情")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(detail())
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.exec()
+
+    def test_local(self):
+        # Independent of the queue. Only a newly drawn synthetic test image is read.
+        import time
+        from ..ocr_engine import get_default_ocr_manager
+        self.reset_candidate()
+        def run(cancel):
+            engine=get_default_ocr_manager()
+            png=test_png()
+            before=time.monotonic()
+            result=engine.recognize_image_bytes(png,use_cls=True,max_side_len=820)
+            elapsed=round((time.monotonic()-before)*1000)
+            from ..ocr_choice import current
+            name={"rapidocr_pack":current()+" · ONNX CPU",
+                  "rapidocr_local":"本地 RapidOCR · CPU"}.get(result.engine_id,result.engine_id)
+            good=any((m:=match_line(b.text)) and (m["name"],m["qty"])==("茶杯","2") for b in result.items)
+            if not result.ok:return "本机 OCR 不可用，请核对完整程序包和 Windows 媒体组件。未联网。"
+            return f"{name} · 合成图{'通过' if good else '读数需核对'} · {elapsed} ms · 未联网，未读订单。"
+        self.run(run,self.message.setText,"正在本机识别合成图…")
+
+    def unapplied(self):
+        edited=Policy(self.mode.currentIndex(),self.pages.value(),self.calls.value(),self.cents.value())
+        return bool(self.key.text() or edited!=self.api.meter.status()[0] or
+                    self.reading.isChecked()!=bool(self.api.reading_token) or
+                    self.auto.isChecked()!=(self.api.auto_generation==self.api.generation))
+
+    def test_right(self):
+        if self.busy or not runtime.formal():return
+        self.reset_candidate()
+        token=self.api.reading_token
+        if self.unapplied():
+            self.message.setText("未调用 · 设置有改动，请先点应用设置。")
+            return
+        if not token:
+            self.message.setText("未调用 · "+reading_cloud.unavailable(self.api))
+            return
+        if self.mode.currentIndex()!=2:
+            self.message.setText("未调用 · 智能混合会跳过清晰行。要核对合成图，请先应用云端优先。")
+            return
+        if QMessageBox.question(self,"允许右键合成自检？",
+                "仅发送程序新绘的蓝色毛巾商品行至 DeepSeek Flash，最多 1 次，预占 1.6384 分。"
+                "将按右键流程写入并回读临时表，不使用订单，不启动打印。",
+                QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+        from .. import product_probe
+        self.run(lambda cancel:product_probe.run(self.api,token,cancel),self.message.setText,
+                 "正在读取合成面单、核对商品图和临时表…")
+
     def test(self,checked=False,*,ocr=False):
         if not runtime.formal():return
         self.reset_candidate()
-        if self.mode.currentIndex()!=self.api.meter.status()[0].mode or self.key.text():
+        if self.unapplied():
             self.message.setText("请先应用设置")
             return
         if not self.api.key() or self.mode.currentIndex()==0:
@@ -307,14 +399,24 @@ class RecognitionDialog(QDialog):
                                 QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
             return
         generation=self.api.generation
-        def show(line):
-            m=match_line(line)
-            self.message.setText("已连接，合成图核对通过。" if m and (m["name"],m["qty"])==("茶杯","2")
-                                 else "已连接，合成图读数需核对。")
         def test_image(cancel):
-            if ocr:return self.api.ocr(test_png(),cancel=cancel,generation=generation)
-            return self.api.verify(test_png(),cancel=cancel,generation=generation,fast=True).get("line","")
-        self.run(test_image,show,"测试合成图片中…")
+            before=self.api.activity()
+            line="商品名称：茶杯【2件】"
+            label="OCR" if ocr else "Flash"
+            try:
+                if ocr:
+                    actual=self.api.ocr(test_png(),cancel=cancel,generation=generation)
+                    validate(actual,line)
+                    if actual!=line:raise CloudError("OCR 未逐字读出标准答案")
+                else:
+                    answer=self.api.verify(test_png(),cancel=cancel,generation=generation,fast=True)
+                    validate(line,line,answer)
+            except CloudError as exc:
+                origin="已请求" if self.api.activity()[0]>before[0] else "缓存" if self.api.activity()[1]>before[1] else "未调用"
+                return f"{label} 自测失败 · {origin} · {exc}"
+            origin="已连接" if self.api.activity()[0]>before[0] else "会话缓存，本次未联网"
+            return f"{label} · {origin} · 茶杯 2 件核对通过。右键授权和写入请用「右键合成自检」。"
+        self.run(test_image,self.message.setText,"测试合成图片中…")
 
     def preview(self):
         self.reset_candidate()

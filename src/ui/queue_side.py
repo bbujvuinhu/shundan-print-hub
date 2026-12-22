@@ -5,14 +5,15 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import Qt, QModelIndex
-from PySide6.QtGui import QPixmap,QPainter,QShortcut,QKeySequence
+from PySide6.QtGui import QPixmap,QShortcut,QKeySequence
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel, QPushButton, QComboBox,
-    QGraphicsView, QGraphicsScene, QTableWidget,QTableWidgetItem,QHeaderView,
+    QTableWidget,QTableWidgetItem,QHeaderView,
     QAbstractItemView, QLineEdit, QSizePolicy, QStackedWidget,QCheckBox)
 from .. import desk_queue as queue, runtime, manifest, review_edit
 from ..history_db import compute_file_sha256
 from ..models import ProductItem
+from .verification import build_tools
 
 
 def action(layout,label,fn,primary=False):
@@ -57,45 +58,14 @@ def add(t,values):
         t.setItem(i,j,cell)
 
 
-class Original(QGraphicsView):
-    def __init__(self):
-        super().__init__()
-        self.setScene(QGraphicsScene(self))
-        self.setMinimumSize(130,70)
-        self.setDragMode(self.DragMode.ScrollHandDrag)
-        self.setTransformationAnchor(self.ViewportAnchor.AnchorUnderMouse)
-        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        self.setAccessibleName("完整原件，滚轮缩放，拖动平移")
-        self.full=True
-
-    def fit(self):
-        self.full=True
-        if self.scene().items():
-            self.fitInView(self.sceneRect(),Qt.AspectRatioMode.KeepAspectRatio)
-
-    def zoom(self,k):
-        self.full=False
-        if .055<self.transform().m11()*k<6:
-            self.scale(k,k)
-
-    def wheelEvent(self,e):
-        self.zoom(1.22 if e.angleDelta().y()>0 else 1/1.22)
-        e.accept()
-
-    def resizeEvent(self,e):
-        super().resizeEvent(e)
-        if self.full:
-            self.fit()
-
-
-def render(r):
+def render(r, width):
     path=runtime.local(Path(r.source_path))
     if not path.is_file() or compute_file_sha256(path)!=r.file_sha256:
         return b""
     if r.source_format=="XPS":
         from ..preview_worker import get_default_preview_worker
         out=get_default_preview_worker().render_file_page(path,r.page_index,page_id=r.page_id,
-            dpi=300,max_width=1440,trim_margins=False,timeout_sec=15)
+            display_width=width,trim_margins=False,timeout_sec=15)
         png=out.png_bytes if out.ok else b""
     else:
         # Only a known, self-contained raster can be displayed as an original.
@@ -115,8 +85,8 @@ class Side(QFrame):
         self.db=w.history_db
         queue.install(self.db)
         self.setObjectName("QueueSummary")
-        self.setFixedWidth(390)
-        self.setSizePolicy(QSizePolicy.Policy.Fixed,QSizePolicy.Policy.Ignored)
+        self.setMinimumWidth(306)
+        self.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Ignored)
         root=QVBoxLayout(self)
         root.setContentsMargins(9,6,9,7)
         root.setSpacing(5)
@@ -125,6 +95,7 @@ class Side(QFrame):
         self.title.setProperty("role","section-title")
         self.title.setTextFormat(Qt.TextFormat.PlainText)
         self.title.setMinimumWidth(40)
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         line.addWidget(self.title,1)
         self.back=action(line,"返回批次",self.batch)
         self.collapse=action(line,"收起",self.dismiss)
@@ -157,18 +128,32 @@ class Side(QFrame):
 
     def build_image(self):
         self.image,v=self.pane()
-        r=row(v)
-        self.less=action(r,"－",lambda:self.view.zoom(.8))
-        self.more=action(r,"＋",lambda:self.view.zoom(1.25))
-        self.fit=action(r,"适配",lambda:self.view.fit())
+        self.link_bar=QWidget()
+        bar=QHBoxLayout(self.link_bar)
+        bar.setContentsMargins(0,0,0,0)
+        bar.setSpacing(4)
+        self.origin=QComboBox()
+        self.origin.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.origin.setMinimumContentsLength(5)
+        self.origin.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+        self.origin.currentIndexChanged.connect(self.open_link)
+        bar.addWidget(self.origin,1)
+        self.print_sheet=action(bar,"单打详单",self.print_attachment)
+        self.split_sheet=action(bar,"拆分",self.detach)
+        self.split_sheet.setToolTip("恢复为独立待核页，保留主单人工修订，停止自动关联")
+        self.attachment_job=""
+        v.addWidget(self.link_bar)
+        self.link_bar.hide()
+        r=build_tools(self,v)
         self.fix=action(r,"改商品",self.edit)
-        self.view=Original()
-        v.addWidget(self.view,1)
+        self.view.enlarge.connect(lambda:self.w.split.toggle_large(self.view))
+        self.view.sharper.connect(self.sharpen)
         self.edit_box=QWidget()
         f=QVBoxLayout(self.edit_box)
         f.setContentsMargins(0,0,0,0)
         f.setSpacing(4)
         self.items=QComboBox()
+        self.items.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.items.currentIndexChanged.connect(self.fill)
         f.addWidget(self.items)
         fields=row(f)
@@ -185,6 +170,7 @@ class Side(QFrame):
         self.edit_box.hide()
         self.message=QLabel()
         self.message.setWordWrap(True)
+        self.message.setMaximumHeight(40)
         self.message.setTextFormat(Qt.TextFormat.PlainText)
         v.addWidget(self.message)
 
@@ -239,21 +225,25 @@ class Side(QFrame):
             self.print_flow.invalidate()
         if self.isHidden():
             self.saved_x=self.w.table_view.horizontalScrollBar().value()
-        self.w.set_drawer_visible(False,user_action=False)
-
+        if not self.w.detail_drawer.isHidden():
+            self.w.set_drawer_visible(False,user_action=False)
+        if widget is not self.image:
+            self.job = self.pid = ""
+            self.request = None
+            self.view.clear_page()
+            self.w.split.expanded = False
+        self.setMinimumWidth(306 if widget is self.image else 364)
         self.back.setVisible(back)
         self.stack.setCurrentWidget(widget)
         self.title.setText(title)
         self.title.setToolTip(title)
         self.show()
-        self.adapt()
+        self.w.split.place()
 
     def adapt(self):
         w=self.w
-        self.setFixedWidth(max(338,min(453,int(w.width()*.325))))
-        tight=not self.isHidden() and w.width()<1320
-        small=not self.isHidden() and w.width()<1180
-        compact_sort=not self.isHidden() and w.width()<1460
+        left=w.split.queue.width()
+        compact_sort=left<810 and (not self.isHidden() or not w.detail_drawer.isHidden())
         if compact_sort and not hasattr(self,"saved_columns"):
             self.saved_columns=w.table_view.export_column_config()
             w.table_view.expanded_widths=self.saved_columns.widths
@@ -267,15 +257,7 @@ class Side(QFrame):
         elif not compact_sort and hasattr(self,"saved_columns"):
             w.table_view.apply_column_config(self.saved_columns)
             del self.saved_columns,w.table_view.expanded_widths
-        for x in (w.btn_proof,w.btn_dispatch,w.list_label,w.btn_group_carrier):
-            x.setVisible(not small)
-        w.btn_toggle_drawer.setVisible(not small)
-        w.cb_rules.setVisible(not small)
-        w.summary.setVisible(not small)
-        w.intro.setVisible(not small)
-        for x in w.workbench_export_rule_buttons:
-            x.setVisible(not tight)
-        if not w.workbench_export_rule_buttons: w.btn_export_xlsx.setVisible(not tight)
+        w.fit_queue_controls(left)
 
     def dismiss(self):
         if self.isHidden():
@@ -286,10 +268,10 @@ class Side(QFrame):
             self.assistant.clear_ref()
         if self.print_flow.snapshot is not None:
             self.print_flow.invalidate()
-        self.adapt()
+        self.w.split.place()
         self.job=self.pid=""
         self.request=None
-        self.view.scene().clear()
+        self.view.clear_page()
         self.w.table_view.setFocus()
         self.w.table_view.horizontalScrollBar().setValue(getattr(self,"saved_x",0))
 
@@ -310,7 +292,7 @@ class Side(QFrame):
         self.source=deepcopy(r)
         self.job=""
         self.edit_box.hide()
-        self.view.scene().clear()
+        self.view.clear_page()
         self.message.setText("正在读取原件…")
         name=r.tracking_no or f"原件 {pid[3:9]} · 第 {r.page_index} 页"
         if back:
@@ -330,46 +312,133 @@ class Side(QFrame):
                   any(p["pid"]==pid and p.get("seq") and p.get("reason")!="补打不新增备货"
                       and p.get("status") in ("已提交","人工确认","模拟") and not p.get("lock")
                       and len(p.get("goods",()))<=1 for p in self.history["pages"]+self.history["excluded"]))))
-        self.request=self.source
+        from ..detail_links import members
+        self.main_source=deepcopy(r)
+        self.can_fix=not self.fix.isHidden()
+        self.pages=members(self.db,pid) if r.detail.get("pages") else []
+        self.link_bar.setVisible(bool(self.pages))
+        self.split_sheet.setVisible(not archived and not self.history and r.batch_state=="pending")
+        self.origin.blockSignals(True)
+        self.origin.clear()
+        self.origin.addItem(f"主面单 · 原页 {r.page_index}")
+        for i,page in enumerate(self.pages,1):
+            kind="同作业" if page.file_sha256==r.file_sha256 else "另作业"
+            self.origin.addItem(f"详单 {i}/{len(self.pages)} · {kind} P{page.page_index}")
+            self.origin.setItemData(i,f"{kind} · 原件 {page.file_sha256[:8]} · 第 {page.page_index} 页",Qt.ToolTipRole)
+        self.origin.blockSignals(False)
+        self.print_sheet.setEnabled(runtime.formal() and not self.attachment_job)
+        self.request=(self.source,self.view.target())
         self.render_next()
+
+    def open_link(self,index):
+        if index<0 or index>len(self.pages): return
+        self.source=deepcopy(self.pages[index-1] if index else self.main_source)
+        self.fix.setVisible(not index and self.can_fix)
+        self.edit_box.hide()
+        self.job=""
+        self.view.clear_page()
+        self.message.setText("正在核对关联原件…")
+        self.request=(self.source,self.view.target())
+        self.render_next()
+
+    def detach(self):
+        from PySide6.QtWidgets import QMessageBox
+        from ..detail_links import separate
+        if self.print_flow.locked or self.attachment_job: return
+        pid=self.pid
+        pages=[r.page_id for r in self.pages]
+        if QMessageBox.question(self,"拆分商品详单","恢复独立待核页并停止自动合并？人工修订保留，自动补入的商品还原。",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+            return
+        try:
+            self.w.refresh_links(separate(self.db,pid,pages))
+            self.w.toast.success("已恢复独立待核页，未改变打印记录")
+        except Exception:
+            self.w.toast.warning("已锁定或原件变化，未拆分")
+
+    def print_attachment(self):
+        from PySide6.QtWidgets import QMessageBox
+        from .. import detail_links,xps_print
+        runtime.require_formal()
+        printer=self.w.cb_printer.currentText().strip()
+        if self.attachment_job or self.print_flow.locked: return
+        pid=self.pid
+        ids=[r.page_id for r in self.pages]
+        if not printer or not ids:
+            self.w.toast.warning("请选择目标打印机并打开已合并的原件")
+            return
+        if QMessageBox.question(self,"仅打印商品详单",
+                f"向 {printer} 单独发送尾号 {self.main_source.tracking_no[-4:]} 的 {len(ids)} 页详单一份？不重打主面单，不计发货数。",
+                QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+            return
+        if printer!=self.w.cb_printer.currentText().strip() or pid!=self.pid or not self.w._preflight_physical_printer(printer):
+            return
+        def work():
+            output=detail_links.bundle(self.db,pid,ids)
+            self.db.add_operation_log("detail",item_count=0,status="requested",summary=f"用户单独请求打印详单 {len(ids)} 页，未重打主面单")
+            result=xps_print.print_xps_bytes(output,printer,job_name="顺单 · 单独商品详单")
+            ok=bool(result.get("ok"))
+            self.db.add_operation_log("detail",item_count=0,status="submitted" if ok else "unknown",
+                summary="详单已提交" if ok else "详单未确认，请核对设备")
+            return ok
+        self.print_sheet.setEnabled(False)
+        self.attachment_job=self.w.async_jobs.submit_dispatch(work)
+
+    def sharpen(self, width):
+        if self.pid and self.source.source_format=="XPS" and self.view.isVisible():
+            self.request=(self.source,width)
+            self.render_next()
 
     def render_next(self):
         if self.busy or not self.request:
             return
-        target,self.request=self.request,None
-        self.job=self.busy=self.w.async_jobs.submit_dispatch(lambda:render(target))
+        (target,width),self.request=self.request,None
+        self.pending_width=width
+        self.job=self.busy=self.w.async_jobs.submit_dispatch(lambda:render(target,width))
 
     def done(self,jid,kind,data):
+        if jid==self.attachment_job:
+            self.attachment_job=""
+            self.print_sheet.setEnabled(runtime.formal())
+            if data: self.w.toast.success("仅详单已提交，未重复发货")
+            else: self.w.toast.warning("详单未确认，请检查原件和设备，未自动重试")
+            return
         if jid!=self.busy:
             return
         self.busy=""
-        if jid==self.job and self.pid and not self.isHidden():
+        if jid==self.job and self.pid and not self.isHidden() and self.stack.currentWidget() is self.image:
             pm=QPixmap()
-            self.view.scene().clear()
             rec=self.w.table_model.get_record(self.pid)
+            if self.source.page_id!=self.pid:
+                from ..detail_links import members
+                rec=next((r for r in members(self.db,self.pid) if r.page_id==self.source.page_id),None)
+                if not rec: data=b""
             if rec and (rec.file_sha256,rec.page_index,rec.source_path)!=(self.source.file_sha256,
                     self.source.page_index,self.source.source_path):
                 data=b""
             if data and pm.loadFromData(data):
-                self.view.scene().addPixmap(pm)
-                self.view.setSceneRect(self.view.scene().itemsBoundingRect())
-                self.view.fit()
-                if getattr(self,"read_y",0):
-                    self.view.zoom(min(4,self.view.viewport().width()/max(1,pm.width()*self.view.transform().m11())*.97))
-                    self.view.centerOn(pm.width()/2,pm.height()*self.read_y/1000)
-                self.message.setText("原件 · 滚轮缩放，适配看全图")
-                if self.amendment:
-                    n=self.amendment
-                    self.message.setText(f"印后更正 · {n['name']} {n['spec']} × {n['qty']}，印时记录不变")
+                first=self.view.item is None
+                self.view.display(pm,self.pending_width)
+                if first:
+                    if getattr(self,"read_y",0):
+                        self.view.fit_width()
+                        self.view.centerOn(pm.width()/2,pm.height()*self.read_y/1000)
+                    self.message.setText((self.origin.currentText()+" · "+self.source.file_sha256[:8])
+                        if self.pages else ("等待同号详单 · 主面单可照常打印" if "等待详单" in self.source.product_issue
+                        else "滚轮缩放 · 拖动平移 · 双击大图"))
+                    if self.amendment:
+                        n=self.amendment
+                        self.message.setText(f"印后更正 · {n['name']} {n['spec']} × {n['qty']}，印时记录不变")
             else:
+                self.view.clear_page()
                 self.message.setText("原件缺失、已变或格式不能完整预览")
         self.render_next()
 
     def failed(self,jid,kind,error):
-        if jid==self.busy:
+        if jid==self.busy or jid==self.attachment_job:
             self.done(jid,kind,b"")
 
     def edit(self):
+        if self.pid!=self.source.page_id:return
         if self.w.reader.box.isVisible() and not self.w.reader.focus_page(self.pid):
             self.edit_box.hide()
             self.message.setText("当前筛选外，请切回原件所在范围后修改")
@@ -413,6 +482,7 @@ class Side(QFrame):
             rec.selected=self.w.table_model.get_record(self.pid).selected
             self.w.table_model.update_record_in_place(rec)
             self.source=deepcopy(rec)
+            self.main_source=deepcopy(rec)
             self.edit_box.hide()
             self.message.setText("商品已保存，原件不变")
             self.w.reader.corrected(rec)
@@ -423,7 +493,7 @@ class Side(QFrame):
         prev=self.waves.currentData()
         self.open(self.goods,"批次商品")
         self.pid=self.job=""
-        self.view.scene().clear()
+        self.view.clear_page()
         self.waves.blockSignals(True)
         self.waves.clear()
         self.waves.addItem("当前队列 · 全部待打","")

@@ -170,6 +170,7 @@ class PersistentRapidOcrPackWorker:
         request_timeout_sec: float = 25.0,
     ) -> None:
         self.worker_exe = Path(worker_exe).resolve()
+        self.benchmark = False
         self.idle_timeout_sec = float(idle_timeout_sec)
         self.request_timeout_sec = float(request_timeout_sec)
         self._lock = threading.RLock()
@@ -184,7 +185,10 @@ class PersistentRapidOcrPackWorker:
         return proc.pid if proc is not None and proc.poll() is None else None
 
     def _spawn_locked(self) -> subprocess.Popen[bytes]:
-        cmd = [str(self.worker_exe), "--idle-timeout", str(int(max(60, self.idle_timeout_sec))), "--threads", "1"]
+        # Bound inference to one worker. Reserve headroom for receiving and printing.
+        from .ocr_choice import cores
+        threads = min(3, max(1, cores() // 3))
+        cmd = [str(self.worker_exe), "--idle-timeout", str(int(max(60, self.idle_timeout_sec))), "--threads", str(threads)]
         env = os.environ.copy()
         env.pop("DEEPSEEK_API_KEY", None)
         env.pop("DASHSCOPE_API_KEY", None)
@@ -207,7 +211,8 @@ class PersistentRapidOcrPackWorker:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=env,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                           | (getattr(subprocess,"BELOW_NORMAL_PRIORITY_CLASS",0) if self.benchmark else 0)),
         )
         self._proc = proc
         self._last_used = time.monotonic()
@@ -646,6 +651,7 @@ class OcrEngineManager:
         self._pack_worker: PersistentRapidOcrPackWorker | None = None
         self._pack_dir: Path | None = None
         self._pack_exe: Path | None = None
+        self.candidate = None
         self._local_rapid_engine: Any = None
         self._local_rapid_checked = False
         self._winrt_worker: PersistentWindowsOcrWorker | None = None
@@ -665,6 +671,16 @@ class OcrEngineManager:
 
         with _LIVE_MANAGERS_LOCK:
             _LIVE_MANAGERS.append(weakref.ref(self))
+
+    def switch_candidate(self, choice):
+        with self._lock:
+            previous = self.candidate
+            if previous is choice:
+                return
+            self.candidate = choice
+            self.detect_engine(refresh=True)
+        if previous:
+            previous[0].cleanup()
 
     def _probe_winrt_available(self, *, force: bool = False) -> bool:
         if os.name != "nt":
@@ -703,6 +719,16 @@ class OcrEngineManager:
         """快速检测当前可用 OCR 引擎与统计指标（默认不拉起 PowerShell，0 阻塞）。"""
         with self._lock:
             pack_dir, pack_exe = find_ocr_pack_worker()
+            if self.candidate:
+                selected = self.candidate[1]
+                if selected.is_file():
+                    pack_dir, pack_exe = selected.parent, selected
+                else:
+                    old,self.candidate=self.candidate,None
+                    if self._pack_worker:
+                        self._pack_worker.shutdown()
+                        self._pack_worker=None
+                    old[0].cleanup()
             if refresh or pack_exe != self._pack_exe:
                 self._revision = None
                 self._epoch += 1
@@ -922,23 +948,29 @@ class OcrEngineManager:
             if self._pack_exe is None:
                 self._pack_dir, self._pack_exe = find_ocr_pack_worker()
             pack_exe = self._pack_exe
-
-        if pack_exe is not None:
-            with self._lock:
+            if pack_exe is not None:
                 if self._pack_worker is None or self._pack_worker.worker_exe != pack_exe:
                     if self._pack_worker is not None:
                         self._pack_worker.shutdown()
                     self._pack_worker = PersistentRapidOcrPackWorker(pack_exe)
                 worker = self._pack_worker
 
-            resp = worker.send_command(
-                {
+        if pack_exe is not None:
+            try:
+                if self.candidate and self.candidate[1]==pack_exe and worker.pid is None:
+                    from .ocr_choice import NAME, MODEL, MODEL_SIZE, checked
+                    model = pack_exe.parent/"_internal"/"rapidocr_onnxruntime"/"models"/NAME
+                    if model.stat().st_size!=MODEL_SIZE or not checked(model.read_bytes(),MODEL):
+                        raise ValueError("检测模型损坏")
+                resp = worker.send_command({
                     "cmd": "ocr",
                     "image_b64": base64.b64encode(img_bytes).decode("ascii"),
                     "use_cls": bool(use_cls),
                     "max_side_len": int(max_side_len),
-                }
-            )
+                })
+            except (OSError, ValueError):
+                # Missing DLLs, blocked execution or an unavailable temp directory.
+                resp = {"ok": False}
             dt = round((time.perf_counter() - t0) * 1000.0, 2)
             if resp.get("ok"):
                 items: list[OcrTextItem] = []
@@ -968,6 +1000,14 @@ class OcrEngineManager:
                     elapsed_ms=elapsed,
                     engine_id="rapidocr_pack",
                 )
+
+            with self._lock:
+                if self.candidate and self.candidate[1] == pack_exe:
+                    self.switch_candidate(None)
+                switched = self._pack_exe != pack_exe
+            if switched:
+                return self.recognize_image_bytes(img_bytes, use_cls=use_cls, max_side_len=max_side_len,
+                                                  allow_winrt_fallback=allow_winrt_fallback, verbatim=verbatim)
 
         # 2. 本机 Python rapidocr-onnxruntime 兜底
         if is_local_rapidocr_installed():
@@ -1067,6 +1107,9 @@ class OcrEngineManager:
             if self._winrt_worker is not None:
                 self._winrt_worker.shutdown()
                 self._winrt_worker = None
+            if self.candidate:
+                self.candidate[0].cleanup()
+                self.candidate = self._pack_exe = self._pack_dir = None
 
 
 _DEFAULT_OCR_LOCK = threading.Lock()

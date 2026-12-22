@@ -536,6 +536,8 @@ class HistoryDB:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_completed_tasks_carrier ON completed_tasks(carrier);")
             from .print_receipts import install
             install(conn)
+            from .detail_links import install as install_links
+            install_links(conn)
 
     # ------------------------------------------------------------------
     # 原件哈希查重与 active/cleared/printed 生命周期
@@ -569,6 +571,10 @@ class HistoryDB:
         if not file_hash:
             return SourceFileLoadDecision(file_hash="", action="load_new", already_printed=False)
         existing = self.get_source_file_by_hash(file_hash)
+        with self._lock:
+            if self._conn.execute("""SELECT 1 FROM detail_link l JOIN pages p ON p.page_id=l.child
+                                     WHERE p.file_hash=? LIMIT 1""",(file_hash,)).fetchone():
+                return SourceFileLoadDecision(file_hash=file_hash,action="skip_active",already_printed=False)
         in_session = active_session_hashes is not None and file_hash in active_session_hashes
         if existing is None:
             if in_session:
@@ -743,6 +749,7 @@ class HistoryDB:
             "parcel_ref": rec.parcel_ref,
             "label_location": rec.label_location,
             "label_wave": rec.label_wave,
+            "detail": rec.detail,
             "piece_index": int(rec.piece_index or 0),
             "piece_total": int(rec.piece_total or 0),
             "is_multi_piece": bool(rec.is_multi_piece),
@@ -1164,6 +1171,7 @@ class HistoryDB:
                 parcel_ref=str(merged.get("parcel_ref") or ""),
                 label_location=str(merged.get("label_location") or ""),
                 label_wave=str(merged.get("label_wave") or ""),
+                detail=dict(merged.get("detail") or {}),
                 piece_index=int(merged.get("piece_index", 0) or 0),
                 piece_total=int(merged.get("piece_total", 0) or 0),
                 is_multi_piece=bool(merged.get("is_multi_piece", False)),
@@ -2081,6 +2089,7 @@ class HistoryDB:
             shop_name=str(merged.get("shop_name") or ""),
             parcel_ref=str(merged.get("parcel_ref") or ""),
             label_wave=str(merged.get("label_wave") or ""),
+                detail=dict(merged.get("detail") or {}),
             label_location=str(merged.get("label_location") or ""),
             piece_index=int(merged.get("piece_index", 0) or 0),
             piece_total=int(merged.get("piece_total", 0) or 0),
@@ -2899,7 +2908,7 @@ class HistoryDB:
             protected_hashes: set[str] = set()
             protected_paths: set[str] = set()
             for row in self._conn.execute(
-                "SELECT DISTINCT file_hash, source_path FROM pages WHERE is_active = 1"
+                "SELECT DISTINCT file_hash, source_path FROM pages WHERE is_active = 1 OR page_id IN (SELECT child FROM detail_link JOIN pages ON owner=page_id WHERE is_active=1)"
             ).fetchall():
                 fh = str(row["file_hash"] or "").strip()
                 sp = str(row["source_path"] or "").strip()
@@ -3002,6 +3011,8 @@ class HistoryDB:
 
         # 事务清空全部历史表（严格保留 pages.is_active = 1 及对应 source_files）
         with self.batch_transaction() as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='read_preference'").fetchone():
+                conn.execute("DELETE FROM read_preference WHERE k='last_triplet'")
             conn.execute("DELETE FROM completed_tasks")
             for table in ("print_manifest","run_source","print_evidence","completed_reprint","book_stamp","book_event","desk_trial","goods_note"):
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
@@ -3010,7 +3021,7 @@ class HistoryDB:
             conn.execute("DELETE FROM print_batches")
             conn.execute("DELETE FROM operation_logs")
             conn.execute("DELETE FROM waybill_history")
-            conn.execute("DELETE FROM pages WHERE is_active = 0")
+            conn.execute("DELETE FROM pages WHERE is_active = 0 AND page_id NOT IN (SELECT child FROM detail_link JOIN pages ON owner=page_id WHERE is_active=1)")
             if protected_hashes:
                 ph = ",".join("?" for _ in protected_hashes)
                 conn.execute(f"DELETE FROM source_files WHERE file_hash NOT IN ({ph})", list(protected_hashes))

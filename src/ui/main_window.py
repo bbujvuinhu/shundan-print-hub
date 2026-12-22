@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QStackedWidget,
+    QSizePolicy,
     QStatusBar,
     QStyle,
     QStyleOptionComboBox,
@@ -145,7 +146,6 @@ from .dialogs import (
     CleanupConfirmDialog,
     DeploymentWizardDialog,
     ErpImportDialog,
-    FullPreviewDialog,
     ManualOverrideDialog,
     MisprintRecoveryDialog,
     PrintSettingsDialog,
@@ -306,9 +306,9 @@ class MainWindow(QMainWindow):
 
         # 窗口基础设置与图标
         self.setWindowTitle(APP_DISPLAY_NAME)
-        self.setMinimumSize(900, 530)
+        self.setMinimumSize(848, 410)
         available=self.screen().availableGeometry()
-        self.resize(min(1360,max(960,available.width()-24)),min(820,max(530,available.height()-44)))
+        self.resize(min(1360,available.width()-24),min(820,available.height()-44))
         self.setAcceptDrops(True)
         self._app_icon = self._load_app_icon()
         if not self._app_icon.isNull():
@@ -358,6 +358,9 @@ class MainWindow(QMainWindow):
 
         # 加载外部规则与启动恢复（先做崩溃恢复，再加载活跃队列）
         self.reload_external_rules(show_errors=False)
+        self._detail_job=""
+        self._detail_pending=set()
+        self.async_jobs.job_finished.connect(self._detail_done)
         self._startup_recover_and_restore()
         from ..desk_queue import trial_states
         trial_states(self.history_db,self.records)
@@ -482,6 +485,9 @@ class MainWindow(QMainWindow):
                     for k in ("minimize_to_tray", "privacy_redacted", "duplicate_beep", "allow_python_plugins", "auto_cleanup_enabled", "reduce_motion"):
                         if k in raw:
                             defaults[k] = bool(raw[k])
+                    share = raw.get("verification_share")
+                    if type(share) is int and 1 <= share <= 999:
+                        defaults["verification_share"] = share
                     if "auto_cleanup_days" in raw:
                         try:
                             defaults["auto_cleanup_days"] = max(1, min(365, int(raw["auto_cleanup_days"])))
@@ -516,6 +522,7 @@ class MainWindow(QMainWindow):
 
         # 右侧主内容堆叠页
         self.page_stack = QStackedWidget()
+        self.page_stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.page_workbench = self._build_workbench_page()
         self.page_rules = RulesAndSortPage(self.dirs["rules"], self)
         self.page_ledger = PrintLedgerPage(self.history_db, self)
@@ -614,6 +621,7 @@ class MainWindow(QMainWindow):
         from .reader import Reader
         self.reader=Reader(self)
         self.table_view.read_requested.connect(lambda pid:self.reader.start([pid]))
+        self.table_view.read_three_requested.connect(lambda pid:self.reader.three([pid]))
         self.mode_label = QLabel()
         self.mode_label.setStyleSheet("color:#16695C;font-weight:600")
         sb.addPermanentWidget(self.mode_label)
@@ -638,7 +646,7 @@ class MainWindow(QMainWindow):
         brand.addWidget(logo)
         brand_text = QVBoxLayout()
         brand_text.setSpacing(1)
-        app = QLabel("顺单打印工作台")
+        app = self.sidebar_name = QLabel("顺单打印工作台")
         app.setStyleSheet("color: #FFFFFF; font-size: 15px; font-weight: 700;")
         edition = QLabel(APP_EDITION)
         edition.setStyleSheet("color: #ACC1DD; font-size: 10px;")
@@ -910,11 +918,12 @@ class MainWindow(QMainWindow):
         frame=QVBoxLayout(page)
         frame.setContentsMargins(18,12,18,10)
         frame.setSpacing(9)
-        split=QHBoxLayout()
-        split.setSpacing(10)
-        frame.addLayout(split,1)
-        root=QVBoxLayout()
-        split.addLayout(root,1)
+        from .verification import WorkSplit
+        split=self.split=WorkSplit(self)
+        self.work_frame=frame
+        frame.addWidget(split,1)
+        root=self.queue_layout=QVBoxLayout(split.queue)
+        root.setContentsMargins(0,0,0,0)
         root.setSpacing(9)
 
         head = QHBoxLayout()
@@ -1014,11 +1023,16 @@ class MainWindow(QMainWindow):
         list_label.setProperty("role", "section-title")
         list_actions.addWidget(list_label)
         self.btn_goods=action(list_actions,"批次商品",lambda:self.side.batch())
-        self.btn_remove=action(list_actions,"删除所选",lambda:self.discard_selected(False))
+        self.mutations = QWidget()
+        actions = QHBoxLayout(self.mutations)
+        actions.setContentsMargins(0,0,0,0)
+        actions.setSpacing(5)
+        list_actions.addWidget(self.mutations)
+        self.btn_remove=action(actions,"删除所选",lambda:self.discard_selected(False))
         self.btn_remove.setStyleSheet("color:#BA2626")
-        self.btn_keep=action(list_actions,"按号留一",lambda:self.discard_selected(True))
+        self.btn_keep=action(actions,"按号留一",lambda:self.discard_selected(True))
         self.btn_keep.setToolTip("只删已选的同店、同批、同包复收页，保留明确的首张")
-        self.btn_undo=action(list_actions,"撤销删除",self.undo_selected)
+        self.btn_undo=action(actions,"撤销删除",self.undo_selected)
         list_actions.addStretch(1)
 
         self.btn_recent_misprint = QPushButton("错打处理")
@@ -1077,7 +1091,18 @@ class MainWindow(QMainWindow):
             ("unknown", "未知"),
             ("failed", "失败"),
         ]
+        self.filter_compact = QComboBox()
+        self.filter_compact.setAccessibleName("状态筛选")
+        self.filter_compact.setMinimumWidth(102)
+        self.filter_compact.activated.connect(lambda i:self._status_pills[self.filter_compact.itemData(i)].click())
+        row2.addWidget(self.filter_compact)
+        self.filters = QWidget()
+        filters = QHBoxLayout(self.filters)
+        filters.setContentsMargins(0,0,0,0)
+        filters.setSpacing(5)
+        row2.addWidget(self.filters)
         for key, label in pill_defs:
+            self.filter_compact.addItem(label,key)
             btn = QPushButton(label)
             btn.setProperty("pill", "true")
             btn.setCheckable(True)
@@ -1090,7 +1115,7 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda _=False, k=key: self._on_status_pill_clicked(k))
             self._status_pill_group.addButton(btn)
             self._status_pills[key] = btn
-            row2.addWidget(btn)
+            filters.addWidget(btn)
 
         # 「按快递分组」一键开关
         self.btn_group_carrier = QPushButton("快递分组")
@@ -1127,7 +1152,7 @@ class MainWindow(QMainWindow):
         self.btn_export_xlsx.clicked.connect(self._on_export_xlsx_clicked)
         list_actions.addWidget(self.btn_export_xlsx)
         self._rebuild_workbench_export_buttons()
-        list_actions.addWidget(self.btn_recent_misprint)
+        actions.addWidget(self.btn_recent_misprint)
         list_actions.addWidget(self.btn_toggle_drawer)
         root.addLayout(list_actions)
 
@@ -1144,6 +1169,7 @@ class MainWindow(QMainWindow):
         self.print_selection = QLabel("尚未勾选面单")
         self.print_selection.setProperty("role", "secondary")
         self.print_selection.setMinimumWidth(120)
+        self.print_selection.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         selected.addWidget(self.print_selection)
         output.addLayout(selected, 1)
         output.addWidget(lbl_pr)
@@ -1190,8 +1216,8 @@ class MainWindow(QMainWindow):
         self.detail_drawer.manual_override_requested.connect(self.open_manual_override_dialog)
         self.detail_drawer.preview_requested.connect(self.request_preview_for_page)
         self.detail_drawer.btn_ad.clicked.connect(self.edit_label_output)
-        self.detail_drawer.full_preview_requested.connect(self._on_full_preview_requested)
-        body_row.addWidget(self.detail_drawer)
+        self.detail_drawer.view.enlarge.connect(lambda:split.toggle_large(self.detail_drawer.view))
+        split.addWidget(self.detail_drawer)
         self._drawer_effect = QGraphicsOpacityEffect(self.detail_drawer)
         self._drawer_effect.setOpacity(1)
         self._drawer_effect.setEnabled(False)
@@ -1373,6 +1399,9 @@ class MainWindow(QMainWindow):
             timer.stop()
         self.reader.cancel.set()
         self.reader.job=""
+        if self.split.save.isActive():
+            self.split.save.stop()
+            self._save_ui_prefs()
         self.side.ai.cancel.set()
         if hasattr(self.side,"assistant"):
             self.side.assistant.cancel.set()
@@ -1411,19 +1440,99 @@ class MainWindow(QMainWindow):
             self.tray_icon.hide()
         super().closeEvent(event)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not hasattr(self, "_screen_timer"):
+            self._screen_timer = QTimer(self, interval=140, singleShot=True)
+            self._screen_timer.timeout.connect(self._fit_work_area)
+            self.windowHandle().screenChanged.connect(self._watch_screen)
+            self._watch_screen(self.screen())
+            self._screen_timer.stop()  # initial size already uses the primary work area
+
+    def _watch_screen(self, screen):
+        old = getattr(self, "_active_screen", None)
+        if old is not None:
+            try:
+                old.availableGeometryChanged.disconnect(self._work_area_changed)
+            except (RuntimeError, TypeError):
+                pass  # the old display can already have been disconnected
+        self._active_screen = screen
+        if screen:
+            screen.availableGeometryChanged.connect(self._work_area_changed)
+            self._screen_timer.start()
+
+    def _work_area_changed(self, area):
+        self._screen_timer.start()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "_screen_timer"):
+            self._screen_timer.start()
+
+    def _fit_work_area(self):
+        # Qt applies native DPI and frame changes asynchronously. Let a move finish first.
+        if not self.isVisible() or self.isMaximized() or self.isMinimized() or self.isFullScreen():
+            return
+        if QApplication.mouseButtons() & Qt.LeftButton:
+            self._screen_timer.start()
+            return
+        area = self.screen().availableGeometry()
+        frame = self.frameGeometry()
+        if not area.isValid() or area.contains(frame):
+            return
+        extra = frame.size() - self.size()
+        self.resize(min(self.width(), area.width() - extra.width() - 2),
+                    min(self.height(), area.height() - extra.height() - 2))
+        frame = self.frameGeometry()
+        self.move(max(area.left(), min(frame.left(), area.right() - frame.width() + 1)),
+                  max(area.top(), min(frame.top(), area.bottom() - frame.height() + 1)))
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        # 在 1024×640 等紧凑视口下自动让抽屉默认收起以保障 9 列表格清爽（用户仍可随时展开）
-        if (self.width() < 1100 and hasattr(self, "detail_drawer") and not self.detail_drawer.isHidden()
-                and not getattr(self, "_user_pinned_drawer", False)):
-            self.set_drawer_visible(False, user_action=False)
         self._apply_responsive_header_layout()
+
+    def fit_queue_controls(self, left):
+        # 根据左栏实际宽度收纳工具，筛选和低频动作始终可达。
+        short = self.height() < 610
+        self.queue_layout.setSpacing(5 if short else 9)
+        self.intro.setVisible(left >= 660 and not short)
+        self.summary.setVisible(left >= 805 and self.height() >= 508)
+        self.btn_proof.setVisible(left >= 558)
+        self.btn_dispatch.setVisible(left >= 660)
+        self.priority_button.setVisible(left >= 430)
+        self.list_label.setVisible(left >= 810)
+        self.btn_group_carrier.setVisible(left >= 770)
+        self.cb_rules.setVisible(left >= 880)
+        status = self.proxy_model.status_filter
+        self.filter_compact.setCurrentIndex(self.filter_compact.findData(status))
+        compact = left < self.filters.minimumSizeHint().width() + 152
+        self.filters.setVisible(not compact)
+        self.filter_compact.setVisible(compact)
+        actions = self.mutations.minimumSizeHint().width()
+        self.mutations.setVisible(left >= actions + 202)
+        exports = sum(b.sizeHint().width()+6 for b in self.workbench_export_rule_buttons) or 108
+        show_exports = left >= max(815, 306 + actions + exports)
+        for btn in self.workbench_export_rule_buttons:
+            btn.setVisible(show_exports)
+        self.btn_export_xlsx.setVisible(show_exports and not self.workbench_export_rule_buttons)
 
     def _apply_responsive_header_layout(self) -> None:
         compact = self.width() < 1180
-        if hasattr(self,"side"): self.side.adapt()
         if hasattr(self, "sidebar"):
             self.sidebar.setFixedWidth(143 if self.width() < 1050 else 166)
+            self.sidebar_name.setText("顺单" if self.width() < 1050 else "顺单打印工作台")
+            short = self.height() < 540
+            self.sidebar.layout().setContentsMargins(9,8 if short else 19,9,8 if short else 12)
+            self.sidebar.layout().setSpacing(2 if short else 5)
+            style = 'QPushButton[nav="true"] {padding:4px 6px}' if short else ''
+            if self.sidebar.styleSheet() != style:
+                self.sidebar.setStyleSheet(style)
+        if hasattr(self,"side"):
+            edge = 9 if self.width() < 1050 else 18
+            pad = 6 if self.height() < 540 else 11
+            self.work_frame.setContentsMargins(edge,pad,edge,pad)
+            self.work_frame.setSpacing(pad)
+            self.side.adapt()
         if hasattr(self, "_workbench_row1"):
             self._workbench_row1.setSpacing(10 if compact else 16)
         if hasattr(self, "cb_printer"):
@@ -1491,7 +1600,11 @@ class MainWindow(QMainWindow):
         animate = visible and user_action and self.detail_drawer.isHidden() and not self._prefs["reduce_motion"]
         self._drawer_enter.stop()
         self._drawer_effect.setEnabled(animate)
+        if not visible:
+            self.detail_drawer._remask_preview()
         self.detail_drawer.setVisible(bool(visible))
+        if hasattr(self,"side"):
+            self.split.place()
         if animate:
             self._drawer_enter.start()
         self.btn_toggle_drawer.blockSignals(True)
@@ -1520,6 +1633,9 @@ class MainWindow(QMainWindow):
         self.lbl_status_left.setText(message or f"处理中 {cur}/{total}")
 
     def _on_async_failed(self, _job_id: str, kind: str, error_msg: str) -> None:
+        if _job_id==getattr(self,"_detail_job",None):
+            self._detail_job=""
+            self.toast.warning("旧队列详单未能全部核对，保留原件，请重开检查")
         if kind == "thermal" or (hasattr(self,"reader") and _job_id==self.reader.job):
             return
         if kind=="print" and runtime.formal():
@@ -1557,6 +1673,10 @@ class MainWindow(QMainWindow):
                 if rec.file_sha256:
                     self._active_session_hashes.add(rec.file_sha256)
             self.table_model.set_records(active_pages)
+            if any(r.source_format=="XPS" and not r.detail for r in active_pages):
+                from ..detail_links import upgrade
+                enabled=self.print_settings_store.ocr_enabled
+                self._detail_job=self.async_jobs.submit_dispatch(lambda:upgrade(self.history_db,enabled))
             self.refresh_goods_review()
             resume = [r for r in active_pages if r.product_issue == "待补识别" and not r.manual_verified]
             if resume and self.print_settings_store.ocr_enabled:
@@ -2145,8 +2265,9 @@ class MainWindow(QMainWindow):
             self.lbl_status_left.setText(f"部分文件解析失败：{errors[0]}")
         else:
             self._set_ready_status_text()
-        if errors:
+        if errors and not res.get("protected_count"):
             self.toast.error(f"部分文件解析失败：{errors[0]}")
+        self.refresh_links(res.get("linked"))
         # Stage 2：若有缺商品/缺省市且含位图或转曲字形的页面，自动走后台异步 ROI OCR 流水线无闪烁补全
         ocr_pending: list[WaybillRecord] = list(res.get("ocr_pending_records") or [])
         if new_recs and (res.get("live") or not self.table_model.mutations_paused):
@@ -2192,6 +2313,17 @@ class MainWindow(QMainWindow):
             self.page_settings.refresh_operation_logs()
             self.page_settings.refresh_ocr_status()
 
+        if res.get("protected_count"):
+            self._protected_import_warning(res["protected_count"])
+
+    def _protected_import_warning(self, count):
+        from ..vault import PROTECTED_IMPORT
+        message = f"{count} 份{PROTECTED_IMPORT}"
+        self.lbl_status_left.setText(message)
+        self.toast.warning(message, duration_ms=9000)
+        if self.on_home():
+            self.home.message(message)
+
     def load_xps_files(
         self,
         paths: Sequence[Path],
@@ -2205,9 +2337,16 @@ class MainWindow(QMainWindow):
         parsed: list[WaybillRecord] = []
         files_to_register: list[tuple[str, str, str, str]] = []
 
+        from .. import vault
+        rejected = 0
         for raw_p in paths:
             fpath = Path(raw_p)
             if not fpath.is_file():
+                continue
+            try:
+                vault.check_import_file(fpath)
+            except vault.ProtectedOriginal:
+                rejected += 1
                 continue
             fhash = compute_file_sha256(fpath)
             decision = self.history_db.check_source_file_load_status(
@@ -2226,6 +2365,8 @@ class MainWindow(QMainWindow):
             stype = "raw" if recs and (recs[0].source_format or "").upper() == "RAW" else "xps"
             files_to_register.append((fhash, fpath.name, str(fpath.resolve()), stype))
 
+        if rejected:
+            self._protected_import_warning(rejected)
         if not parsed:
             return 0
 
@@ -2258,6 +2399,11 @@ class MainWindow(QMainWindow):
                     fhash, fname, fpath_s, received_at=now_str, source_type=stype
                 )
             self.history_db.record_received_batch(parsed, received_at=now_str)
+            from ..detail_links import reconcile
+            linked=reconcile(self.history_db,parsed)
+            if linked:
+                latest={r.page_id:r for r in self.history_db.load_active_pages()}
+                parsed=[latest.get(r.page_id,r) for r in parsed if r.page_id in latest]
             dup_n = sum(1 for r in parsed if r.is_duplicate)
             rev_n = sum(1 for r in parsed if r.needs_review)
             extra = []
@@ -2285,6 +2431,7 @@ class MainWindow(QMainWindow):
             for r in parsed:
                 r.selected=False
         self.table_model.append_records(parsed)
+        self.refresh_links(linked)
         for rec in self.shipping.reconcile(self.records):
             self.table_model.update_record_in_place(rec)
         self._refresh_dispatch()
@@ -2847,6 +2994,9 @@ class MainWindow(QMainWindow):
         return self._reprocess_job
 
     def _on_async_reprocess_finished(self, _job_id: str, page_id: str, updated_rec: WaybillRecord) -> None:
+        if getattr(updated_rec,"_linked",None):
+            self.refresh_links(updated_rec._linked)
+            return
         version = getattr(updated_rec, "_committed_field_version", "")
         if not version or (self.history_db.get_page(page_id) or {}).get("field_version") != version:
             # A late or discarded reply must not leave a perpetual loading
@@ -2869,6 +3019,9 @@ class MainWindow(QMainWindow):
         self._update_counters_and_badges()
 
     def _on_async_ocr_backfill_page_ready(self, _job_id: str, page_id: str, updated_rec: WaybillRecord) -> None:
+        if getattr(updated_rec,"_linked",None):
+            self.refresh_links(updated_rec._linked)
+            return
         version = getattr(updated_rec, "_committed_field_version", "")
         if not version or self.history_db.document_updated_record(page_id, version) is None:
             return
@@ -2962,7 +3115,7 @@ class MainWindow(QMainWindow):
                 return PreviewRenderResult(
                     ok=bool(png),
                     png_bytes=png,
-                    cache_hit=False,
+                    from_cache=False,
                     error="" if png else "无预览图",
                 )
 
@@ -2975,17 +3128,24 @@ class MainWindow(QMainWindow):
                 from ..ad_footer import render, encode
                 return PreviewRenderResult(ok=True,png_bytes=encode(render(spec)))
 
+        if custom_render is None:
+            from .queue_side import render
+            source=deepcopy(rec)
+            def custom_render(*args, max_width, **kwargs):
+                png=render(source,max_width)
+                return PreviewRenderResult(ok=bool(png),png_bytes=png)
+        self.detail_drawer.source_stamp=(rec.file_sha256,rec.source_path,rec.page_index)
         return self.async_jobs.submit_preview(
-            rec.source_path,
-            rec.page_index,
-            page_id=page_id,
-            dpi=150,
-            max_width=720,
-            render_fn=custom_render,
+            rec.source_path, rec.page_index, page_id=page_id,
+            max_width=self.detail_drawer.display_width, render_fn=custom_render,
+            on_error=lambda _:self.detail_drawer.show_preview_png(page_id,None),
         )
 
     def _on_async_preview_ready(self, key: str, _gen: int, result: PreviewRenderResult) -> None:
-        if result.ok and result.png_bytes:
+        current = self.table_model.get_record(key)
+        if current is None or (current.file_sha256,current.source_path,current.page_index) != self.detail_drawer.source_stamp:
+            self.detail_drawer.show_preview_png(key,None,error="原件已变，请重新选择。")
+        elif result.ok and result.png_bytes:
             self.detail_drawer.show_preview_png(key, result.png_bytes)
         else:
             self.detail_drawer.show_preview_png(key, None, error=result.error or "预览渲染失败")
@@ -2997,10 +3157,6 @@ class MainWindow(QMainWindow):
         if rec is not None:
             self.detail_drawer.set_record(rec)
             self.detail_drawer.request_hd_preview(skip_confirm=False)
-
-    def _on_full_preview_requested(self, title: str, png_bytes: bytes) -> None:
-        dlg = FullPreviewDialog(title, png_bytes, parent=self)
-        dlg.exec()
 
     def _on_remove_single_page(self, page_id: str) -> None:
         removed = self.table_model.remove_page(page_id)
@@ -4322,6 +4478,16 @@ class MainWindow(QMainWindow):
 
     def _show_more_queue_menu(self) -> None:
         menu = QMenu(self)
+        from .update_dialog import open_updates
+        menu.addAction("检查更新", lambda: open_updates(self))
+        menu.addSeparator()
+        if self.mutations.isHidden():
+            for btn in (self.btn_remove,self.btn_keep,self.btn_undo):
+                if not btn.isHidden():
+                    menu.addAction(btn.text(),btn.click).setEnabled(btn.isEnabled())
+        for btn in (self.btn_proof,self.btn_dispatch,self.btn_group_carrier):
+            if btn.isHidden():
+                menu.addAction(btn.text(),btn.click)
         from .priority import add_actions
         add_actions(self, menu)
         from .reader import checked
@@ -4335,6 +4501,12 @@ class MainWindow(QMainWindow):
             if ids==checked(self):self.reader.start(ids)
             else:self.reader.note("筛选或勾选已变，请重新打开更多")
         read.triggered.connect(run)
+        for label,fill in [("三行读取",False),("三行读取并补空商品",True)]:
+            mode=menu.addAction(f"AI 读写 · {label}（勾选 {len(ids)} 张）")
+            mode.setEnabled(bool(ids) and not self.reader.job)
+            mode.triggered.connect(lambda _,fill=fill:self.reader.three(ids,fill) if ids==checked(self)
+                            else self.reader.note("筛选或勾选已变化，请重开菜单"))
+        menu.addAction("查看三行结果与加密副本…",self.reader.report)
         menu.addSeparator()
         menu.addAction(self.btn_recognition.text(),self.open_recognition)
         act_erp = QAction("导入 ERP 订单表补全商品/SKU…", menu)
@@ -4361,9 +4533,6 @@ class MainWindow(QMainWindow):
 
         menu.addSeparator()
 
-        from .update_dialog import open_updates
-        menu.addAction("检查更新", lambda: open_updates(self))
-        menu.addSeparator()
         act_clear = QAction("清空当前工作台队列", menu)
         act_clear.triggered.connect(self._on_clear_all_confirmed)
         menu.addAction(act_clear)
@@ -4671,7 +4840,60 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _detail_done(self,jid,kind,result):
+        if jid==self._detail_job:
+            self._detail_job=""
+            self.refresh_links(result)
+
+    def refresh_links(self,ids):
+        if not ids: return
+        model=self.table_model
+        if model.mutations_paused:
+            self._detail_pending.update(ids)
+            if not getattr(self,"_detail_timer",None):
+                self._detail_timer=QTimer(self,singleShot=True)
+                self._detail_timer.timeout.connect(self._flush_details)
+            self._detail_timer.start(150)
+            return
+        rows=self.history_db.load_active_pages()
+        current={r.page_id:r for r in rows}
+        focus=self.table_view.current_page_id()
+        source=self.side.pid
+        target=next((r.page_id for r in rows if r.page_id in ids and r.detail.get("pages")),None)
+        model.remove_pages(set(ids)-current.keys(),emit_order=False)
+        restored=[]
+        for r in rows:
+            if r.page_id not in ids: continue
+            prev=model.get_record(r.page_id)
+            if prev:
+                r.selected=prev.selected and not r.needs_review and r.batch_state=="pending"
+                model.update_record_in_place(r)
+            else:
+                r.selected=False
+                restored.append(r)
+        if restored:
+            model.append_records(restored)
+            rank={r.page_id:i for i,r in enumerate(rows)}
+            model.reorder_records(sorted(self.records,key=lambda r:rank.get(r.page_id,len(rank))),emit_order=False)
+        self.side.print_flow.invalidate()
+        if focus in ids and (focus in current or target):
+            self.table_view.select_page_id(focus if focus in current else target,scroll=False)
+        if source in ids and not self.side.isHidden():
+            if source in current or target:
+                self.side.original(source if source in current else target)
+            else:
+                self.side.dismiss()
+        self._refresh_dispatch()
+        self._refresh_current_drawer()
+        if target:
+            self.lbl_status_left.setText("同号详单已合并 · 点击运单号可查看、单打或拆分")
+
+    def _flush_details(self):
+        pending,self._detail_pending=self._detail_pending,set()
+        self.refresh_links(pending)
+
     def _on_pending_mutations_flushed(self, appended: int, updated: int) -> None:
+        self._flush_details()
         parts = []
         if appended:
             parts.append(f"合入 {appended} 张新单")
@@ -4807,6 +5029,7 @@ class MainWindow(QMainWindow):
         self.print_selection.setText(tip)
         self.print_selection.setToolTip(tip)
         self.btn_direct.setToolTip(tip+"。仅本次勾选授权，按原件打印，不登记发货。")
+        self.fit_queue_controls(self.split.queue.width())
         if hasattr(self, "lbl_status_right"):
             if vis_total > 0:
                 self.lbl_status_right.setText(f"已选 {vis_checked}/{vis_total} 单")

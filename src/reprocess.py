@@ -303,6 +303,17 @@ def reprocess_page(
         except UnsupportedFormatError as exc:
             raise ValueError(f"原件不是有效 XPS 文件: {exc}") from exc
 
+    if src_fmt=="XPS":
+        from .detail_sheet import read as read_detail
+        from .image_xps import ImageResources
+        if record.detail.get("pages"):
+            raise ValueError("已关联商品详单，需重新识别时请先拆分")
+        for i,part,xml in load_xps_pages_with_parts(data,only_page=page_idx):
+            if i==page_idx:
+                read_detail(fresh,data,part,xml,ImageResources(data),ocr=enable_ocr,refresh=True)
+                if record.detail.get("blocked"): fresh.detail["blocked"]=True
+                record.detail=fresh.detail
+                break
     # 已核正字段（包括明确留空）及订单明细不可被整页重跑覆盖。
     keep_goods = record.manual_verified or record.erp_product or record.product_source == "订单表"
     if record.manual_verified:
@@ -374,6 +385,8 @@ def reprocess_page(
             if src_path and orig_file_sha and sha256(read_file_shared(src_path)).hexdigest() != orig_file_sha:
                 raise ValueError("原件内容变化，请重新导入")
             _persist_page_preserving_order(record, history_db)
+            from .detail_links import reconcile
+            record._linked=reconcile(history_db,[record])
             record._committed_field_version = history_db.get_page(orig_page_id)["field_version"]
     vars(target).update(vars(record))
     return target
@@ -404,6 +417,8 @@ def apply_manual_override(
     pid = ensure_record_page_id(record)
     if record.print_status != "待打印" or record.is_archived_reloaded or record.batch_state != "pending":
         raise ValueError("已打印、锁定或归档的面单不允许改写")
+    if record.detail.get("pages") and overrides.get("tracking_no",record.tracking_no)!=record.tracking_no:
+        raise ValueError("变更单号前请先在原件栏拆分详单")
     persisted_ov: dict[str, Any] = {}
 
     if "carrier" in overrides:

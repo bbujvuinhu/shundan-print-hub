@@ -326,6 +326,8 @@ class AsyncJobManager(QObject):
             from .incoming import freeze, remember
             files = [a.path for a in arrivals] if arrivals else collect_input_files(path_snapshot)
             retry, receipts = [], []
+            from . import vault
+            protected_count = 0
             archived = 0
             total = len(files)
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -360,11 +362,19 @@ class AsyncJobManager(QObject):
                             archived += int(history_db.check_source_file_load_status(fhash).already_printed)
                             continue
                     else:
-                        from . import vault
+                        vault.check_import_file(fpath)
                         if vault.active:
-                            fpath, fhash = vault.active.archive(vault.read(fpath), fpath.suffix)
+                            data = vault.read(fpath)
+                            vault.check_import(data)
+                            fpath, fhash = vault.active.archive(data, fpath.suffix)
+                            del data
                         else:
                             fhash = compute_file_sha256(fpath)
+                except vault.ProtectedOriginal:
+                    if not protected_count:
+                        errors.insert(0, vault.PROTECTED_IMPORT)
+                    protected_count += 1
+                    continue
                 except (ValueError, OSError, RuntimeError) as exc:
                     if event and event.retry < 5:
                         retry.append(event.later())
@@ -396,6 +406,11 @@ class AsyncJobManager(QObject):
                               (fpath.suffix in (".xps", ".oxps") and r.source_format=="RAW") for r in recs):
                             raise ValueError("面单不完整或格式不符")
                         receipts.append(receipt)
+                except vault.ProtectedOriginal:
+                    if not protected_count:
+                        errors.insert(0, vault.PROTECTED_IMPORT)
+                    protected_count += 1
+                    continue
                 except Exception as exc:
                     if not event:
                         raise
@@ -426,6 +441,7 @@ class AsyncJobManager(QObject):
             # 自动收单、手工导入可并发解析。合入时再按页身份、队尾和最新批次做一次原子判断。
             from contextlib import nullcontext
             dispatch_changes = None
+            linked = set()
             with (history_db.batch_transaction() if history_db is not None else nullcontext()) as con:
                 tail = len(existing_snapshot)
                 if con is not None:
@@ -476,7 +492,7 @@ class AsyncJobManager(QObject):
                     if hasattr(rec,"_native_sheet"):
                         page=rec._native_sheet
                         del rec._native_sheet
-                        if history_db and not rec.items and page.goods() and not rec.erp_product and not rec.manual_verified:
+                        if history_db and not rec.detail.get("role") and not rec.items and page.goods() and not rec.erp_product and not rec.manual_verified:
                             from .adaptive import Store
                             hit=Store(history_db).read(page,rec)
                             if hit:
@@ -510,6 +526,13 @@ class AsyncJobManager(QObject):
                         )
                     if parsed_records:
                         history_db.record_received_batch(parsed_records, received_at=now_str)
+                        from .detail_links import reconcile as link_details
+                        linked = link_details(history_db,parsed_records)
+                        if linked:
+                            running_table=history_db.load_active_pages()
+                            by_id={r.page_id:r for r in running_table}
+                            parsed_records=[by_id[r.page_id] if r.page_id in linked else r for r in parsed_records
+                                            if r.page_id in by_id]
                         ch = (capture_channel or "手动导入").strip()
                         dup_n = sum(1 for r in parsed_records if r.is_duplicate)
                         rev_n = sum(1 for r in parsed_records if r.needs_review)
@@ -553,6 +576,8 @@ class AsyncJobManager(QObject):
                 "cancelled": False,
                 "records": parsed_records,
                 "ocr_pending_records": ocr_pending,
+                "protected_count": protected_count,
+                "linked": linked,
                 "dispatch_changes": dispatch_changes,
                 "ad_summary": ad_summary,
                 "retry": retry,
@@ -716,7 +741,7 @@ class AsyncJobManager(QObject):
                     # have been reconciled while waiting behind another document.
                     original = rec
                     rec = history_db.document_updated_record(pid,version.field_version)
-                    if rec is None or rec.manual_verified or rec.product_source.startswith("AI 阅读") or (rec.erp_product and (rec.province or checkpoint)):
+                    if rec is None or rec.detail.get("pages") or rec.manual_verified or rec.product_source.startswith("AI 阅读") or (rec.erp_product and (rec.province or checkpoint)):
                         skipped_count += 1
                         continue
                     rec.seq = original.seq
@@ -744,6 +769,7 @@ class AsyncJobManager(QObject):
                     continue
 
                 direct = images = evidence = hit = rule_digest = None
+                glyphs = []
                 try:
                     had_issue = rec.product_issue
                     if raw_bitmap:
@@ -773,8 +799,13 @@ class AsyncJobManager(QObject):
                 except Exception:
                     rec.product_issue = "补识别失败，请重试"
                     changed = False
-                if not rec.items and history_db and not rec.erp_product and not rec.manual_verified and not any(
-                        mark in rec.product_issue for mark in ("冲突","重复","分配","归属")):
+                # The adaptive store cannot use a layout without a platform and merchant.
+                # For complex vector pages defer a redundant full-map pass to explicit inspection.
+                skip_map=(not raw_bitmap and images is not None and len(images)>1
+                          and not (rec.shop_name and rec.shop_platform) and not policy
+                          and xml_bytes.count(b"Path")>80 and not direct)
+                if not skip_map and not rec.items and history_db and not rec.erp_product and not rec.manual_verified and not any(
+                        mark in rec.product_issue for mark in ("冲突","重复","分配","归属","不一致")):
                     try:
                         if not direct:
                             evidence = (inspect(rec) if raw_bitmap or images is None else
@@ -797,6 +828,17 @@ class AsyncJobManager(QObject):
                     except Exception:
                         # Local evidence is optional. Keep the original diagnosis on decoder failures.
                         pass
+                from .mdparse import DETAIL_NOTICE, has_detail_notice
+                if not rec.items and not rec.erp_product and (
+                        getattr(evidence, "separate_detail", False) or has_detail_notice(g.text for g in glyphs)):
+                    rec.product_issue = DETAIL_NOTICE
+                if not raw_bitmap and images is not None:
+                    from .detail_sheet import read as read_detail
+                    try:
+                        if read_detail(rec,xps_bytes,part_name,xml_bytes,resources,ocr=True,images=images):
+                            changed=True
+                    except (ValueError,OSError,TypeError,RuntimeError):
+                        rec.detail={}
                 if not rec.items and not rec.product_issue:
                     rec.product_issue = "商品没读清，需核原件或补入订单"
                 if rec.goods_review:
@@ -859,6 +901,8 @@ class AsyncJobManager(QObject):
                                 # Selection is independent from the field revision.
                                 rec.selected = bool(existing_row["selected"]) and not rec.needs_review
                                 history_db.upsert_page(rec, sort_order=float(existing_row["sort_order"]), is_active=True)
+                                from .detail_links import reconcile as link_details
+                                rec._linked=link_details(history_db,[rec])
                                 rec._committed_field_version = history_db.get_page(pid)["field_version"]
                         except Exception:
                             write_failures += 1

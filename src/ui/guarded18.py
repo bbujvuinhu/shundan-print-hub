@@ -21,6 +21,57 @@ def run(w, app):
             assert widget.grab().save(str(out / (name+".png")))
         w.resize(*( (1092, 540) if float(os.environ.get("QT_SCALE_FACTOR","1"))>1 else (1366,720)))
         take("启动")
+        if (out / "ocr.test").is_file():
+            from .recognition import RecognitionDialog
+            # Run the Qt event loop as in normal use. Repeated QTest waits can
+            # starve the Python background thread during directory copies.
+            from PySide6.QtCore import QEventLoop
+            def wait_for(ready,seconds):
+                loop=QEventLoop()
+                deadline=QTimer()
+                deadline.setSingleShot(True)
+                deadline.timeout.connect(loop.quit)
+                deadline.start(seconds*1000)
+                tick=QTimer()
+                tick.timeout.connect(lambda:loop.quit() if ready() else None)
+                tick.start(50)
+                if not ready():loop.exec()
+                tick.stop()
+                deadline.stop()
+                assert ready(),"识别设置超时"
+            from ..mdparse import parse_product_items
+            panel=RecognitionDialog(w)
+            panel.show()
+            panel.local_test.click()
+            wait_for(lambda:not panel.busy,30)
+            msg=panel.message.text()
+            assert "通过" in msg and "ONNX CPU" in msg, msg
+            assert not w.recognition.meter.status()[1]
+            take("本机自测",panel)
+            if (out/"choice.test").is_file():
+                from .. import ocr_choice
+                panel.pick.click()
+                wait_for(lambda:not panel.busy,90)
+                diag=ocr_choice.detail()
+                (out/"choice-result.txt").write_text(diag,"utf8")
+                assert diag.count("正确 10/10")==2 and "缓存校验通过" in diag,diag
+                take("一键优选",panel)
+                def details():
+                    box=app.activeModalWidget()
+                    if box:
+                        take("优选详情",box)
+                        box.accept()
+                QTimer.singleShot(180,details)
+                panel.details.click()
+                panel.restore.click()
+                wait_for(lambda:not panel.busy,20)
+                assert ocr_choice.current()==ocr_choice.BASE
+                assert not w.recognition.meter.status()[1]
+            panel.reject()
+            code="QA01-AB-114-ZYX"
+            items,_=parse_product_items([code+"内衣肤","色,M(1);"+code+"内衣","肤色,L(1)","共2件"])
+            assert [(it.sku,it.specification,it.quantity) for it in items]==[(code,"肤色 M",1),(code,"肤色 L",1)]
+            (out / "ocr-pass.txt").write_text(msg,"utf8")
         if (out / "fixtures").is_dir():
             exercise(w, app, out, take)
         if (out / "updates.test").is_file():
@@ -29,18 +80,20 @@ def run(w, app):
             def menu_capture():
                 menu = app.activePopupWidget()
                 if menu:
+                    first = menu.actions()[0]
+                    if first.text() == "检查更新" and menu.rect().contains(menu.actionGeometry(first)):
+                        (out/"update-menu.txt").write_text(first.text(), "utf8")
                     take("更多菜单", menu)
                     menu.close()
             QTimer.singleShot(100, menu_capture)
             w.btn_more.click()
             panel = UpdateDialog(w)
             panel.show()
-            panel.edit()
-            take("更新地址", panel)
+            assert (out/"update-menu.txt").read_text("utf8") == "检查更新"
+            take("检查更新", panel)
             if (out/"stable.json").is_file():
                 release = updates.verify((out/"stable.json").read_bytes())
                 assert release.version == __version__
-                panel.url.hide()
                 panel.describe(release)
                 panel.adjustSize()
                 take("正式清单", panel)

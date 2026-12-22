@@ -44,6 +44,8 @@ _TSPL_BODY_START_RE = re.compile(
 
 def detect_raw_language(data: bytes) -> str:
     """检测 RAW 打印指令语言：TSPL / ZPL / CPCL / EPL / ESC-POS / RAW。"""
+    from .vault import check_import
+    check_import(data)
     if not data:
         return "RAW"
     if b"^XA" in data and b"^XZ" in data:
@@ -187,11 +189,13 @@ def concat_raw_records(records: Sequence[WaybillRecord]) -> bytes:
     """按给定顺序拼接 RAW 记录字节流；若重排后首张 TSPL 标签缺少 SIZE/GAP，自动注入保留的全局初始化头。"""
     chunks: list[bytes] = []
     active_tspl_header: bytes = b""
+    from .vault import check_import
 
     for rec in records:
         payload = rec.raw_payload
         if not payload:
             continue
+        check_import(payload)
         if (rec.raw_lang or "").upper() == "TSPL":
             has_setup = segment_has_tspl_size_or_gap(payload)
             if has_setup:

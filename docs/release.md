@@ -2,19 +2,31 @@
 
 ## 第一次下载
 
-从 [v0.2 发布页](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.2) 下载 `shundan-0.2-x64.exe`。若要手工核对，在下载目录用 PowerShell 运行以下命令，将输出与该版 `SHA256SUMS.txt` 的同名文件一行逐位比较。
+从 [v0.3.4 发布页](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.3.4) 下载 `shundan-0.3.4-x64.exe`。若要手工核对，在下载目录用 PowerShell 运行以下命令，将输出与该版 `SHA256SUMS.txt` 的同名文件一行逐位比较。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\shundan-0.2-x64.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\shundan-0.3.4-x64.exe
 ```
 
 同页校验值能帮助发现下载损坏。首装文件没有 Authenticode 签名，单靠同一来源的校验值无法确认发布者。请核对项目地址和版本，遇到校验不一致时停止运行。
 
 ## 后续更新
 
-打开 **更多 → 检查更新**。程序读取此项目最新正式 Release 中的 `stable.json`，在本机用内置 Ed25519 公钥验证。通过签名校验后再比较版本，下载指定版本的 EXE 并核对长度和 SHA-256。中断的下载可以续传。完成确认后下次启动切换。正在打印时先等作业完成。
+1. 在原机同一 Windows 账户打开 **排单工作台 → 更多 → 检查更新**。窗口显示当前版、最新正式版、文件大小和升级内容。v0.3.4 将入口放在菜单首项。
+2. 核对版本后点 **下载新版**。可以点「后台运行」继续工作，再从同一入口看进度。中断或取消后可重试续传。程序核对文件长度与 SHA-256。
+3. 校验完成后点 **下次启动新版** 并确认。收单、打印、后台任务或出纸回执待核时先处理完。切换前可点「取消切换」。从托盘彻底退出，双击原入口，新版会重新验证后启动。再打开检查窗口确认版本。
+
+程序从 [本仓库的最新正式版](https://github.com/bbujvuinhu/shundan-print-hub/releases/latest) 读取 `stable.json`，用内置 Ed25519 公钥验签并比较版本。草稿和预发布不参与。下载按已签版本定位，允许 GitHub 跳转到该仓库的附件 CDN。拒绝降级和替换同一已知版本。遇到网络、签名或校验错误，请保留原程序与作业目录，确认网络正常后重试。
+
+v0.2 和 v0.3.3 沿用原签名公钥。若以前改过地址，在旧版检查窗口点「更新地址」，填入 `https://github.com/bbujvuinhu/shundan-print-hub/releases/latest/download/` 再检查。v0.3.4 固定使用本项目的 GitHub 正式源。手动升级时等到作业结束，正常退出旧程序，在同一账户运行新 EXE。保留原作业目录，不要重新导入加密原件。v0.1 请先备份，再按 [旧库升级步骤](../README.md#从-v01-升级)迁移。
 
 该入口仅用于获取版本和安装文件。检查更新无需 GitHub 密钥、云端模型密钥或面单数据。网络不可用时可以保留当前版本继续工作。
+
+## OCR 与云端自检
+
+随包 PP-OCRv4 可离线使用。「识别设置 → 检测并优选 OCR」首次可能访问 PyPI 的 [RapidOCR 1.2.9](https://pypi.org/project/rapidocr-onnxruntime/1.2.9/)，核对固定包和检测模型摘要后，仅取 PP-OCRv3 检测模型，搭配随包 v4 识别模型。使用 10 张合成图对比，本次会话生效。可点「恢复随包」。该可选模型下载与程序检查更新相互独立。
+
+本机三行读取无需联网。「右键合成自检」需按界面授权，使用合成商品行和临时表，不改订单。Flash 和 OCR 云端自测可能产生服务费用。
 
 ## 维护者
 

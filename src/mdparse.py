@@ -818,6 +818,11 @@ def _is_non_product_line(
         return True
     if re.search(r"领券|优惠|扫码|广告|红包|满\s*\d+\s*减|立减|促销|返现|二维码|https?[:：]|[¥￥$]|[0-9]元|指令|忽略|执行|打印|system|prompt",s,re.I):
         return True
+    from .size_lines import ADDRESS, COMMENTARY
+    compact="".join(s.split())
+    if ADDRESS.search(compact) or COMMENTARY.search(compact) or re.fullmatch(
+            r"(?:共计|合计|总计|共|计)?[:：]?(?:[\[【]?\d{1,4}[\]】]?)?件", "".join(s.split())):
+        return True
     if _is_boilerplate(s, carrier_rule) or _COURIER_DISCLAIMER_RE.search(s):
         return True
     if is_platform_or_carrier_noise(s) and not _ANY_QTY_HINT_RE.search(s) and not _SKU_LABELED_RE.search(s):
@@ -869,7 +874,7 @@ def _parse_single_product_item(segment: str) -> ProductItem | None:
     cleaned = _ITEM_HEADER_PREFIX_RE.sub("", segment.strip()).strip()
     cleaned = _ITEM_NUMBER_PREFIX_RE.sub("", cleaned).strip()
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
+    if not cleaned or cleaned in ("件","共","计","合计","总计","共计"):
         return None
 
     text_snapshot = cleaned
@@ -965,6 +970,8 @@ def _parse_single_product_item(segment: str) -> ProductItem | None:
 
     # 4. 剩余清洗后作为商品名称
     name = re.sub(r"\s+", " ", work).strip(" -/|,，:：;；")
+    if name in ("件","合计","共","计","总计","共计"):
+        return None
     if not name:
         # A quantity, SKU or spec by itself cannot be used as the name.
         if quantity is not None and not sku:
@@ -1168,6 +1175,48 @@ def _split_inline_times_qty_items(part: str) -> list[str]:
     return out or [part]
 
 
+def printed_count(lines, record, *, native=False):
+    """Require a complete, labelled literal. Never substitute the package total."""
+    if len(lines)!=1:return None
+    line="".join(lines[0].split())
+    if not re.fullmatch(r"(?:商品名称|商品明细|商品|货品|品名|品目)[:：][一-龥]{2,16}"
+                        r"(?:[（(][一-龥A-Za-z]{1,8}[）)])?(?:计|购|共)[1-9][0-9]{0,2}件",line):
+        return None
+    # Indirect 品目 captions in image tiles require a checked region or the operator's reader.
+    if not native and line.startswith("品目"):return None
+    if _is_non_product_line(line,tracking_no=record.tracking_no,recipient=record.recipient,
+                            privacy_phone=record.privacy_phone,address=record.address):
+        return None
+    from .reading_source import caption
+    parsed=caption(line)
+    if not parsed or not parsed.quantity or len(parsed.name)<2:return None
+    if any(v and len(v.strip())>=2 and "".join(v.split()) in line
+           for v in (record.recipient,record.privacy_phone,record.address,record.tracking_no)):
+        return None
+    parsed.unit="件"
+    return parsed
+
+
+DETAIL_NOTICE = "商品详单另出 · 等待详单，收到同号配套页后自动合并。主面单可照常打印。"
+_DETAIL_TEXT = re.compile(r"\s*".join("内容超出打印") + r"\s*(?:项|区(?:域)?|范围)[\s，,。]*" +
+                          r"(?:已\s*)?(?:另\s*行?\s*)?生\s*成\s*商\s*品\s*(?:详\s*单|明\s*细\s*单)[。.]?"
+                          r"|(?:已另行(?:打印|生成)|详见另附|商品过多[，, ]*已生成)商品(?:详单|明细单)[。.]?"
+                          r"|商品(?:详单|明细单)(?:已另行打印|另页打印|已另行生成|另附)[。.]?")
+_SERIAL = re.compile(r"(?:序号[:：]?|第)?\d{1,6}(?:[/／]\d{1,6}|号|页|[.、])?|序号[:：]?")
+
+
+def has_detail_notice(lines):
+    return bool(_DETAIL_TEXT.search("\n".join(lines)))
+
+
+def clean_detail_lines(lines, *, confirmed=False):
+    text = "\n".join(lines)
+    if not confirmed and not _DETAIL_TEXT.search(text):
+        return lines
+    return [line.strip() for line in _DETAIL_TEXT.sub("", text).splitlines()
+            if line.strip() and not _SERIAL.fullmatch("".join(line.split()))]
+
+
 def parse_product_items(
     raw_lines: Sequence[str] | str,
     *,
@@ -1190,6 +1239,19 @@ def parse_product_items(
         raw_list = [ln for ln in raw_lines.splitlines() if ln.strip()]
     else:
         raw_list = [str(ln) for ln in raw_lines if str(ln).strip()]
+
+    from .size_lines import block
+    raw_list = clean_detail_lines(raw_list)
+    if raw_list and all(_SERIAL.fullmatch("".join(t.split())) for t in raw_list):
+        return [], ""
+    sized = block(raw_list, (tracking_no, recipient, address, privacy_phone))
+    if sized is not None:
+        # Do not stitch through a filtered address or silently discard other merchandise.
+        outside = raw_list[:sized.start] + raw_list[sized.stop:]
+        remarks = [m.string[m.end():].strip() for line in outside if (m:=_ORDER_REMARK_PREFIX_RE.match(line))]
+        if any(has_product_evidence(line) and not _ORDER_REMARK_PREFIX_RE.match(line) for line in outside):
+            return [], "; ".join(remarks)
+        return sized.items, "; ".join(remarks)
 
     # 先过滤明显的非商品行（免责语/运单号/PII 行），再合拢因纸宽硬折行的同一商品行
     pre_filtered: list[str] = []
@@ -1256,6 +1318,9 @@ def parse_product_items(
                     continue
                 item = _parse_single_product_item(seg)
                 if item is not None:
+                    # A page counter alone cannot identify merchandise. Keep numeric SKUs with evidence.
+                    if not item.sku and item.quantity is None and re.fullmatch(r"\d+",item.name.strip()):
+                        continue
                     items.append(item)
 
     dedup_remarks = list(dict.fromkeys(r for r in order_remarks if r))
@@ -1341,6 +1406,18 @@ def parse_page(
     remarks: list[str] = []
 
     full_text = "\n".join(g.text for g in glyphs)
+    separate = bool(_DETAIL_TEXT.search(full_text))
+    if separate:
+        # Remove the notice before boilerplate filters can leave a fragment.
+        # Preserve the sequence and coordinates of every other glyph.
+        from dataclasses import replace
+        joined = "\x1c".join(g.text for g in glyphs)
+        cleaned = _DETAIL_TEXT.sub(lambda m: "\x1c" * m.group().count("\x1c"), joined)
+        glyphs = [replace(g, text=t.strip()) for g,t in zip(glyphs, cleaned.split("\x1c")) if t.strip()]
+        if not glyphs:
+            record.product_issue = DETAIL_NOTICE
+            apply_safety_review_policy(record)
+            return record
     rule, tracking_no, carrier_name = identify_carrier_and_tracking(full_text, rules=rules)
     record.tracking_no = tracking_no
     record.carrier = carrier_name
@@ -1690,6 +1767,8 @@ def parse_page(
             in_custom_area = sender_y is None or line_y > custom_floor
             if PRODUCT_LABEL_RE.search(line_text) or _ORDER_REMARK_PREFIX_RE.search(line_text) or in_custom_area:
                 raw_product_lines.append(line_text)
+        if separate:
+            raw_product_lines = clean_detail_lines(raw_product_lines, confirmed=True)
         if raw_product_lines:
             parsed_items, parsed_order_remark = parse_product_items(
                 raw_product_lines,
@@ -1700,6 +1779,13 @@ def parse_page(
                 privacy_phone=record.privacy_phone,
                 carrier_rule=rule,
             )
+            if exact:=printed_count(raw_product_lines,record,native=True):
+                parsed_items=[exact]
+            if not parsed_items:
+                from .size_lines import block
+                sized = block(raw_product_lines)
+                if sized and sized.reason:
+                    record.product_issue = sized.reason
             record.items = parsed_items
             record.order_remark = parsed_order_remark
             if parsed_items:
@@ -1708,6 +1794,8 @@ def parse_page(
                 if skus and not record.sku:
                     record.sku = ",".join(skus)
 
+    if separate and not record.items:
+        record.product_issue = DETAIL_NOTICE
     if remarks:
         dedup_remarks = list(dict.fromkeys(r for r in remarks if r))
         record.remark = "; ".join(dedup_remarks)
@@ -1789,6 +1877,9 @@ def parse_file(
         apply_safety_review_policy(rec)
         return [rec]
 
+    # Managed reads have already authenticated and decrypted the original.
+    from .vault import check_import
+    check_import(data)
     file_sha256 = hashlib.sha256(data).hexdigest()
 
     # 1. 尝试按 XPS/OXPS 解析
@@ -1942,6 +2033,8 @@ def parse_file(
                 pass
         if getattr(rec, "_needs_ocr_backfill", False):
             rec.product_issue = "待补识别"
+        elif not rec.items and has_detail_notice(g.text for g in glyphs):
+            rec.product_issue = DETAIL_NOTICE
         elif not rec.items and not rec.product_issue:
             if rec.needs_review and not glyphs:
                 rec.product_issue = "证据不足，原页无法完整读取"
@@ -1949,6 +2042,13 @@ def parse_file(
                 rec.product_issue, rec.product_source = missing_goods_evidence(xml_bytes, glyphs, pw, ph)
         elif rec.items and not rec.product_source:
             rec.product_source = "面单文字"
+        from .detail_sheet import read as read_detail
+        try:
+            recognized=read_detail(rec,data,part_name,xml_bytes,resources,ocr=enable_ocr and not defer_ocr)
+            if recognized and rec.detail.get("valid") and (rec.detail["role"]=="main" or rec.items):
+                rec.__dict__.pop("_needs_ocr_backfill",None)
+        except (ValueError,OSError,TypeError,RuntimeError,ET.ParseError):
+            rec.detail={}
         apply_safety_review_policy(rec)
         records.append(rec)
     return records

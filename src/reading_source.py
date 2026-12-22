@@ -9,6 +9,7 @@ from . import ai_sort, runtime
 from .models import ProductItem
 from .page_evidence import AD, PRIVATE
 from .goods_review import PRIVATE as SECRET
+from .size_lines import ADDRESS, COMMENTARY
 
 NAMES = ("name", "specification", "quantity", "sku")
 LABEL = dict(zip(NAMES, ("商品", "规格", "数量", "SKU")))
@@ -30,7 +31,8 @@ LINE = re.compile(
 
 def caption(text):
     text="".join(text.split())
-    if FORBID.search(text) or AD.search(text) or PRIVATE.search(text) or SECRET.search(text):
+    if (COMMENTARY.search(text) or ADDRESS.search(text) or FORBID.search(text)
+            or AD.search(text) or PRIVATE.search(text) or SECRET.search(text)):
         return None
     bundle=re.fullmatch(r"(?:商品名称[:：])?([一-龥]{2,16})([1-9][0-9]{0,2}件套)[×x*]([1-9][0-9]{0,3})件?",text)
     if bundle:return ProductItem(name=bundle[1],specification=bundle[2],quantity=int(bundle[3]),text=text)
@@ -82,7 +84,8 @@ def table(text):
         for k in ("name","specification","sku"):
             v=d.get(k,"")
             if v and (not re.fullmatch(r"[\w（）() /+.-]{1,40}",v) or FORBID.search(v) or AD.search(v)
-                      or (k!="sku" and (PRIVATE.search(v) or SECRET.search(v)))):
+                      or (k!="sku" and (PRIVATE.search(v) or SECRET.search(v)
+                              or COMMENTARY.search("".join(v.split())) or ADDRESS.search("".join(v.split()))))):
                 raise ValueError(f"第 {n} 行商品字段不适合补写")
         item=ProductItem(name=d.get("name",""),specification=d.get("specification",""),
                          sku=d.get("sku",""),quantity=int(qty) if qty else None)

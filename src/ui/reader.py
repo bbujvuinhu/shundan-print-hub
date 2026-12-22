@@ -31,7 +31,7 @@ def chat_scope(w,text,wave,q):
         rows=[r for r in rows if r.page_id==w.table_view.current_page_id()]
     elif "勾选" in text or "选中" in text or any(r.selected for r in w.records):
         rows=[r for r in rows if r.selected]
-    elif not q.only_pending and not re.search("可见|本批|这批|当前筛选",text):
+    elif not q.only_pending and not (q.three and re.search("全部|全选|所有",text)) and not re.search("可见|本批|这批|当前筛选",text):
         rows=[r for r in rows if r.page_id==w.table_view.current_page_id()]
     if q.only_pending:rows=[r for r in rows if r.goods_review or r.needs_review]
     if "尾号" in text:
@@ -74,10 +74,16 @@ def summary(d,source):
 
 
 def outcome(d,readonly=False):
+    if "商品详单另出" in d.reason:return "详单另出","等待详单","gold"
     if d.failed:return "识别失败","未改","red"
-    if re.search("不一致|冲突|归属|同号|未匹配",d.reason):return "有冲突","未改","red"
+    if re.search("不一致|冲突|同号",d.reason):return "有冲突","未改","red"
+    if re.search("归属|未匹配",d.reason):return "待核对","未改","gold"
     if d.skipped:return "已跳过","未改","gold"
-    source="云端" if d.cloud_token else "参考" if "参考" in d.method else "本机"
+    source="缓存" if d.cloud_token and not d.attempts else "云端" if d.cloud_token else "参考" if "参考" in d.method else "本机"
+    if d.blocked:
+        return ("本机补齐" if d.changed and not d.reason else "待核对" if d.reason else "本机核对"),"未调用","gold"
+    if d.attempts and not d.cloud_token:
+        return ("本机补齐" if d.changed and not d.reason else "待核对" if d.reason else "本机核对"),"云端未采纳","gold"
     if d.reason:return "未读全",("部分补充" if d.changed else source),"gold"
     if readonly:return "识别完成","仅查看","green"
     if d.memory:return "识别完成","本店记忆" if d.changed else "本店确认","green"
@@ -90,7 +96,7 @@ def response(d,rec):
     head=f"{title} · {d.tail or '本单'} "
     if d.failed:return head+"未能读取，已保留原值"
     if d.skipped or title=="有冲突":return head+d.reason.removesuffix("，未改")+"，未改"
-    if d.reason and not d.changed:return head+hint+"没看清，请核对原件"
+    if d.reason and not d.changed:return head+d.reason+"，请核对原件"
     goods="、".join(core.display(i,core.GAPS) for i in rec.items) if rec else ""
     if d.changed:return head+hint+("补充 " if d.memory else " ")+goods
     return head+hint+" "+(title_value(d) or goods)+"，未改"
@@ -170,7 +176,24 @@ class Reader(QObject):
                 self.remember.hide()
                 self.note("原件在当前筛选外，请切回后再修改")
 
+    def three(self,ids,fill=False):
+        self.start(ids,core.Query(fill=fill,bill=("运单号","地址"),three=True))
+
+    def report(self,pending=False):
+        from .. import three_lines
+        from .three_lines import Results
+        try:
+            rows=getattr(self,"local_report",None) or three_lines.load(self.db)
+        except Exception:
+            rows=[]
+            self.note("本机三行记录无法读回，请核对账户或重新读取")
+        if pending:rows=[r for r in rows if r["state"]!="完整"]
+        self.result_box=Results(self.w,rows)
+        self.result_box.open()
+
     def show(self,pending):
+        if self.q.three:
+            return self.report(pending)
         self.view=[x for x in self.results if not pending or x.reason]
         if not self.view:return
         self.pick.blockSignals(True)
@@ -209,6 +232,8 @@ class Reader(QObject):
         self.remember.hide()
         lines=[] if not self.outside else ["当前筛选外 · 只看原件"]
         if d.reason:lines.append(d.reason+(" · 未改" if not d.changed else ""))
+        lines.append(d.trace()+" · "+d.cloud_status)
+        lines.append("已补写商品" if d.changed else "未改动商品")
         if d.local_hint:lines.append(d.local_hint)
         with self.db.batch_transaction(read_only=True) as c:
             ver=self.db.pending_document_page(r.page_id)
@@ -371,8 +396,8 @@ class Reader(QObject):
         self.targets=[(deepcopy(r),versions.get(r.page_id),counts[owner(r)]==1) for r in rows]
         self.cancel=Event()
         self.results=[]
-        self.api=getattr(w,"_recognition",None)
-        self.token=getattr(self.api,"reading_token",None) if runtime.formal() and not ref else None
+        self.api=w.recognition_queue() if runtime.formal() and not ref and not q.three else None
+        self.token=getattr(self.api,"reading_token",None)
         self.check.hide()
         self.detail.hide()
         self.undo.hide()
@@ -492,6 +517,10 @@ class Reader(QObject):
             r=self.w.table_model.get_record(d.pid)
             if not r or core.fingerprint(r)!=d.stamp:
                 d.reject("面单已变化",True)
+            elif self.q.three and not d.failed and not d.skipped and (
+                    (d.ver and not self.db.document_page_matches(d.ver)) or
+                    (r.tracking_no and sum(owner(x)==owner(r) for x in self.w.records)!=1)):
+                d.reject("记录已变或同号冲突",True)
             elif not self.undo_mode and not d.proposed and not d.reason:
                 try:
                     if (core.version(r.source_path)!=d.source_stat or (d.ver and not self.db.document_page_matches(d.ver))):
@@ -529,6 +558,35 @@ class Reader(QObject):
                 if pid in marks:
                     marks[pid]=(marks[pid][0],"识别失败" if error else "已取消","未改","red" if error else "gold")
             self.w.table_view.viewport().update()
+        if self.q.three:
+            from .. import three_lines
+            for old,ver,_ in self.targets[len(rows):]:
+                d=core.Decision(old.page_id,old.tracking_no[-4:],ver,core.fingerprint(old))
+                d.failed=error
+                rows.append(d.reject("读取失败" if error else "已取消，未处理",not error))
+            self.local_report=three_lines.report(rows)
+            msg=three_lines.summary(self.local_report)
+            if self.cancel.is_set(): msg="已取消 · "+msg
+            if runtime.formal():
+                try:
+                    three_lines.save(self.db,self.local_report)
+                    self.local_report=three_lines.load(self.db)
+                except Exception:
+                    msg+=" · 本机保存失败，当前可查看"
+            self.targets=self.ref=None
+            self.stop.hide()
+            self.undo.setVisible(bool(self.last))
+            self.detail.setVisible(bool(rows))
+            self.check.setVisible(any(x.reason for x in rows))
+            self.check.setText("查看疑点")
+            self.note(msg+" · 见识别详情")
+            if self.chat:
+                self.chat.messages.setPlainText(msg+"\n底部「识别详情」查看三行结果，默认遮罩。")
+                self.chat.last_read=True
+                self.chat=None
+            if any(x.changed for x in rows):
+                self.w._refresh_dispatch()
+            return
         self.targets=self.ref=None
         self.stop.hide()
         changed=sum(x.changed for x in rows)
@@ -548,7 +606,8 @@ class Reader(QObject):
         elif self.interactive and total==1:
             msg=response(rows[0],self.w.table_model.get_record(rows[0].pid))
         else:
-            msg=("核对完成" if not self.q.fill else "识别完成") if not pending else "已处理"
+            cloud_failed=any(x.blocked or (x.attempts and not x.cloud_token) for x in rows)
+            msg=("核对完成" if not self.q.fill else "识别完成") if not pending and not cloud_failed else "已处理"
             msg+=f" {len(rows)} 张"
             if changed:msg+=f" · 补充 {changed} 张"
             kept=sum(outcome(x)[1]=="沿用记录" for x in rows)
@@ -562,6 +621,15 @@ class Reader(QObject):
         self.detail.setVisible(bool(rows) and not self.undo_mode)
         self.check.setText("查看疑点" if any(re.search("冲突|不一致|归属|未匹配",x.reason) for x in rows) else "查看未识别")
         self.check.setVisible(bool(pending) and not self.undo_mode)
+        if not self.undo_mode and rows and not error and not self.cancel.is_set():
+            if total==1:
+                msg=rows[0].trace()+" · "+rows[0].cloud_status+" · "+msg
+            else:
+                ok=sum(bool(d.cloud_token and d.attempts) for d in rows)
+                cached=sum(bool(d.cloud_token and not d.attempts) for d in rows)
+                failed_cloud=sum(bool(d.attempts and not d.cloud_token) for d in rows)
+                msg=f"请求 {sum(d.attempts for d in rows)} 次 · 响应 {sum(d.responses for d in rows)} 次 · "+msg
+                msg+=f" · 云端通过 {ok} 张 · 未采纳 {failed_cloud} 张 · 缓存 {cached} 张 · 未调用 {len(rows)-ok-cached-failed_cloud} 张"
         self.note(msg)
         self.w.lbl_status_left.setToolTip(msg+f"　跳过 {skipped}　失败 {failed}")
         assistant=getattr(self.w.side,"assistant",None)
@@ -569,7 +637,7 @@ class Reader(QObject):
             assistant.say(msg)
         if self.chat:
             display=sorted(rows,key=lambda x:not x.reason)[:8]
-            lines=[summary(x,self.channel) for x in display]
+            lines=[summary(x,self.channel)+"\n"+x.trace()+" · "+x.cloud_status for x in display]
             if len(rows)>8:lines.append("其他面单见底部「识别详情」。")
             if error or self.cancel.is_set():lines.insert(0,msg)
             self.chat.messages.setPlainText("本次"+("补缺" if self.q.fill else "核对")+" · "+self.channel+
@@ -580,4 +648,6 @@ class Reader(QObject):
             self.w._refresh_dispatch()
             if self.w.side.pid in {d.pid for d in rows if d.changed}:
                 self.w.side.edit_box.hide()
-                self.w.side.source=deepcopy(self.w.table_model.get_record(self.w.side.pid))
+                self.w.side.main_source=deepcopy(self.w.table_model.get_record(self.w.side.pid))
+                if self.w.side.source.page_id==self.w.side.pid:
+                    self.w.side.source=deepcopy(self.w.side.main_source)

@@ -154,6 +154,9 @@ def capture(db, records, route, *, parents=None, tasks=None):
                 raise ValueError("原件摘要、格式或页码不符，请核对")
             if row:
                 saved = db._row_to_waybill_record(row)
+                if route in ("home","queue","sync") and (saved.detail.get("role")=="sheet" or
+                        con.execute("SELECT 1 FROM detail_link WHERE child=?",(pid,)).fetchone()):
+                    raise ValueError("商品详单请从主面单的原件核验栏单独打印")
                 if route in ("home","queue","sync") and identity(saved)[4:13]!=identity(r)[4:13]:
                     raise ValueError("当前商品、店铺或原批与已保存版本不同，请重新预览")
                 if saved.tracking_no != r.tracking_no:

@@ -130,8 +130,12 @@ def test_restart_timeout_and_balance(api,monkeypatch):
         send(other)
     assert not fake.calls
     other.meter.save(Policy(1,1,1,100))
+    with pytest.raises(CloudError,match="编码"):
+        send(other,b"other")
+    fresh=BytesIO()
+    Image.new("L",(320,45),255).save(fresh,"PNG")
     with pytest.raises(CloudError,match="预算"):
-        send(other, b"other")
+        send(other,fresh.getvalue())
     other.meter.save(Policy(1,10,10,1))
     with pytest.raises(CloudError,match="预算"):
         other.verify(sample_png(),cancel=threading.Event(),generation=other.generation)

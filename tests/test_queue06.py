@@ -15,8 +15,8 @@ def test_priority_order_dedup_and_held_name(tmp_path,monkeypatch):
     manager=get_default_ocr_manager()
     manager.clear_cache()
     calls=[]
-    def ocr(*args,**kwargs):
-        calls.append(1)
+    def ocr(image,**kwargs):
+        calls.append((image.size, kwargs.get("verbatim", False), kwargs.get("allow_winrt_fallback")))
         return OcrRunResult(True,[OcrTextItem("品名：测试瓷勺",14,22,200,36)],engine_id="stub")
     monkeypatch.setattr(manager,"recognize_pil",ocr)
     with HistoryDB(tmp_path/"test.sqlite") as db:
@@ -26,7 +26,10 @@ def test_priority_order_dedup_and_held_name(tmp_path,monkeypatch):
         worker.submit_ocr_backfill(records+records,history_db=db,existing_records=records,
                                    on_page_ready=lambda pid,r:observed.append(pid))
         assert worker.wait_for_done()
-        assert observed==[records[i].page_id for i in (2,0,1,3)] and len(calls)==4
+        assert observed==[records[i].page_id for i in (2,0,1,3)]
+        # Each page has one product ROI pass and one verbatim scan for a separate
+        # goods sheet. Repeating the input must not schedule either pass twice.
+        assert calls == [((600, 146), False, None), ((600, 146), True, False)] * 4
         assert all(not r.items for r in records)
         for row in db.load_active_pages():
             assert row.items[0].name=="测试瓷勺" and row.items[0].quantity is None and row.goods_review

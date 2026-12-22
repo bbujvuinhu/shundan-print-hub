@@ -164,6 +164,7 @@ COLUMNS = {'completed_reprint': 'batch task',
 
 
 OPTIONAL = {
+    "detail_link":"child owner position", "detail_scan":"pid digest",
     "book_stamp":"run at",
     "book_event":"id trial parcel kind at",
     "goods_note":"id run pid seq name spec qty stamp",
@@ -205,6 +206,7 @@ def schema(conn):
             raise ValueError(f"表 {table} 字段不完整或属于其他版本")
     triggers = {r[0] for r in conn.execute("select name from sqlite_master where type='trigger'")}
     expected = {"pages_field_version_insert", "pages_field_version_update"} if modern else set()
+    if "detail_link" in tables: expected.add("detail_purge")
     if triggers != expected or conn.execute("select 1 from sqlite_master where type='view'").fetchone():
         raise ValueError("数据库含未知触发器或缺少字段保护")
     return ("0.6.1" if version == 601 else "0.6" if modern else "0.1"), cols
