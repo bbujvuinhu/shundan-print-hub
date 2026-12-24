@@ -770,10 +770,13 @@ class Driver(QObject):
         if key=="control":
             notes=[]
             if "暂停" in arg:
+                w.book.set_pause(True)
                 notes.append("本页结束后暂停" if jobs.pause_recognition(True) else "没有在途识别")
             if "继续" in arg or "恢复" in arg:
+                w.book.set_pause(False)
                 notes.append("已恢复识别" if jobs.pause_recognition(False) else "没有在途识别")
             if "取消" in arg or "停止" in arg:
+                w.book.set_pause(True)
                 jobs.cancel_recognition()
                 notes.append("已请求停止本地识别")
             if "重试" in arg:

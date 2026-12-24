@@ -59,6 +59,38 @@ def idle(w):
     assert not w.intake.error,w.intake.error
 
 
+def pick_current(h):
+    """主动点接收详情的「全选当前」，核对本页顺序，不能替等待或收件做选择。"""
+    expected=[r.pid for r in h.queue.lines]
+    assert expected and h.pick.isVisible() and h.pick.isEnabled()
+    assert h.pick.text()=="全选当前"
+    QTest.mouseClick(h.pick,Qt.MouseButton.LeftButton)
+    assert [r.pid for r in h.selected()]==expected
+
+
+def check_preview_then_cancel(h,monkeypatch,expected):
+    """核对预览表、锁定原页和放行范围。空选时不应打开对话框。"""
+    captured=[]
+    def cancel(d):
+        table=d.preview_table
+        assert [table.item(i,2).text() for i in range(table.rowCount())]==[r.tracking for r in expected]
+        assert [r.page_id for r in d._locked_records]==[r.pid for r in expected]
+        if d._shipping_ids:
+            assert not d.btn_confirm.isEnabled() and not d.get_confirmed_records()
+            d.chk_authorize_risk.click()
+        assert d.btn_confirm.isEnabled()
+        assert [r.page_id for r in d.get_confirmed_records()]==[r.pid for r in expected]
+        captured.append(True)
+        return d.DialogCode.Rejected
+    with monkeypatch.context() as patch:
+        patch.setattr(BatchPrintConfirmDialog,"exec",cancel)
+        assert h.cta.isEnabled()==bool(expected)
+        h.preview()
+    assert len(captured)==int(bool(expected))
+    assert [r.pid for r in h.selected()]==[r.pid for r in expected]
+    assert not h.print_job and not h.host.history_db.list_print_batches()
+
+
 def create(base):
     assert runtime.formal() and isolated_guard.active()
     w=MainWindow(base,enable_harvester=False,enable_tray=False,auto_check_devices=False,
@@ -109,12 +141,16 @@ def test_memory_tcp_dedup_same_name_partial_and_replay(win):
     dest.write_bytes(data(2))
     idle(w)
     assert len(w.records)==5 and w._received_job_count==2
+    assert not w.home.selected()
+    pick_current(w.home)
     orig=w.records[-1]
     dest.write_bytes(data(3))
     w._harvester_bridge.job_arrived.emit(str(dest),"换件","补收")
     idle(w)
     assert compute_file_sha256(orig.source_path)==orig.file_sha256
     assert len(w.records)==6 and len(w.home.selected())==5
+    pick_current(w.home)
+    assert len(w.records)==6 and len(w.home.selected())==6 and sum(bool(r.issue) for r in w.home.selected())==1
     assert all(not r.issue or r.tail=="3076" for r in w.home.lines)
     q=w.home.queue
     w.home.sort()
@@ -129,10 +165,11 @@ def test_memory_tcp_dedup_same_name_partial_and_replay(win):
     x=create(base)
     try:
         assert len(x.records)==7 and [r.page_id for r in x.records[:-1]]==expected
+        assert not x.home.selected() and not x.home.cta.isEnabled()
         assert x._received_job_count==1
         deliver(x,3)
         idle(x)
-        assert len(x.records)==7
+        assert len(x.records)==7 and not x.home.selected()
         with x.history_db.batch_transaction() as con:
             assert con.execute("SELECT count(*) FROM waybill_history").fetchone()[0]==7
     finally:
@@ -144,6 +181,7 @@ def test_sort_drag_undo_filter_new_delivery(win):
     h=w.home
     deliver(w,1)
     idle(w)
+    pick_current(h)
     q=h.queue
     q.focus(1)
     h.toggle()
@@ -166,7 +204,7 @@ def test_sort_drag_undo_filter_new_delivery(win):
     QTest.mouseMove(q.viewport(),last)
     QTest.mouseRelease(q.viewport(),Qt.MouseButton.LeftButton,pos=last)
     assert q.lines[2].tail=="3062" and not q.moving
-    assert len(h.selected())==4
+    assert len(h.selected())==3 and q.lines[-1].pid in q.omitted
 
 
 def confirmation(monkeypatch,before=lambda:None):
@@ -185,6 +223,7 @@ def test_preview_late_arrival_cancel_while_printing(win,monkeypatch,tmp_path):
     h=w.home
     deliver(w,1)
     idle(w)
+    pick_current(h)
     h.sort()
     idle(w)
     ids=[r.pid for r in h.selected()]
@@ -209,13 +248,18 @@ def test_preview_late_arrival_cancel_while_printing(win,monkeypatch,tmp_path):
         until(lambda:bool(accepted))
         deliver(w,3,[("3078","3102")])
         until(lambda:len(w.records)==6 and not h.projection and not h.dirty)
-        assert len(h.lines)==2 and not any(r.issue for r in h.lines)
+        remaining=[r.page_id for r in w.records if r.page_id not in ids]
+        assert len(remaining)==len(set(remaining))==2
+        assert [r.pid for r in h.lines]==remaining and not any(r.issue for r in h.lines)
         h.preview()
         assert len(accepted)==1
     finally:
         pending.set()
     idle(w)
-    assert len(h.selected())==2 and {r.tail for r in h.selected()}=={"3078","3102"}
+    assert len(w.records)==len(h.lines)==len(h.queue.lines)==2
+    assert [r.page_id for r in w.records]==[r.pid for r in h.lines]==[r.pid for r in h.queue.lines]==remaining
+    assert [r.tail for r in h.queue.lines]==["3078","3102"]
+    assert not h.selected() and not any(r.selected for r in w.records)
     batch=w.history_db.list_print_batches()[0]["batch_id"]
     assert w.history_db.get_print_batch(batch)["locked_page_ids"]==ids
     path=tmp_path/"output.xps"
@@ -228,6 +272,7 @@ def test_preview_ocr_revision_requires_review(win,monkeypatch):
     w=win
     deliver(w,1)
     idle(w)
+    pick_current(w.home)
     submit=Mock()
     monkeypatch.setattr(output,"print_xps_bytes",submit)
     def change():
@@ -246,6 +291,7 @@ def test_no_silent_retry(win,monkeypatch,status):
     w=win
     deliver(w,3)
     idle(w)
+    pick_current(w.home)
     printer=Mock(return_value=dict(ok=status=="unverified",job_id=15 if status=="unverified" else None,
                                   unknown=status=="unknown",error="timeout"))
     fallback=Mock(return_value=dict(ok=False,error="offline"))
@@ -285,9 +331,12 @@ def test_two_import_orders_and_lock(win,order_first):
     w.shipping.confirm("已锁批",ps,DEFAULT)
     deliver(w,1)
     idle(w)
-    assert w.home.batch.count()==2
+    assert w.home.batch.count()==2 and not w.home.selected()
+    pick_current(w.home)
     assert len(w.home.selected())==4 and not any(r.locked for r in w.home.selected())
     w.home.batch.setCurrentIndex(next(i for i in range(2) if "锁序" in w.home.batch.itemText(i)))
+    assert not w.home.selected() and not w.home.cta.isEnabled()
+    pick_current(w.home)
     assert len(w.home.selected())==1 and w.home.selected()[0].locked and not w.home.order.isEnabled()
 
 
@@ -304,6 +353,7 @@ def test_gdi_two_copies_and_raw_restore(win,monkeypatch,tmp_path):
     w=win
     deliver(w,3)
     idle(w)
+    pick_current(w.home)
     gdi=Mock(return_value=dict(ok=True,job_id=11))
     monkeypatch.setattr(output,"print_xps_via_gdi",gdi)
     monkeypatch.setattr(output,"verify_spool_jobs_completion",lambda *args,**kwargs:dict(ok=True))
@@ -379,5 +429,34 @@ def test_cross_shop_and_split_parcels_survive_replay(win):
     assert len(w.records)==len({r.page_id for r in w.records})==4
     assert {r.shop_name for r in w.records if r.tracking_no.endswith("3078")}=={"甲店","乙店"}
     assert {r.piece_index for r in w.records if r.is_multi_piece and r.tracking_no.endswith("3199")}=={1,2}
+    pick_current(w.home)
     assert [x.tail for x in w.home.selected()]==["3199","3199"]
     assert [x.tail for x in w.home.lines if x.issue]==["3078","3078"]
+
+def test_idle_preserves_partial_selection_and_excludes_late_page(win,monkeypatch):
+    w=win
+    h=w.home
+    assert not w.records and not h.selected() and not h.cta.isEnabled()
+    deliver(w,1)
+    idle(w)
+    assert len(h.queue.lines)==4 and not h.selected()
+    check_preview_then_cancel(h,monkeypatch,[])
+    original=list(h.queue.lines)
+    for index in (1,3):
+        h.queue.focus(index,True)
+        QTest.keyClick(h.queue,Qt.Key.Key_Space)
+    chosen=[original[1],original[3]]
+    idle(w)
+    check_preview_then_cancel(h,monkeypatch,chosen)
+    deliver(w,3,[("早班","晚班")])
+    idle(w)
+    assert len(h.queue.lines)==5 and h.queue.lines[-1].tail=="3078"
+    assert h.queue.lines[-1].pid in h.queue.omitted
+    check_preview_then_cancel(h,monkeypatch,chosen)
+    assert not any(r.selected for r in w.records)
+    pick_current(h)
+    check_preview_then_cancel(h,monkeypatch,list(h.queue.lines))
+    assert h.pick.text()=="取消当前"
+    QTest.mouseClick(h.pick,Qt.MouseButton.LeftButton)
+    idle(w)
+    check_preview_then_cancel(h,monkeypatch,[])

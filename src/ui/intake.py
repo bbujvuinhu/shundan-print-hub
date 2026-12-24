@@ -1,6 +1,7 @@
 """聚合现有网关信号，串行提交一小组原件。解析、查重、关联、持久化都在原任务池。"""
 from collections import deque
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -15,8 +16,12 @@ class Intake(QObject):
     def __init__(self, host):
         super().__init__(host)
         self.host = host
+        from .receiving import Batch
+        self.batch = Batch(host)
+        self.batch.resume(host.records)
         self.folder = host.dirs["inbox"]
         self.queue = deque()
+        self.queued_since = 0
         self.timer = QTimer(self, singleShot=True)
         self.timer.timeout.connect(self.pump)
         self.job = self.scan = self.raw = self.link = ""
@@ -52,16 +57,38 @@ class Intake(QObject):
             self.host.refresh_goods_review()
 
     def push(self, event):
+        now = monotonic()
+        if not self.queue:
+            self.queued_since = now
+        self.host.async_jobs.scanner.last_input = now
+        self.host.async_jobs.scanner.buffered = True
+        self.batch.push(event)
         self.queue.append(event)
-        if not self.job and not self.timer.isActive():
-            self.timer.start(40)
-            self.changed.emit()
+        if not self.job:
+            idle = not self.timer.isActive()
+            self.arm()
+            if idle:
+                self.changed.emit()
+
+    def arm(self):
+        # Receipts already appear on screen. Admit the first page immediately.
+        # A slow stream would otherwise create one single-page OCR job per arrival.
+        # Group by quiet time or capacity, with an absolute deadline for busy streams.
+        if self.timer.isActive() and self.timer.remainingTime() == 0:
+            return
+        if not self.count or len(self.queue) >= 12:
+            delay = 0
+        else:
+            now = monotonic()
+            deadline = min(self.queued_since + .52, self.host.async_jobs.scanner.last_input + .15)
+            delay = max(0, round(1000*(deadline-now)))
+        self.timer.start(delay)
 
     def pump(self):
         if self.job or not self.queue:
             return
         group = [self.queue.popleft()]
-        limit = 4 if not self.count else 32
+        limit = 1 if not self.count else 18
         while self.queue and len(group) < limit and self.queue[0].channel == group[0].channel:
             group.append(self.queue.popleft())
         w = self.host
@@ -115,13 +142,14 @@ class Intake(QObject):
                 self.push(event)
             self.changed.emit()
         elif ident == self.job:
+            self.batch.finish(self.active, result)
             self.bursts += 1
             self.job = ""
             if result.get("cancelled"):
                 self.error = "已暂停解析，原件保留在收件箱"
             elif result.get("errors"):
                 self.error = "收单异常，原件已保留。"+result["errors"][0]
-            else:
+            if not result.get("cancelled"):
                 n = len(result["records"])
                 self.count += n
                 if n:
@@ -136,8 +164,9 @@ class Intake(QObject):
                 self.waiting += 1
                 QTimer.singleShot(150 * 2**(event.retry-1), self, lambda e=event: self.retry(e))
             self.active = []
+            self.host.async_jobs.scanner.buffered = bool(self.queue)
             if self.queue:
-                self.timer.start(10)
+                self.arm()
             self.changed.emit()
 
     def retry(self, event):
@@ -157,7 +186,9 @@ class Intake(QObject):
                 self.scan = ""
             else:
                 self.job = ""
+                self.batch.finish(self.active, {})
                 self.active = []
+            self.host.async_jobs.scanner.buffered = bool(self.queue)
             self.error = "收单失败，原件保留，重启后补收。"+reason
             self.timer.start(40)
             self.changed.emit()
@@ -231,6 +262,12 @@ def source_status(host):
         return "正式  ·  虚拟打印机待配置", False
     if status.state == "legacy_nul" and host._harvester_thread and host._harvester_thread.is_alive():
         return "正式  ·  旧版队列补收中", True
+    if status.state == "needs_repair":
+        if status.queue_offline:
+            return "正在监听 · 虚拟队列脱机", False
+        if status.queue_offline is None:
+            return "正在监听 · 队列状态未知", False
+        return "正在监听 · 检查队列配置", False
     if (status.state != "tcp_ready" or not status.installed or not status.driver_ok
             or status.listener_alive is not True or not status.tcp_port_ok or status.listener_error
             or receiver.bound_port != status.tcp_port or receiver.tcp_host != status.tcp_host):

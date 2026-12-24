@@ -17,6 +17,12 @@ app = out / "顺单打印工作台"
 internal = app / "_internal"
 ocr = app / "ocr_pack"
 shutil.copytree(Path(sys.argv[2]), ocr)
+# Same pinned detector as the old optional download. Ship only model data.
+name = "ch_PP-OCRv3_det_infer.onnx"
+model = Path(os.environ.get("SHUNDAN_OFFLINE_DETECTOR", Path(sys.argv[2]).parent / name))
+if model.stat().st_size != 2432880 or hashlib.sha256(model.read_bytes()).hexdigest() != "3439588c030faea393a54515f51e983d8e155b19a2e8aba7891934c1cf0de526":
+    raise RuntimeError("Offline detector digest mismatch")
+shutil.copyfile(model, ocr/name)
 for path in (internal / "PySide6").glob("*140*.dll"):
     if not (internal / path.name).exists():
         shutil.copy2(path,internal / path.name)

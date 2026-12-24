@@ -171,6 +171,7 @@ class PersistentRapidOcrPackWorker:
     ) -> None:
         self.worker_exe = Path(worker_exe).resolve()
         self.benchmark = False
+        self.lane = None
         self.idle_timeout_sec = float(idle_timeout_sec)
         self.request_timeout_sec = float(request_timeout_sec)
         self._lock = threading.RLock()
@@ -185,9 +186,9 @@ class PersistentRapidOcrPackWorker:
         return proc.pid if proc is not None and proc.poll() is None else None
 
     def _spawn_locked(self) -> subprocess.Popen[bytes]:
-        # Bound inference to one worker. Reserve headroom for receiving and printing.
+        # The desktop never spawns a second workbench. Each pipe runs the bundled CPU executable.
         from .ocr_choice import cores
-        threads = min(3, max(1, cores() // 3))
+        threads = self.lane.threads if self.lane else min(3, max(1, cores() // 3))
         cmd = [str(self.worker_exe), "--idle-timeout", str(int(max(60, self.idle_timeout_sec))), "--threads", str(threads)]
         env = os.environ.copy()
         env.pop("DEEPSEEK_API_KEY", None)
@@ -214,6 +215,10 @@ class PersistentRapidOcrPackWorker:
             creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
                            | (getattr(subprocess,"BELOW_NORMAL_PRIORITY_CLASS",0) if self.benchmark else 0)),
         )
+        if self.lane and self.lane.mask and os.name == "nt":
+            import ctypes as c
+            if not c.windll.kernel32.SetProcessAffinityMask(c.c_void_p(int(proc._handle)), c.c_size_t(self.lane.mask)):
+                self.lane.pool.fault()
         self._proc = proc
         self._last_used = time.monotonic()
         return proc
@@ -664,6 +669,7 @@ class OcrEngineManager:
         self._epoch = 0
         self._model_index = None
 
+        self.pack_failures = 0
         self._call_count: int = 0
         self._total_ms: float = 0.0
         self._cache_hits: int = 0
@@ -754,7 +760,7 @@ class OcrEngineManager:
                 return OcrEngineStatus(
                     available=True,
                     engine_id="rapidocr_pack",
-                    engine_label="RapidOCR 高速增强包",
+                    engine_label="RapidOCR 增强包 · 运行失败" if self.pack_failures else "RapidOCR 高速增强包",
                     pack_dir=str(self._pack_dir or ""),
                     worker_exe=str(self._pack_exe),
                     worker_running=wpid is not None,
@@ -763,7 +769,8 @@ class OcrEngineManager:
                     avg_ms=avg_ms,
                     cache_hits=self._cache_hits,
                     blank_skips=self._blank_skips,
-                    detail=f"独立离线包就绪（{self._pack_dir}）",
+                    detail=(f"离线包已安装，最近连续 {self.pack_failures} 次执行失败或超时，请到识别设置做本机自测"
+                            if self.pack_failures else "离线包已安装 · 运行状态请用本机自测"),
                 )
 
             if is_local_rapidocr_installed():
@@ -815,7 +822,9 @@ class OcrEngineManager:
                 t0 = time.perf_counter()
                 resp = self._pack_worker.send_command({"cmd": "ping", "warmup": True}, timeout_sec=25.0)
                 dt = round((time.perf_counter() - t0) * 1000.0, 1)
+                self.pack_failures=0 if resp.get("ok") else self.pack_failures+1
                 if resp.get("ok"):
+                    status.engine_label="RapidOCR 高速增强包"
                     status.worker_running = True
                     status.worker_pid = resp.get("pid")
                     status.detail = f"RapidOCR 独立增强包自检通过（预热耗时 {dt} ms，PID {resp.get('pid')}）"
@@ -908,6 +917,13 @@ class OcrEngineManager:
                     return value
         return None
 
+    def release_pages(self, pages):
+        with self._lock:
+            for store in (self._cache, self._proofs):
+                for key in list(store):
+                    if key[:2] in pages:
+                        del store[key]
+
     def clear_cache(self) -> None:
         with self._lock:
             self._cache.clear()
@@ -948,7 +964,11 @@ class OcrEngineManager:
             if self._pack_exe is None:
                 self._pack_dir, self._pack_exe = find_ocr_pack_worker()
             pack_exe = self._pack_exe
-            if pack_exe is not None:
+            from .ocr_schedule import CONTEXT
+            lane = getattr(CONTEXT, "lane", None)
+            if pack_exe is not None and lane:
+                worker = lane.open(pack_exe)
+            elif pack_exe is not None:
                 if self._pack_worker is None or self._pack_worker.worker_exe != pack_exe:
                     if self._pack_worker is not None:
                         self._pack_worker.shutdown()
@@ -968,10 +988,26 @@ class OcrEngineManager:
                     "use_cls": bool(use_cls),
                     "max_side_len": int(max_side_len),
                 })
-            except (OSError, ValueError):
+            except (OSError, ValueError, TimeoutError):
                 # Missing DLLs, blocked execution or an unavailable temp directory.
                 resp = {"ok": False}
             dt = round((time.perf_counter() - t0) * 1000.0, 2)
+            with self._lock:
+                successful=resp.get("ok") and (not lane or resp.get("pid")==worker.pid)
+                self.pack_failures=0 if successful else self.pack_failures+1
+            if lane:
+                if resp.get("ok") and resp.get("pid") == worker.pid:
+                    lane.pool.started.add(lane.index)
+                else:
+                    lane.pool.fault()
+                    lane.close()
+                    # Retry through the independent standard engine only once.
+                    CONTEXT.lane = None
+                    try:
+                        return self.recognize_image_bytes(img_bytes, use_cls=use_cls, max_side_len=max_side_len,
+                                                          allow_winrt_fallback=allow_winrt_fallback, verbatim=verbatim)
+                    finally:
+                        CONTEXT.lane = lane
             if resp.get("ok"):
                 items: list[OcrTextItem] = []
                 for raw in resp.get("items") or []:

@@ -76,7 +76,7 @@ def _classify_batch_anomalies(
     for rec in records:
         if rec.batch_state == BATCH_STATE_UNKNOWN:
             unknowns.append(rec)
-        elif rec.is_duplicate or rec.duplicate_kind != DUPLICATE_KIND_NONE:
+        elif rec.is_duplicate or rec.is_archived_reloaded or rec.duplicate_kind != DUPLICATE_KIND_NONE:
             duplicates.append(rec)
         elif rec.needs_review or not (rec.tracking_no or "").strip():
             reviews.append(rec)
@@ -104,7 +104,7 @@ class BatchPrintConfirmDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("确认批次打印 — 锁定屏幕顺序")
-        self.resize(760, 620)
+        self.resize(790, min(580, max(420, parent.height()-44)) if parent else 570)
         self.setModal(True)
 
         self.live = live
@@ -123,7 +123,7 @@ class BatchPrintConfirmDialog(QDialog):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
+        root.setSpacing(6)
 
         # 顶部打印摘要卡
         summary_card = QFrame()
@@ -181,7 +181,7 @@ class BatchPrintConfirmDialog(QDialog):
         root.addWidget(self.hidden_banner)
 
         # 异常拦截专区（重复 / 待核 / 中断未知，全部默认跳过不打）
-        self.chk_skip_duplicates = QCheckBox(f"跳过「重复运单」（{len(self._dup_recs)} 张，防重复出纸）")
+        self.chk_skip_duplicates = QCheckBox(f"跳过「重复 / 补打」（{len(self._dup_recs)} 张，防重复出纸）")
         self.chk_skip_duplicates.setChecked(True)
         self.chk_skip_review = QCheckBox(f"跳过「待核 / 缺单号」（{len(self._review_recs)} 张）")
         self.chk_skip_review.setChecked(True)
@@ -257,7 +257,7 @@ class BatchPrintConfirmDialog(QDialog):
             cb.toggled.connect(self._refresh_preview_and_buttons)
 
         # 锁定顺序前 8 条预览表
-        lbl_prev = QLabel("锁定打印顺序预览（前 8 条，严格按此屏幕顺序出纸）")
+        lbl_prev = self.order_label = QLabel("按下表顺序打印原件 · 发货另行登记")
         if live:
             from .. import manifest
             facts=manifest.plan(self._locked_records,print_settings)
@@ -272,7 +272,7 @@ class BatchPrintConfirmDialog(QDialog):
                                                       ["序", "快递", "运单号", "三段码", "状态"])
         self.preview_table.verticalHeader().setVisible(False)
         self.preview_table.verticalHeader().setDefaultSectionSize(34)
-        self.preview_table.setMinimumHeight(105 if live else 185)
+        self.preview_table.setMinimumHeight(88)
         self.preview_table.setAlternatingRowColors(True)
         self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.preview_table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
@@ -291,7 +291,10 @@ class BatchPrintConfirmDialog(QDialog):
         btn_row.addStretch(1)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.clicked.connect(self.reject)
+        self.btn_cancel.setDefault(True)
         self.btn_confirm = QPushButton("确认打印")
+        self.btn_confirm.setAutoDefault(False)
+        self.btn_confirm.setDefault(False)
         self.btn_confirm.setProperty("variant", "primary")
         self.btn_confirm.clicked.connect(self._on_confirm_clicked)
         btn_row.addWidget(self.btn_cancel)
@@ -467,7 +470,9 @@ class UnknownRecoveryDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("打印中断核对 — 发现未确认出纸批次")
-        self.resize(926, 440)
+        area=self.screen().availableGeometry()
+        self.resize(min(926,area.width()-32,parent.width()-24 if parent else 926),
+                    min(440,area.height()-52,parent.height()-26 if parent else 440))
         self.setModal(True)
 
         self._history_db = history_db
@@ -531,14 +536,17 @@ class UnknownRecoveryDialog(QDialog):
 
         btn_row = QHBoxLayout()
         self.btn_confirm_printed = QPushButton("所选页已确认出纸")
+        self.btn_confirm_printed.setAutoDefault(False)
         self.btn_confirm_printed.setProperty("variant", "primary")
         self.btn_confirm_printed.clicked.connect(lambda: self.reconcile_selected("confirmed"))
 
-        self.btn_not_printed = QPushButton("所选页未出纸（允许手动重打）")
+        self.btn_not_printed = QPushButton("所选页未出纸")
+        self.btn_not_printed.setAutoDefault(False)
         self.btn_not_printed.setProperty("variant", "warning-soft")
         self.btn_not_printed.clicked.connect(lambda: self.reconcile_selected("not_printed"))
 
         self.btn_close = QPushButton("稍后处理 / 关闭")
+        self.btn_close.setAutoDefault(False)
         self.btn_close.clicked.connect(self.accept)
 
         btn_row.addWidget(self.btn_confirm_printed)
@@ -682,7 +690,7 @@ class ManualOverrideDialog(QDialog):
                         raise ValueError("页面已更新，请重新核对")
                 self.updated_record = apply_manual_override(
                     self._record, overrides, history_db=self._history_db,
-                    existing_records=self._existing_records, preserve_selection=False)
+                    existing_records=self._existing_records, preserve_selection=True)
         except ValueError as exc:
             QMessageBox.warning(self, "已保留原值", str(exc))
             return
@@ -1451,7 +1459,7 @@ class PrintVerificationDialog(QDialog):
             badge_txt = "渲染与打印核验完成"
             headline = (
                 f"本批次共 {self.page_count} 单已完成渲染与打印核验（打印机：{self.printer_name or '未知'}），"
-                "已自动入发货簿。可继续留在工作台核对出纸，或归档移出。"
+                "请到发货簿核对本次记录。归档不代表实际出纸或发货。"
             )
         else:
             b_bg, b_bd, b_fg = COLORS["crimson_bg"], COLORS["crimson_border"], COLORS["crimson"]
@@ -1856,6 +1864,8 @@ class ReprintConfirmDialog(QDialog):
         self.btn_cancel.setFixedHeight(32)
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_confirm = QPushButton("确认重新打印")
+        self.btn_confirm.setAutoDefault(False)
+        self.btn_confirm.setDefault(False)
         self.btn_confirm.setProperty("variant", "primary")
         self.btn_confirm.setFixedHeight(32)
         self.btn_confirm.setEnabled(False)
@@ -2023,6 +2033,7 @@ class CleanupConfirmDialog(QDialog):
         self.btn_cancel.setFixedHeight(32)
         self.btn_cancel.clicked.connect(self.reject)
         self.btn_confirm = QPushButton(confirm_button_text)
+        self.btn_confirm.setAutoDefault(False)
         self.btn_confirm.setProperty("variant", "danger")
         self.btn_confirm.setFixedHeight(32)
         self.btn_confirm.setEnabled(False)

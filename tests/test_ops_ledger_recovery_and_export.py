@@ -411,21 +411,21 @@ class TestTask3OperationLogsAndMigration(unittest.TestCase):
 class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
     """任务四（item 35）：已打印文案、核验归档弹窗、错打双选项恢复与按天清理。"""
 
-    def test_04_submitted_unified_to_printed_and_legacy_compat(self) -> None:
-        self.assertEqual(STATUS_STYLES["submitted"].label, "已打印")
+    def test_04_submission_and_confirmation_have_distinct_labels(self) -> None:
+        self.assertEqual(STATUS_STYLES["submitted"].label, "已提交")
         rec_sub = _make_record(1, batch_state=BATCH_STATE_SUBMITTED)
         st_key, st_text = resolve_record_status(rec_sub)
         self.assertEqual(st_key, "submitted")
-        self.assertEqual(st_text, "已打印")
+        self.assertEqual(st_text, "已提交")
 
         rec_conf = _make_record(2, batch_state=BATCH_STATE_CONFIRMED)
         _, st_text2 = resolve_record_status(rec_conf)
-        self.assertEqual(st_text2, "已打印")
+        self.assertEqual(st_text2, "已确认")
 
         with tempfile.TemporaryDirectory(prefix="shundan_t4_copy_") as tmp:
             win = _make_window(Path(tmp))
             try:
-                self.assertEqual(win._status_pills["submitted"].text(), "已打印")
+                self.assertEqual(win._status_pills["submitted"].text(), "提交历史")
             finally:
                 win.force_quit()
 
@@ -494,7 +494,7 @@ class TestTask4PrintedArchiveRecoveryAndCleanup(unittest.TestCase):
                         verify_fn=lambda _p, _j, **_kw: res_ok,
                     )
                 self.assertTrue(print_res["ok"])
-                self.assertEqual(print_res["status"], "已打印")
+                self.assertEqual(print_res["status"], "已提交")
                 self.assertTrue(print_res["verification"]["ok"])
 
                 # 核验成功弹窗包含 3 个指定按钮

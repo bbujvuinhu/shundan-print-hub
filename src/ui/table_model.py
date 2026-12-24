@@ -65,6 +65,7 @@ from ..config import (
     normalize_table_column_config,
 )
 from ..models import (
+    original_caption,
     BATCH_STATE_CONFIRMED,
     BATCH_STATE_FAILED,
     BATCH_STATE_PENDING,
@@ -146,24 +147,26 @@ def resolve_record_status(rec: WaybillRecord) -> tuple[str, str]:
     if rec.batch_state == "submitting":
         return "unknown","正在提交"
     if rec.batch_state == BATCH_STATE_UNKNOWN:
-        return "unknown","未知 · 待核实"
+        return "unknown","回执待核"
+    if not rec.tracking_no and rec.batch_state in (BATCH_STATE_SUBMITTED,BATCH_STATE_CONFIRMED):
+        return "submitted","无号已提交"
     if rec.batch_state in ("submitted","confirmed") and "补打" in rec.print_status:
-        return "submitted",rec.print_status
+        return "submitted", "已提交(补打)"
     if rec.is_duplicate or rec.duplicate_kind != DUPLICATE_KIND_NONE:
         cnt = max(2, int(rec.duplicate_count or 2))
         return "duplicate", f"重复 ×{cnt}"
     if rec.needs_review:
         if not (rec.tracking_no or "").strip():
-            return "needs_review", "缺运单号"
+            return "needs_review", "已接收" if rec.product_issue=="待补识别" else "缺运单号"
         if rec.carrier in ("待确认", "未知", ""):
             return "needs_review", "缺快递"
         return "needs_review", "待核"
     if rec.batch_state == BATCH_STATE_FAILED:
         return "failed", "失败"
     if rec.batch_state == BATCH_STATE_CONFIRMED:
-        return "confirmed", "已打印"
+        return "confirmed", "已确认"
     if rec.batch_state in (BATCH_STATE_SUBMITTED, BATCH_STATE_PRINTED):
-        return "submitted", "已打印"
+        return "submitted", "已提交"
     if rec.is_multi_piece and rec.piece_label:
         return "multi_piece", f"子母件 {rec.piece_label}"
     return "pending", "待打印"
@@ -177,7 +180,8 @@ def is_record_safe_printable(rec: WaybillRecord) -> bool:
         return False
     if rec.needs_review:
         return False
-    if rec.batch_state in (BATCH_STATE_UNKNOWN, BATCH_STATE_FAILED):
+    if (rec.batch_state != BATCH_STATE_PENDING or getattr(rec, "_trial", "")
+            or rec.is_archived_reloaded or not rec.tracking_no or rec.detail.get("role")=="sheet"):
         return False
     return True
 
@@ -704,6 +708,11 @@ class WaybillTableModel(QAbstractTableModel):
             return False
 
         old_rec = self._records[rec_idx]
+        # Reading or correcting a field cannot grant permission to print another page.
+        if record is not old_rec:
+            record.selected = bool(old_rec.selected and not record.needs_review
+                                   and record.batch_state == BATCH_STATE_PENDING
+                                   and (record.file_sha256,record.page_index)==(old_rec.file_sha256,old_rec.page_index))
         old_carrier = _carrier_key(old_rec)
         record.seq = rec_idx + 1
         self._records[rec_idx] = record
@@ -725,7 +734,8 @@ class WaybillTableModel(QAbstractTableModel):
             if self._grouped_by_carrier:
                 self._recompute_group_header(new_carrier)
 
-        self.records_changed.emit()
+        if not getattr(self, "coalescing", False):
+            self.records_changed.emit()
         return True
 
     def set_grouped_by_carrier(self, enabled: bool) -> None:
@@ -793,6 +803,10 @@ class WaybillTableModel(QAbstractTableModel):
         id_set = {str(pid) for pid in page_ids if pid}
         if not id_set:
             return []
+        self._pending_appends = [r for r in self._pending_appends if r.page_id not in id_set]
+        self._pending_append_ids.difference_update(id_set)
+        for pid in id_set:
+            self._pending_updates.pop(pid, None)
         kept: list[WaybillRecord] = []
         removed: list[WaybillRecord] = []
         for rec in self._records:
@@ -1105,7 +1119,7 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
 
     def set_status_filter(self, status_key: str) -> None:
         key = (status_key or "all").strip().lower()
-        if key not in ("all", "printable", "review", "goods", "duplicate", "submitted", "unknown", "failed"):
+        if key not in ("all", "work", "printable", "review", "goods", "duplicate", "submitted", "unknown", "failed"):
             key = "all"
         if key == self._status_filter:
             return
@@ -1132,6 +1146,9 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
             return True
         if getattr(rec,"_trial","") and st in ("printable","submitted"):
             return st=="submitted"
+        if st == "work":
+            return (not rec.tracking_no or rec.batch_state not in (BATCH_STATE_SUBMITTED, BATCH_STATE_PRINTED,
+                                           BATCH_STATE_CONFIRMED)) and not getattr(rec, "_trial", "")
         if st == "printable":
             return is_record_safe_printable(rec) and rec.batch_state == BATCH_STATE_PENDING
         if st == "goods":
@@ -1249,25 +1266,18 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
     def visible_page_ids(self) -> list[str]:
         return [ensure_record_page_id(r) for r in self.visible_records()]
 
-    def visible_selected_records(self) -> tuple[list[WaybillRecord], int]:
-        """返回 (当前可见已勾选可打记录列表[按屏序], 被筛选隐藏但已勾选的记录数)。"""
+    def selection(self, visible=None):
+        """Checked rows in screen order, including blocked rows. Count every hidden check."""
         model = self._waybill_model()
         if model is None:
             return [], 0
-        if self._is_unfiltered():
-            if not model.grouped_by_carrier:
-                return [r for r in model.records if r.selected and r.is_printable], 0
-            vis_recs = self.visible_records()
-            return [r for r in vis_recs if r.selected and r.is_printable], 0
-        vis_recs = self.visible_records()
-        vis_ids = {ensure_record_page_id(r) for r in vis_recs}
-        selected_vis = [r for r in vis_recs if r.selected and r.is_printable]
-        hidden_selected = sum(
-            1
-            for r in model.records
-            if r.selected and r.is_printable and ensure_record_page_id(r) not in vis_ids
-        )
-        return selected_vis, hidden_selected
+        checked = [r for r in (self.visible_records() if visible is None else visible) if r.selected]
+        return checked, sum(bool(r.selected) for r in model.records) - len(checked)
+
+    def visible_selected_records(self) -> tuple[list[WaybillRecord], int]:
+        """返回 (当前可见已勾选可打记录列表[按屏序], 被筛选隐藏但已勾选的记录数)。"""
+        rows, hidden = self.selection()
+        return [r for r in rows if r.is_printable], hidden
 
     def visible_safe_page_ids(self) -> list[str]:
         """返回当前可见且安全可打（非重复、非待核、非未知/失败）的 page_id 列表。"""
@@ -1311,6 +1321,7 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
             summary["关键词"] = self._search_query
         if self._status_filter != "all":
             labels = {
+                "work": "待处理",
                 "printable": "可打",
                 "review": "打印待核",
                 "goods": "商品待核",
@@ -1560,7 +1571,7 @@ class WaybillItemDelegate(QStyledItemDelegate):
                 painter,
                 rect.left() + 8,
                 rect.center().y(),
-                f"查看原件 · {str(index.data(ROLE_PAGE_ID))[3:7]}-{str(index.data(ROLE_PAGE_ID))[-4:]}",
+                original_caption(index.data(ROLE_PAGE_ID)),
                 COLORS["amber"],
                 COLORS["amber_bg"],
                 COLORS["amber_border"],
@@ -2115,6 +2126,7 @@ class WaybillTableView(QTableView):
     tracking_copied = Signal(str)
     page_selected = Signal(str)  # current page_id
     drag_reordered = Signal(str, str)  # (src_page_id, dst_page_id)
+    before_selection = Signal()
     header_select_all_clicked = Signal()
     select_all_applied = Signal(bool, int)  # (checked, count)
     status_hint = Signal(str)
@@ -2285,6 +2297,7 @@ class WaybillTableView(QTableView):
 
     def toggle_select_all_visible(self) -> tuple[bool, int]:
         """表头三态点击：未选/半选 → 全选当前可见订单行；全选 → 取消勾选全部可见订单行。"""
+        self.before_selection.emit()
         proxy = getattr(self, "_proxy_model", None)
         src_model = getattr(self, "_source_model", None)
         if proxy is None or src_model is None:
@@ -2307,6 +2320,7 @@ class WaybillTableView(QTableView):
 
     def select_all_visible(self) -> int:
         """Ctrl+A 快捷全选当前全部可见订单行（跳过分组标题行）。"""
+        self.before_selection.emit()
         proxy = getattr(self, "_proxy_model", None)
         src_model = getattr(self, "_source_model", None)
         if proxy is None or src_model is None:
@@ -2688,6 +2702,7 @@ class WaybillTableView(QTableView):
     # 键盘与鼠标交互：Ctrl+A 全选、复选框点击、Shift 两下区间选、复制微按钮、整行拖拽
     # ------------------------------------------------------------------
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        self.before_selection.emit()
         if event.modifiers()==Qt.AltModifier and event.key() in (Qt.Key_Up,Qt.Key_Down) and self.current_page_id():
             self.action_move_requested.emit(self.current_page_id(),"up" if event.key()==Qt.Key_Up else "down")
             event.accept()
@@ -2695,6 +2710,7 @@ class WaybillTableView(QTableView):
         if event.key() in (Qt.Key.Key_Return,Qt.Key.Key_Enter,Qt.Key.Key_Space) and self.current_page_id():
             pid=self.current_page_id()
             if event.key()==Qt.Key.Key_Space:
+                self.clear_check_anchor()
                 self._source_model.set_record_selected(pid,not self._source_model.get_record(pid).selected)
             else:
                 self.original_requested.emit(pid)
@@ -2712,6 +2728,14 @@ class WaybillTableView(QTableView):
         proxy = getattr(self, "_proxy_model", None)
         src_model = getattr(self, "_source_model", None)
 
+        # Do not apply a click to a replacement row while a search is being committed.
+        if idx.isValid() and proxy is not None:
+            old_pid = proxy.page_id_at_proxy_row(idx.row())
+            self.before_selection.emit()
+            idx = self.indexAt(pos)
+            if not idx.isValid() or old_pid != proxy.page_id_at_proxy_row(idx.row()):
+                event.accept()
+                return
         # Right-click acts on the page under the pointer, independent of the current row.
         if event.button() == Qt.MouseButton.RightButton:
             event.accept()
@@ -2960,21 +2984,22 @@ class WaybillTableView(QTableView):
 
         menu.addSeparator()
 
+        order_menu=menu.addMenu("调整顺序")
         act_top = QAction("置顶到可见首位", menu)
         act_top.triggered.connect(lambda: self.action_move_requested.emit(pid, "top"))
-        menu.addAction(act_top)
+        order_menu.addAction(act_top)
 
         act_up = QAction("上移一位", menu)
         act_up.triggered.connect(lambda: self.action_move_requested.emit(pid, "up"))
-        menu.addAction(act_up)
+        order_menu.addAction(act_up)
 
         act_down = QAction("下移一位", menu)
         act_down.triggered.connect(lambda: self.action_move_requested.emit(pid, "down"))
-        menu.addAction(act_down)
+        order_menu.addAction(act_down)
 
         act_bottom = QAction("置底到可见末位", menu)
         act_bottom.triggered.connect(lambda: self.action_move_requested.emit(pid, "bottom"))
-        menu.addAction(act_bottom)
+        order_menu.addAction(act_bottom)
 
         menu.addSeparator()
 
@@ -2993,6 +3018,7 @@ class WaybillTableView(QTableView):
         menu.addAction(act_remove)
 
         menu.exec(self.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     def _copy_tracking(self, tracking_no: str) -> None:
         if not tracking_no:

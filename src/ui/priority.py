@@ -91,7 +91,7 @@ def add_actions(w, menu):
     menu.addAction(f"全部在台 {len(w.records)} 页 · 忽略筛选和勾选").setEnabled(False)
     menu.addAction("导出全部排单明细…", lambda: save(w))
     menu.addAction("保存单号排序模板…", lambda: save(w, True))
-    menu.addAction("导入单号按表排序…", lambda: import_order(w))
+    menu.addAction("导入单号按表排序（整台）…", lambda: import_order(w))
     menu.addAction("撤销上次单号排序", lambda: restore(w)).setEnabled(bool(getattr(w, "priority_undo", None)))
     menu.addSeparator()
 

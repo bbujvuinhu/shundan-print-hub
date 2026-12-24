@@ -137,6 +137,27 @@ def page_bars(data,page):
     return [r.text.strip().upper() for r in zxingcpp.read_barcodes(im)
             if "128" in str(r.format) and re.fullmatch(r"[a-zA-Z0-9]{10,24}",r.text.strip())]
 
+def check_names(rec,lines):
+    """Reuse an already-read full image. Do not replace a disputed name."""
+    from .mdparse import parse_product_items
+    from .product_evidence import eq
+    if rec.manual_verified or rec.erp_product or not any(i.sku for i in rec.items):return
+    def name(s):
+        return re.sub(r"[\s,，.。·:：;；、()（）\[\]【】]","",normalize("NFKC",s))
+    for text in lines:
+        if not LABEL.match(text) or "SKU" not in text.upper():continue
+        items,_=parse_product_items([text])
+        if len(items)!=1 or not items[0].sku:continue
+        item=items[0]
+        matches=[old for old in rec.items if eq("sku",old.sku,item.sku)
+                 and eq("specification",old.specification,item.specification)
+                 and old.quantity and old.quantity==item.quantity and old.unit==item.unit]
+        if (len(matches)==1 and name(matches[0].name) and name(item.name)
+                and name(matches[0].name)!=name(item.name)):
+            rec.product_issue="同一货号两处识别品名冲突，请核对原件"
+            return True
+
+
 def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
     from .mdparse import extract_page_glyphs_and_size,_group_visual_lines,has_detail_notice,DETAIL_NOTICE
     from .image_xps import extract_page_images_with_names,decode_barcodes_from_image_bytes
@@ -188,6 +209,8 @@ def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
     compact=["".join(t.split()) for t in lines]
     titles=[i for i,t in enumerate(compact) if TITLE.fullmatch(t)]
     if not notice and not titles:
+        if raster and complete and not uncertain and check_names(rec,lines):
+            return True
         if cache_key and complete and raster and not uncertain:
             manager.cache_put(cache_key, True)
         return False

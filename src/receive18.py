@@ -1,5 +1,7 @@
 """先持久化认证分块，再通知工作台。只有完整 XPS 才成为可回放原件。"""
 from datetime import datetime
+from io import BytesIO
+from zipfile import ZipFile
 import hashlib
 import os
 from pathlib import Path
@@ -33,6 +35,10 @@ def finish(path):
     data = unpack(path)
     if not _is_complete_xps_bytes(data):
         raise ValueError("非完整 XPS，已加密隔离，请检查原打印作业并重新发送")
+    # ZipFile 可忽略前置字节，仅解释尾部 ZIP。不能把串接的多份 XPS 误报成最后一份。
+    with ZipFile(BytesIO(data)) as archive:
+        if min(item.header_offset for item in archive.infolist()) != 0:
+            raise ValueError("作业前有额外数据，可能连发多个 XPS。已加密隔离，请核对同一连接内的作业。")
     dest = store.root / "inbox" / (path.stem + ".xps")
     if not dest.exists():
         store.seal(dest, data)
@@ -81,6 +87,7 @@ def receive(receiver, conn):
             runtime.local(path).unlink()
             return
         dest = finish(path)
+        receiver._logger.info("tcp_xps_persisted bytes=%d", total)
         if receiver._on_job_received:
             receiver._on_job_received(dest, "本机收单_" + dest.stem)
     except Exception as exc:

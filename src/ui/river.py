@@ -83,6 +83,7 @@ class QueueView(QAbstractScrollArea):
         self.current = ""
         self.ordinals = {}
         self.omitted = set()
+        self.reviewing = False
         self.moving = {}
         self.progress = 1
         self.drag = None
@@ -143,7 +144,7 @@ class QueueView(QAbstractScrollArea):
     def number(self):
         self.ordinals={}
         for line in self.lines:
-            if not line.issue and line.pid not in self.omitted:
+            if not self.reviewing and line.pid not in self.omitted:
                 self.ordinals[line.pid]=len(self.ordinals)+1
 
     def focus(self,i,scroll=False):
@@ -200,7 +201,7 @@ class QueueView(QAbstractScrollArea):
         p.setPen(pen)
         p.drawLine(15,h-1,w-15,h-1)
         draw_text(p,QRect(4,0,44,h),str(self.ordinals.get(r.pid,"—")),14,BLUE,True,CENTER)
-        if r.issue:
+        if self.reviewing:
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#b2651c"))
             p.drawEllipse(QPoint(62,middle),9,9)
@@ -250,7 +251,7 @@ class QueueView(QAbstractScrollArea):
                 self.moved.emit(i,i+(-1 if x<self.viewport().width()-54 else 1))
         elif 82<=x<276:
             self.openProof.emit(self.lines[i].pid)
-        elif 44<x<82 and not self.lines[i].issue:
+        elif 44<x<82 and not self.reviewing:
             self.toggle.emit()
         elif not self.lines[i].locked and not self.lines[i].issue:
             self.drag=(i,event.position().toPoint())

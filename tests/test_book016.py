@@ -49,16 +49,18 @@ def test_mixed_direct_copies_reversal_reopen(desk):
     db=w.history_db
     from src.print_settings import PrinterPrintSettings
     w.print_settings_store.set("QR-368BT",PrinterPrintSettings(copies=2,paper_preset="76x130"))
+    before=list(w.records)
     select(w,4)
     click(w.btn_direct)
     settle(w)
-    click(w.nav_btn_ledger)
+    assert w.book.isVisible() and len(w.records)==4
     p=w.book
     assert p.totals["printed"]==1 and p.totals["excluded"]==1 and p.rows[0]["copies"]==2,p.rows
     p.table.selectRow(0)
     click(p.txt)
-    assert p.last_export.read_text().strip()==w.records[4].tracking_no
-    click(w.nav_btn_workbench)
+    assert p.last_export.read_text().strip()==before[4].tracking_no
+    click(p.back)
+    w._on_restore_completed_tasks_requested([db.list_completed_tasks()[0]["id"]])
     select(w,4)
     select(w,1)
     wait(700)
@@ -66,10 +68,11 @@ def test_mixed_direct_copies_reversal_reopen(desk):
     settle(w)
     click(w.side.proceed)
     settle(w)
-    click(w.nav_btn_ledger)
+    assert p.isVisible()
+    click(p.quick[3])
     assert p.totals["printed"]==2 and p.totals["repeat"]==1 and p.totals["goods"]==1,p.rows
-    assert [r["pid"] for r in p.rows]==[w.records[1].page_id,w.records[4].page_id]
-    assert not db.count_completed_tasks()
+    assert [r["pid"] for r in p.rows]==[before[1].page_id,before[4].page_id]
+    assert db.count_completed_tasks()==2
     initial=deepcopy(p.rows)
     click(p.all)
     click(p.send)
@@ -100,6 +103,7 @@ def test_original_preflight_sorted_output(desk,monkeypatch):
     if b.pending:b.apply.click()
     assert w.records[0].items[0].name=="浴巾",b.messages.toPlainText()
     order=[r.page_id for r in w.records if r.selected]
+    sources=list(w.records)
     preview=[]
     def ack(d):
         for c in (d.chk_skip_shipping,d.chk_skip_duplicates,d.chk_skip_unknown,d.chk_skip_review):
@@ -116,7 +120,8 @@ def test_original_preflight_sorted_output(desk,monkeypatch):
     def images(blob):
         with zipfile.ZipFile(io.BytesIO(blob)) as z:
             return [sha256(z.read(p)).hexdigest() for p in z.namelist() if p.endswith(".png")]
-    original=[images(Path(r.source_path).read_bytes())[0] for r in w.records if r.selected or r.page_id in order]
+    original=[images(Path(r.source_path).read_bytes())[0] for r in sources if r.page_id in order]
+    assert w.book.isVisible() and not set(order).intersection(r.page_id for r in w.records)
     receipt=book.select(book.snapshot(w.history_db))
     assert preview==order==[r["pid"] for r in receipt]
     output=images(w.sent[0])

@@ -10,7 +10,7 @@ from src import ai_sort as table, isolated_guard, batch_printer as output
 from src.ai_tasks import TaskError,SORT
 from src.live_queue import Line
 from src.ui.accept091 import until,wait
-from tests.test_live091 import win,deliver,idle,confirmation
+from tests.test_live091 import win,deliver,idle,confirmation,pick_current
 from src.mdparse import parse_file
 
 assert isolated_guard.active()
@@ -65,6 +65,7 @@ def test_sort_receipts_and_device_boundary(win,tmp_path,monkeypatch):
     d=w.page_assistant.tasks
     deliver(w,1)
     idle(w)
+    pick_current(h)
     tablefile=tmp_path/"rule.csv"
     tablefile.write_text("商品,优先级\n收纳袋,1\n围巾,2\n帆布袋,3","utf-8-sig")
     d.attach([tablefile])
@@ -76,6 +77,8 @@ def test_sort_receipts_and_device_boundary(win,tmp_path,monkeypatch):
     assert [r.tracking_no[-4:] for r in w.history_db.load_active_pages()]==expected
     deliver(w,3)
     idle(w)
+    assert len(h.selected())==4
+    pick_current(h)
     h.undo.click()
     assert [x.tail for x in h.selected()]==["3062","3067","3073","3075","3078"]
     d.submit(SORT)

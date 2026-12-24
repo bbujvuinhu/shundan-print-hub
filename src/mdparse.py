@@ -1178,9 +1178,12 @@ def _split_inline_times_qty_items(part: str) -> list[str]:
 def printed_count(lines, record, *, native=False):
     """Require a complete, labelled literal. Never substitute the package total."""
     if len(lines)!=1:return None
+    from .product_evidence import count_marker,count_literal
+    counted=count_marker(lines[0])
+    if counted and not count_literal(lines[0]):return None
     line="".join(lines[0].split())
     if not re.fullmatch(r"(?:商品名称|商品明细|商品|货品|品名|品目)[:：][一-龥]{2,16}"
-                        r"(?:[（(][一-龥A-Za-z]{1,8}[）)])?(?:计|购|共)[1-9][0-9]{0,2}件",line):
+                        r"(?:[（(][一-龥A-Za-z]{1,8}[）)])?(?:计|购|共)[1-9][0-9]{0,2}件(?:SKU[:：][A-Za-z0-9-]{1,24})?",line):
         return None
     # Indirect 品目 captions in image tiles require a checked region or the operator's reader.
     if not native and line.startswith("品目"):return None
@@ -1194,6 +1197,7 @@ def printed_count(lines, record, *, native=False):
            for v in (record.recipient,record.privacy_phone,record.address,record.tracking_no)):
         return None
     parsed.unit="件"
+    if counted:parsed.text=lines[0].strip()
     return parsed
 
 
@@ -1201,7 +1205,7 @@ DETAIL_NOTICE = "商品详单另出 · 等待详单，收到同号配套页后�
 _DETAIL_TEXT = re.compile(r"\s*".join("内容超出打印") + r"\s*(?:项|区(?:域)?|范围)[\s，,。]*" +
                           r"(?:已\s*)?(?:另\s*行?\s*)?生\s*成\s*商\s*品\s*(?:详\s*单|明\s*细\s*单)[。.]?"
                           r"|(?:已另行(?:打印|生成)|详见另附|商品过多[，, ]*已生成)商品(?:详单|明细单)[。.]?"
-                          r"|商品(?:详单|明细单)(?:已另行打印|另页打印|已另行生成|另附)[。.]?")
+                          r"|商品(?:详单|明细单)(?:已另行打印|另页打印|已另行生成|另附|另出)[。.]?")
 _SERIAL = re.compile(r"(?:序号[:：]?|第)?\d{1,6}(?:[/／]\d{1,6}|号|页|[.、])?|序号[:：]?")
 
 
@@ -1253,6 +1257,12 @@ def parse_product_items(
             return [], "; ".join(remarks)
         return sized.items, "; ".join(remarks)
 
+    from .product_evidence import count_marker
+    if any(count_marker(line) for line in raw_list):
+        record=WaybillRecord(tracking_no=tracking_no,recipient=recipient,address=address,privacy_phone=privacy_phone)
+        item=printed_count(raw_list,record,native=True)
+        return ([item] if item else []), ""
+
     # 先过滤明显的非商品行（免责语/运单号/PII 行），再合拢因纸宽硬折行的同一商品行
     pre_filtered: list[str] = []
     for rl in raw_list:
@@ -1272,6 +1282,9 @@ def parse_product_items(
         pre_filtered.append(s)
 
     input_lines = _merge_wrapped_product_lines(pre_filtered)
+    # A count fragment is never a second product by itself.
+    if len(input_lines)>1:
+        input_lines=[s for s in input_lines if not re.fullmatch(r"(?:购|计|共)\s*[1-9][0-9]{0,3}\s*件",s)]
 
     items: list[ProductItem] = []
     order_remarks: list[str] = []
@@ -1324,6 +1337,8 @@ def parse_product_items(
                     items.append(item)
 
     dedup_remarks = list(dict.fromkeys(r for r in order_remarks if r))
+    from .product_evidence import totals,bad_sum
+    if bad_sum(totals(raw_list),items):items=[]
     return items, "; ".join(dedup_remarks)
 
 
@@ -1786,6 +1801,9 @@ def parse_page(
                 sized = block(raw_product_lines)
                 if sized and sized.reason:
                     record.product_issue = sized.reason
+                elif not sized:
+                    from .product_evidence import totals
+                    if totals(raw_product_lines):record.product_issue="商品明细与合计待核"
             record.items = parsed_items
             record.order_remark = parsed_order_remark
             if parsed_items:

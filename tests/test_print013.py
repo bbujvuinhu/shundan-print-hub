@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from unittest.mock import Mock
 import pytest
-from tests.test_live091 import win,deliver,idle,create,confirmation,output,parse_file
+from tests.test_live091 import win,deliver,idle,create,confirmation,output,parse_file,pick_current
 from src.print_settings import PrinterPrintSettings
 from src import adaptive,isolated_guard
 from src.page_evidence import inspect
@@ -27,6 +27,7 @@ def test_frozen_after_restart(win,monkeypatch,tmp_path):
     deliver(w,5)
     idle(w)
     h=w.home
+    pick_current(h)
     w.print_settings_store.set("隔离输出",PrinterPrintSettings(copies=2,paper_preset="76x130"))
     confirmation(monkeypatch)
     send=Mock(return_value=dict(ok=True,job_id=88))
@@ -43,7 +44,8 @@ def test_frozen_after_restart(win,monkeypatch,tmp_path):
     report=manifest.load(w.history_db,run)
     print("PRINT",json.dumps(report,ensure_ascii=False))
     assert report["units"]==2 and report["copies"]==2 and report["sheets"]==2
-    rec=deepcopy(w.records[0])
+    assert not w.records and w.book.isVisible()
+    rec=w.history_db.get_batch_records(run)[0]
     base=w.base_dir
     w.force_quit()
     x=create(base)
@@ -101,6 +103,7 @@ def test_conservative_recovery(win,monkeypatch,status):
 def test_interrupted_after_handoff(win,monkeypatch):
     deliver(win,5)
     idle(win)
+    pick_current(win.home)
     confirmation(monkeypatch)
     monkeypatch.setattr(output,"print_xps_bytes",Mock(return_value=dict(ok=True,job_id=88)))
     monkeypatch.setattr(output,"verify_spool_jobs_completion",lambda *a,**k:dict(ok=True,state="verified"))
@@ -143,6 +146,7 @@ def test_combined_delivery(win,monkeypatch,tmp_path):
         deliver(w,2,[("0003076",no)])
     test_check0122.settle(w)
     h=w.home
+    pick_current(h)
     assert len(h.selected())==3,[(x.tracking,x.issue,x.batch) for x in h.lines]
     h.move(0,2)
     idle(w)
@@ -274,6 +278,7 @@ def test_no_unapproved_handoff(win,monkeypatch,case):
     deliver(win,5)
     idle(win)
     h=win.home
+    pick_current(h)
     send=Mock(return_value=dict(ok=True,job_id=12))
     monkeypatch.setattr(output,"print_xps_bytes",send)
     if case=="disk":
@@ -296,6 +301,7 @@ def test_two_unknowns_are_independent(win,monkeypatch):
     deliver(win,5)
     deliver(win,5,[("3078","4078")])
     idle(win)
+    pick_current(win.home)
     assert len(win.home.selected())==2
     confirmation(monkeypatch)
     send=Mock(return_value=dict(ok=True,job_id=24))
@@ -326,6 +332,7 @@ def test_keyboard_and_long_values(win,monkeypatch):
     deliver(win,7)
     idle(win)
     h=win.home
+    pick_current(h)
     q=h.queue
     q.focus(0,True)
     original=[p.pid for p in h.selected()]

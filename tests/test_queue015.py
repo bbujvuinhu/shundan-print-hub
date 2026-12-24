@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication,QDialog,QMessageBox
 from src import runtime,isolated_guard,manifest,batch_printer,desk_queue
 from src.ui.accept091 import wait,until
 from src.ui.main_window import MainWindow
-from src.ui.theme import apply_app_theme
+from src.ui.theme import apply_app_theme, build_stylesheet
 from src.ui.table_model import COL_TRACKING,COL_SELECT
 from src.models import make_page_id
 from src.history_db import check_record_duplicate_detail
@@ -67,7 +67,9 @@ def ui(path):
 @pytest.fixture
 def desk(tmp_path,monkeypatch):
     a=QApplication.instance() or QApplication([])
-    apply_app_theme(a)
+    # Reapplying identical QSS restyles every retained top-level window in this process.
+    if a.styleSheet() != build_stylesheet():
+        apply_app_theme(a)
     w=ui(tmp_path/"local")
     assert w.page_stack.currentIndex()==0 and not w.on_home() and w.side.isHidden()
     click(w.demo)
@@ -105,6 +107,16 @@ def test_direct_four(desk):
     rows=w.proxy_model.visible_records()
     assert [r.duplicate_count for r in rows]==[3,2,2,2]
     assert w.side.isHidden() and w.btn_direct.text()=="直接打印（4 张）"
+    click(w.btn_direct)
+    settle(w)
+    assert len(w.side.print_flow.issues) == 4 and not w.sent
+    assert not w.side.proceed.isEnabled()
+    w.side.dismiss()
+    click(w.btn_remove)
+    click(w._status_pills["all"])
+    for i in range(4):
+        select(w, i)
+    rows = w.records[:4]
     w.btn_direct.click()
     w.btn_direct.click()
     settle(w)
@@ -126,8 +138,8 @@ def test_direct_four(desk):
     db=w.history_db
     with db.batch_transaction() as c:
         kinds=[r[0] for r in c.execute("select kind from print_evidence order by rowid")]
-        assert kinds==["duplicate"]*4 and not c.execute("select * from dispatch_event").fetchall()
-    assert not manifest.recent(db) and len(w.records)==9
+        assert kinds==["first"]*4 and not c.execute("select * from dispatch_event").fetchall()
+    assert len(manifest.recent(db)) == 1 and len(w.records) == 1 and db.count_completed_tasks()==4
     save("direct",dict(clicks=3,dialogs=w.errors,kinds=kinds,ids=[r.page_id for r in rows],
          original=expected,output=actual,physical=0,sha=digest(payload)))
 
@@ -183,8 +195,10 @@ def test_mixed_print(desk):
     click(w.btn_direct)
     settle(w)
     print(w.lbl_status_left.text(),w.side.print_flow.issues)
-    assert len(w.sent)==1 and not w.records[4].items
-    first=w.records[4].last_batch_id
+    assert len(w.sent)==1 and not w.book.rows[0]["goods"] and len(w.records)==4
+    first=w.book.run
+    click(w.book.back)
+    w._on_restore_completed_tasks_requested([db.list_completed_tasks()[0]["id"]])
     assert manifest.load(db,first)["units"]==0
     select(w,4)
     select(w,1)
@@ -200,7 +214,8 @@ def test_mixed_print(desk):
         recs=list(c.execute("SELECT attempt,kind,parent FROM print_evidence ORDER BY rowid"))
         assert [r[1] for r in recs]==["first","first","reprint"] and recs[2][2]==recs[0][0]
         assert not c.execute("select * from dispatch_event").fetchall()
-    run=w.records[1].last_batch_id
+    run=w.book.run
+    click(w.book.back)
     hist=manifest.load(db,run)
     assert hist["units"]==1 and len(hist["excluded"])==1
     click(w.btn_goods)
@@ -229,8 +244,8 @@ def test_exceptions(desk):
     assert len(reasons)==4 and not w.sent
     click(w.side.proceed)
     settle(w)
-    assert len(w.sent)==1 and len(w.records)==5
-    assert all(r.selected for r in w.records[:4])
+    assert len(w.sent)==1 and len(w.records)==4 and w.history_db.count_completed_tasks()==1
+    assert not any(r.selected for r in w.records)
     save("unsafe",dict(reasons=reasons,printed=1,dialogs=w.errors))
 
 
@@ -333,16 +348,57 @@ def test_ai_during_print(desk,monkeypatch):
         click(w.btn_direct)
         settle(w)
         assert len(w.sent)==1
-        run=w.records[4].last_batch_id
+        run=w.book.run
         assert manifest.load(w.history_db,run)["units"]==0
     finally:
         release.set()
     until(lambda:not s.ai.job)
-    assert not w.records[4].items and manifest.load(w.history_db,run)["units"]==0
+    assert not w.history_db.get_batch_records(run)[0].items and manifest.load(w.history_db,run)["units"]==0
     save("late-ai",dict(blocked=True,units=0,sent=1,mode="模拟响应晚于交接"))
 
 
-def test_missing_code_and_hidden(desk):
+@pytest.mark.parametrize("undo",[False,True])
+def test_first_receipt_preserves_new_click_only(desk,monkeypatch,undo):
+    w=desk
+    entered,release=threading.Event(),threading.Event()
+    callbacks=[]
+    def receipt(*args,**kw):
+        entered.set()
+        assert release.wait(20)
+        return dict(ok=True,state="verified")
+    w.async_jobs.print_finished.connect(lambda job,res:callbacks.append((job,res)))
+    monkeypatch.setattr(batch_printer,"verify_spool_jobs_completion",receipt)
+    a,b,c,d=(w.records[i].page_id for i in (4,0,1,2))
+    def checked():return {r.page_id for r in w.records if r.selected}
+    for i in (4,0,1):select(w,i)
+    click(w._status_pills["goods"])
+    assert checked()=={a,b,c} and w.btn_direct.text()=="直接打印（1 张）"
+    try:
+        click(w.btn_direct)
+        until(entered.is_set,15)
+        click(w._status_pills["all"])
+        select(w,2)
+        assert checked()=={a,b,c,d} and not w.btn_direct.isEnabled()
+        if undo:select(w,2)
+        assert len(w.sent)==1 and not callbacks
+    finally:
+        release.set()
+    settle(w)
+    assert len(callbacks)==1 and w.book.isVisible() and len(w.book.rows)==1
+    click(w.book.back)
+    expected=set() if undo else {d}
+    assert checked()==expected
+    assert {b,c,d}<={r.page_id for r in w.records}
+    w.async_jobs.print_finished.emit(*callbacks[0])
+    assert checked()==expected and len(w.sent)==1
+    assert w.btn_direct.isEnabled()==bool(expected)
+    assert w.btn_direct.text()==("直接打印" if undo else "直接打印（1 张）")
+
+
+@pytest.mark.parametrize("route",["direct","preflight","cancel","preview-cancel","confirmed","not_printed"])
+def test_missing_code_and_hidden(desk,monkeypatch,route):
+    from src import book
+    from src.ui.dialogs import BatchPrintConfirmDialog
     w=desk
     r=w.records[4]
     r.tracking_no=r.address=""
@@ -354,11 +410,61 @@ def test_missing_code_and_hidden(desk):
     select(w,4)
     click(w._status_pills["goods"])
     assert w.btn_direct.text()=="直接打印（1 张）"
-    click(w.btn_direct)
+    initial={w.records[index].page_id for index in (0,4)}
+    def checked():return {row.page_id for row in w.records if row.selected}
+    assert checked()==initial and w.proxy_model.selection()[1]==1
+    if route in ("confirmed","not_printed"):
+        monkeypatch.setattr(batch_printer,"verify_spool_jobs_completion",lambda *a,**k:dict(ok=False,state="timeout"))
+    if route in ("preflight","preview-cancel"):
+        def choose(d):
+            assert [x.page_id for x in d._locked_records]==[r.page_id]
+            assert d.chk_skip_review.isChecked() and not d.get_confirmed_records()
+            if route=="preview-cancel":return d.DialogCode.Rejected
+            d.chk_skip_review.click()
+            d.chk_authorize_risk.click()
+            assert [x.page_id for x in d.get_confirmed_records()]==[r.page_id]
+            return d.DialogCode.Accepted
+        monkeypatch.setattr(BatchPrintConfirmDialog,"exec",choose)
+        w._preflight_physical_printer=lambda p:p=="QR-368BT"
+        click(w.btn_print)
+    else:
+        click(w.btn_direct)
+        settle(w)
+        assert checked()==initial and not w.sent and "无号" in w.side.proceed.text()
+        click(w.side.collapse if route=="cancel" else w.side.proceed)
     settle(w)
-    assert len(w.sent)==1 and w.records[0].selected and w.records[4].batch_state=="submitted"
-    assert manifest.load(w.history_db,w.records[4].last_batch_id)["units"]==0
-    save("missing",dict(no_number=True,unreadable=True,hidden=1,selected=1,actual=1))
+    if route in ("cancel","preview-cancel"):
+        assert not w.sent and not w.history_db.list_print_batches() and checked()==initial
+        assert w.btn_direct.text()=="直接打印（1 张）" and w.btn_direct.isEnabled()
+        return
+    assert len(w.sent)==1 and len(w.records)==9 and not w.book.isVisible()
+    assert not w.history_db.count_completed_tasks()
+    assert w.btn_direct.text()=="直接打印" and not w.btn_direct.isEnabled() and not w.btn_print.isEnabled()
+    bid=r.last_batch_id
+    assert [a["page_id"] for a in w.history_db.get_print_batch(bid)["attempts"]]==[r.page_id]
+    other=w.records[1].page_id
+    if route in ("confirmed","not_printed"):
+        assert r.batch_state=="unknown" and checked()==initial-{r.page_id}
+        w.table_model.set_record_selected(other,True)
+        w.history_db.reconcile_batch(bid,route)
+        w._on_unknown_batch_reconciled(bid,route)
+        assert len(w.sent)==1 and not w.history_db.unresolved()
+        if route=="not_printed":
+            assert checked()==(initial-{r.page_id})|{other}
+            assert r.batch_state=="pending"
+            return
+        assert r.batch_state=="confirmed" and checked()=={other}
+    else:
+        assert r.batch_state=="submitted" and not checked()
+        w.table_model.set_record_selected(other,True)
+    assert manifest.load(w.history_db,bid)["units"]==0
+    assert book.counts(book.snapshot(w.history_db))["printed"]==0
+    assert w.history_db.get_page(r.page_id)["is_active"]
+    w._on_async_print_finished("duplicate",dict(batch_id=bid,ok=True,verification={"ok":True}))
+    assert not w.finish_book(bid)
+    if route=="confirmed":w._on_unknown_batch_reconciled(bid,route)
+    assert checked()=={other} and len(w.sent)==1 and not w.history_db.count_completed_tasks()
+    save("missing-"+route,dict(no_number=True,hidden_before=1,held=True,actual=1))
 
 
 def test_confirm_change(desk):
@@ -371,6 +477,8 @@ def test_confirm_change(desk):
     click(w.btn_direct)
     settle(w)
     wait(680)
+    click(w.book.back)
+    w._on_restore_completed_tasks_requested([w.history_db.list_completed_tasks()[0]["id"]])
     select(w,0)
     select(w,1)
     click(w.btn_direct)
@@ -392,7 +500,8 @@ def test_history_correction(desk):
     select(w,4)
     click(w.btn_direct)
     settle(w)
-    run=w.records[4].last_batch_id
+    run=w.book.run
+    click(w.book.back)
     db=w.history_db
     doc=manifest.load(db,run)
     before=deepcopy(doc)
@@ -413,7 +522,7 @@ def test_history_correction(desk):
     assert book["印后更正"]["D2"].value==2
     assert manifest.load(db,run)==before and before["units"]==0
     with pytest.raises(ValueError):
-        desk_queue.annotate(db,doc,w.records[4],("茶杯","白","3"),None)
+        desk_queue.annotate(db,doc,db.get_batch_records(run)[0],("茶杯","白","3"),None)
     save("note",dict(units=before["units"],appendix=2,originalUnchanged=True))
 
 
@@ -504,6 +613,9 @@ def test_blank_originals(desk):
     header(w)
     assert w.btn_direct.text()=="直接打印（2 张）"
     click(w.btn_direct)
+    settle(w)
+    assert not w.sent and "无号" in w.side.proceed.text()
+    click(w.side.proceed)
     settle(w)
     assert len(w.sent)==1,w.lbl_status_left.text()
     with db.batch_transaction() as c:

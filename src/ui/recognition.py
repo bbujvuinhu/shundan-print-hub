@@ -5,7 +5,7 @@ import threading
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QMessageBox, QPushButton, QSpinBox, QVBoxLayout)
+                               QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QScrollArea, QWidget)
 
 from .. import runtime,reading_cloud
 from ..goods_review import (Consent, commit, eligible, prepare, resolve, test_png, match_line, validate)
@@ -23,7 +23,7 @@ class RecognitionDialog(QDialog):
         self.item=self.product=None
         from .. import __version__
         self.setWindowTitle(f"识别设置  ·  顺单 v{__version__}")
-        self.resize(814,605)
+        self.resize(min(950,host.width()-36),min(690,max(390,host.height()-48)))
         self.setStyleSheet("""
             QDialog {background:#f6f8fc;color:#162f47}
             QLabel {background:transparent;color:#253b53}
@@ -38,7 +38,15 @@ class RecognitionDialog(QDialog):
             QPushButton#go {background:#175db3;color:white;border-color:#175db3}
             QPushButton:disabled {background:#e9eef5;color:#7f8fa2;border-color:#d8e1ec}
         """)
-        root=QVBoxLayout(self)
+        outer=QVBoxLayout(self)
+        outer.setContentsMargins(5,5,5,8)
+        scroll=QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        pane=QWidget()
+        scroll.setWidget(pane)
+        outer.addWidget(scroll,1)
+        root=QVBoxLayout(pane)
         root.setContentsMargins(22,16,22,16)
         root.setSpacing(6)
 
@@ -99,7 +107,11 @@ class RecognitionDialog(QDialog):
         self.pick=button(local,"检测并优选 OCR",self.pick_ocr)
         self.details=button(local,"检测详情",self.ocr_detail)
         self.restore=button(local,"恢复随包",lambda:self.pick_ocr(restore=True))
-        label(local,"仅首次从 PyPI 下载约 12 MB · 仅用合成图 · 本次会话有效","hint")
+        self.speed=button(local,"离线测速",self.benchmark,True)
+        self.results=button(local,"测速结果",self.show_speed)
+        self.export_diag=button(local,"导出诊断",self.export_report)
+        self.speed.setToolTip("均衡与高效各跑三轮，只用内置合成图，新单优先。不会自动修改设置。")
+        self.pick.setToolTip("比较随包两种检测模型，仅本次会话生效。")
         local.addStretch()
         config=row()
         self.pages=limit(config,"每日 OCR 页",5000,policy.pages)
@@ -140,7 +152,8 @@ class RecognitionDialog(QDialog):
         self.message.setMinimumHeight(40)
         self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.message.setWordWrap(True)
-        bottom=row()
+        bottom=QHBoxLayout()
+        outer.addLayout(bottom)
         self.submit=button(bottom,"仅识别此图",self.send,True)
         self.accept_item=button(bottom,"核对无误，写入此页",self.accept_candidate)
         bottom.addStretch()
@@ -164,7 +177,10 @@ class RecognitionDialog(QDialog):
             self.preview()
 
     def tick(self):
-        self.depth.setText(f"本地队列  {self.host.async_jobs.recognition_depth()} 页")
+        from ..ocr_engine import get_default_ocr_manager
+        errors=get_default_ocr_manager().pack_failures
+        self.depth.setText(f"本地队列  {self.host.async_jobs.recognition_depth()} 页" +
+                           (" · 引擎失败，请本机自测" if errors else ""))
 
     def controls(self,*_):
         self.stop_btn.setEnabled(not self.writing)
@@ -181,6 +197,7 @@ class RecognitionDialog(QDialog):
         self.probe_ocr.setEnabled(not self.busy)
         self.local_test.setEnabled(not self.busy)
         self.right_probe.setEnabled(not self.busy)
+        self.speed.setEnabled(not self.busy)
         self.pick.setEnabled(not self.busy)
         self.restore.setEnabled(not self.busy)
         if not runtime.formal():
@@ -276,6 +293,7 @@ class RecognitionDialog(QDialog):
         self.api.auto_generation=None
         self.auto.setChecked(False)
         self.reading.setChecked(False)
+        self.host.book.set_pause(True)
         self.host.async_jobs.cancel_recognition()
         self.reset_candidate()
         self.message.setText("正在停止。已发送的请求可能计费，未完成的本地页可重试。")
@@ -323,12 +341,41 @@ class RecognitionDialog(QDialog):
         timer.start(40)
         threading.Thread(target=worker,daemon=True).start()
 
+    def benchmark(self):
+        from ..ocr_benchmark import compare
+        jobs=self.host.async_jobs
+        self.run(lambda cancel:compare(cancel,lambda:jobs.recognition_depth() or jobs.scanner.buffered),
+                 self.message.setText,"正在离线测量两种模式。只读合成图，接到新单会停止测速。")
+
+    def show_speed(self):
+        from ..ocr_benchmark import detail
+        box=QMessageBox(self)
+        box.setWindowTitle("离线测速 · 本机结果")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(detail())
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.exec()
+
+    def export_report(self):
+        import json
+        from pathlib import Path
+        from PySide6.QtWidgets import QFileDialog
+        from ..ocr_benchmark import diagnostic
+        filename,_=QFileDialog.getSaveFileName(self,"仅导出统计和合成测速结果",
+                str(self.host.dirs["exports"]/"顺单识别诊断.json"),"JSON (*.json)")
+        if filename:
+            try:
+                Path(filename).write_text(json.dumps(diagnostic(self.host),ensure_ascii=False,indent=2),"utf8")
+                self.message.setText("已导出本机测速和收件统计，不包含单号、原件、路径或密钥。")
+            except OSError:
+                self.message.setText("无法写入诊断文件，请选择其他目录。")
+
     def pick_ocr(self,checked=False,*,restore=False):
         from ..ocr_choice import choose
         self.reset_candidate()
         depth=self.host.async_jobs.recognition_depth
         self.run(lambda cancel: choose(cancel,depth,restore=restore),self.message.setText,
-                 "正在恢复随包 OCR…" if restore else "正在检测本机并比较 10 张合成图，首次会下载模型。接单与打印可继续。")
+                 "正在恢复随包 OCR…" if restore else "正在比较两种本机模型，仅使用 10 张合成图。接单与打印可继续。")
 
     def ocr_detail(self):
         from ..ocr_choice import detail

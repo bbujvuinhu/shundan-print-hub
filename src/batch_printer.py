@@ -337,13 +337,18 @@ def _submit(history_db, batch_info, records, original, segments, cfg, printer_na
 
     # 渲染与打印核验（仅在后台线程执行，绝不阻塞 UI）
     verification_dict: dict | None = None
-    if all_ok:
+    # A later failure does not tell us whether earlier jobs left the queue.
+    # Query only jobs whose submission succeeded. Do not accept missing IDs.
+    accepted = [s for s in seg_results if s["ok"]]
+    received = {str(s.get("job_id")) for s in accepted}
+    accepted_ids = [jid for jid in spool_job_ids if str(jid) in received]
+    if any_ok:
         if verify_spooler:
             verifier = verify_fn or verify_spool_jobs_completion
             try:
                 vres = verifier(
                     printer_name,
-                    spool_job_ids,
+                    accepted_ids,
                     timeout_sec=verify_timeout_sec,
                 )
             except Exception as exc:
@@ -378,8 +383,21 @@ def _submit(history_db, batch_info, records, original, segments, cfg, printer_na
         v_ok = bool(verification_dict.get("ok"))
         v_state = str(verification_dict.get("state") or ("verified" if v_ok else "verify_failed"))
         v_detail = str(verification_dict.get("detail") or "")
-        if all_ok and not v_ok:
+        if verify_spooler and v_ok and (v_state != "verified" or len(accepted_ids) != len(accepted)):
+            if len(accepted_ids) != len(accepted):
+                v_state = "missing_or_reused_job_id"
+            v_state = "unresolved_" + v_state
+            v_detail = "仅提交或仍在队列，须逐页核实。" + v_detail
+            v_ok = False
+            verification_dict.update(ok=False, state=v_state, detail=v_detail)
+        if not all_ok and v_ok:
+            # Retain the existing partial-result contract only after checking the accepted jobs.
+            v_detail = "前段已提交，须核对出纸。" + summary_err
+            verification_dict.update(ok=False, state="render_failed", detail=v_detail)
+        if any_ok and not v_ok:
             for rec, item in zip(records,attempt_updates):
+                if item["status"] != "submitted":
+                    continue
                 rec.selected=False
                 rec.batch_state=item["status"]=BATCH_STATE_UNKNOWN
                 rec.print_status="出纸结果未知，待人工核对"
@@ -387,7 +405,7 @@ def _submit(history_db, batch_info, records, original, segments, cfg, printer_na
                                              error_message=v_detail)
         history_db.update_batch_verification(
             batch_id,
-            verify_status="verified" if v_ok else v_state,
+            verify_status=("verified" if all_ok else "render_failed") if v_ok else v_state,
             verify_detail=v_detail,
             spool_job_ids=spool_job_ids,
             log_event=bool(verify_spooler or (not v_ok)),
@@ -411,7 +429,7 @@ def _submit(history_db, batch_info, records, original, segments, cfg, printer_na
         "printer_name": printer_name,
         "page_count": len(records),
         "page_ids": locked_page_ids,
-        "status": "已打印" if all_ok else ("部分失败" if any_ok else "失败"),
+        "status": "已提交" if all_ok else ("部分失败" if any_ok else "失败"),
         "job_id": seg_results[0].get("job_id") if len(seg_results) == 1 else [s.get("job_id") for s in seg_results],
         "spool_job_ids": spool_job_ids,
         "verification": verification_dict,

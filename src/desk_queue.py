@@ -7,6 +7,8 @@ from . import live_queue, manifest, print_plan, runtime
 
 def install(db):
     with db.batch_transaction() as c:
+        from .book_scan import install as install_scan
+        install_scan(c)
         c.execute("""CREATE TABLE IF NOT EXISTS book_event(
             id INTEGER PRIMARY KEY, trial INTEGER NOT NULL, parcel TEXT NOT NULL, kind TEXT NOT NULL, at TEXT NOT NULL)""")
         c.execute("CREATE INDEX IF NOT EXISTS book_ix ON book_event(trial,parcel,id)")
@@ -60,15 +62,21 @@ def discard(db, records, selected, keep=False):
             row=c.execute("""SELECT * FROM pages p WHERE page_id=? AND is_active=1
                 AND batch_state IN ('pending','failed','submitted','confirmed')
                 AND NOT EXISTS(SELECT 1 FROM dispatch_lock WHERE page_id=p.page_id)
-                AND NOT EXISTS(SELECT 1 FROM print_attempts a JOIN print_batches b ON b.batch_id=a.batch_id
-                    WHERE a.page_id=p.page_id AND (a.status IN ('submitting','unknown') OR
-                    (a.status='submitted' AND coalesce(b.verify_status,'') NOT IN ('verified','verified_by_submit'))))""",(pid,)).fetchone()
-            if not row or print_plan.identity(db._row_to_waybill_record(row))[:13]!=print_plan.identity(r)[:13]:
+                """,(pid,)).fetchone()
+            if (not row or print_plan.unresolved_page(c,pid)
+                    or (not r.tracking_no and r.batch_state in ("submitted","confirmed"))
+                    or row["batch_state"]!=r.batch_state
+                    or row["last_attempt_id"]!=r.last_attempt_id
+                    or print_plan.identity(db._row_to_waybill_record(row))[:13]!=print_plan.identity(r)[:13]):
                 continue
             c.execute("UPDATE pages SET is_active=0,selected=0 WHERE page_id=?",(pid,))
             c.execute("""INSERT OR REPLACE INTO queue_removed SELECT page_id,?,field_version,?
                          FROM pages WHERE page_id=?""",(op,positions[pid],pid))
             gone.add(pid)
+        if gone:
+            remaining={x[0] for x in c.execute("SELECT file_hash FROM pages WHERE is_active=1")}
+            hashes={r.file_sha256 for r in selected if r.page_id in gone}
+            db.mark_unprinted_source_files_cleared(list(hashes-remaining))
     return gone
 
 
@@ -91,6 +99,7 @@ def undo(db,records):
         c.execute("DELETE FROM queue_removed WHERE op=?",(last[0],))
         db.update_page_sort_orders(order)
         current={r.page_id:r for r in db.load_active_pages() if r.page_id in restored}
+    for rec in current.values():rec.selected=False
     current.update({r.page_id:r for r in records})
     from .incoming import read_raw
     for pid,payload,header in read_raw([current[i] for i in restored if current[i].source_format=="RAW"]):
@@ -172,6 +181,10 @@ def annotate(db,doc,rec,fields,expected):
     if compute_file_sha256(runtime.local(Path(rec.source_path)))!=page["file"]:
         raise ValueError("原件版本已变")
     with db.batch_transaction() as c:
+        from .book import snapshot
+        if rec.manual_verified or any(r["pid"]==rec.page_id and
+                (r["sent"] or r.get("addendum")) for r in snapshot(db)):
+            raise ValueError("原单已有保护或印后明细，请到发货簿核实")
         if manifest.load(db,doc["run"])!=doc or live_notes(db,doc).get(rec.page_id)!=expected:
             raise ValueError("批次或更正已变，请重新打开")
         if doc["trial"]:

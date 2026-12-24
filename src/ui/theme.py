@@ -63,8 +63,8 @@ class StatusPillStyle:
 
 
 STATUS_STYLES: dict[str, StatusPillStyle] = {
-    "confirmed": StatusPillStyle("confirmed", "已打印", COLORS["emerald"], "#ECFDF5", "#A7F3D0"),
-    "submitted": StatusPillStyle("submitted", "已打印", COLORS["primary"], "#EFF6FF", "#BFDBFE"),
+    "confirmed": StatusPillStyle("confirmed", "已确认", COLORS["emerald"], "#ECFDF5", "#A7F3D0"),
+    "submitted": StatusPillStyle("submitted", "已提交", COLORS["primary"], "#EFF6FF", "#BFDBFE"),
     "printed": StatusPillStyle("printed", "已打印", COLORS["primary"], "#EFF6FF", "#BFDBFE"),
     "verified": StatusPillStyle("verified", "核验完成", COLORS["emerald"], "#ECFDF5", "#A7F3D0"),
     "archived": StatusPillStyle("archived", "已归档", COLORS["emerald"], "#ECFDF5", "#A7F3D0"),

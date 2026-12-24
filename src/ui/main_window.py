@@ -289,6 +289,8 @@ class MainWindow(QMainWindow):
         self.external_rules: list[ExternalSortRule] = []
         self.rule_load_errors: list[str] = []
         self._active_session_hashes: set[str] = set()
+        self._pending_print_scopes={}
+        self._consumed_prints={}
         self._received_job_count: int = 0
         self._last_scan_code: str = ""
         self._last_scan_cursor: int = -1
@@ -302,6 +304,7 @@ class MainWindow(QMainWindow):
 
         # 全异步任务调度器
         self.async_jobs = AsyncJobManager(self)
+        self.async_jobs.scanner.fast = self._prefs["fast_ocr"]
         self._connect_async_signals()
 
         # 窗口基础设置与图标
@@ -361,7 +364,14 @@ class MainWindow(QMainWindow):
         self._detail_job=""
         self._detail_pending=set()
         self.async_jobs.job_finished.connect(self._detail_done)
+        if runtime.formal():
+            self.proxy_model.set_status_filter("work")
+            self._sync_status_pills_ui("work")
         self._startup_recover_and_restore()
+        if runtime.formal():
+            from ..book import outstanding
+            for run in outstanding(self.history_db):
+                QTimer.singleShot(0,self,lambda bid=run:self.finish_book(bid))
         from ..desk_queue import trial_states
         trial_states(self.history_db,self.records)
         self._update_counters_and_badges()
@@ -369,6 +379,8 @@ class MainWindow(QMainWindow):
         # 后台本地 TCP 拦截接收器（主通道）+ 历史孤儿 .SPL 兜底收割线程
         from .intake import Intake
         self.intake = Intake(self)
+        from .receiving import attach
+        attach(self, primary=True)
         self._harvester_bridge = _HarvesterBridge(self)
         self._harvester_bridge.job_arrived.connect(self._on_harvested_job)
         self._harvester_bridge.retention_alert.connect(self._on_harvester_retention_alert)
@@ -477,12 +489,13 @@ class MainWindow(QMainWindow):
             "auto_cleanup_enabled": False,
             "auto_cleanup_days": 14,
             "reduce_motion": False,
+            "fast_ocr": False,
         }
         if self.prefs_path.is_file():
             try:
                 raw = json.loads(self.prefs_path.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
-                    for k in ("minimize_to_tray", "privacy_redacted", "duplicate_beep", "allow_python_plugins", "auto_cleanup_enabled", "reduce_motion"):
+                    for k in ("minimize_to_tray", "privacy_redacted", "duplicate_beep", "allow_python_plugins", "auto_cleanup_enabled", "reduce_motion", "fast_ocr"):
                         if k in raw:
                             defaults[k] = bool(raw[k])
                     share = raw.get("verification_share")
@@ -613,6 +626,7 @@ class MainWindow(QMainWindow):
         sb = QStatusBar()
         self.setStatusBar(sb)
         self.lbl_status_left = QLabel("就绪 · 本地原件只读保护已启用")
+        self.lbl_status_left.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         self.lbl_status_right = QLabel("显示 0 单")
         self.lbl_status_right.setProperty("role", "muted")
         sb.addWidget(self.lbl_status_left, 1)
@@ -654,14 +668,13 @@ class MainWindow(QMainWindow):
         brand_text.addWidget(edition)
         brand.addLayout(brand_text, 1)
         lay.addLayout(brand)
-        home = QPushButton("‹   实时队列")
+        home = self.receive_detail = QPushButton("接收详情")
+        home.setToolTip("打开实时队列，查看收件、独立勾选和印后清单")
         home.setProperty("nav", "true")
         home.clicked.connect(self.start_workbench)
-        lay.addWidget(home)
-
         nav_defs = (
             (0, "排单工作台", "Alt+1"),
-            (2, "发货簿 · 打印", "Alt+2"),
+            (2, "发货簿", "Alt+2"),
             (4, "AI 文档助手", "Alt+3"),
             (5, "热敏画板", "Alt+4"),
             (1, "排序与规则", "Alt+5"),
@@ -670,13 +683,13 @@ class MainWindow(QMainWindow):
         buttons: dict[int, QPushButton] = {}
         self._navigation_group = QButtonGroup(self)
         for idx, text, keys in nav_defs:
-            heading = {0: "仓储作业", 1: "管理"}.get(idx)
-            if heading:
-                if idx == 1:
-                    lay.addSpacing(13)
-                group_label = QLabel(heading)
-                group_label.setProperty("role", "nav-section")
-                lay.addWidget(group_label)
+            if idx == 4:
+                lay.addWidget(home)
+                self.tools_toggle = QPushButton("工具与设置  +")
+                self.tools_toggle.setProperty("nav", "true")
+                self.tools_toggle.setCheckable(True)
+                self.tools_toggle.toggled.connect(self._tools_visible)
+                lay.addWidget(self.tools_toggle)
             btn = QPushButton(text)
             btn.setProperty("nav", "true")
             btn.setProperty("active", "false")
@@ -722,9 +735,21 @@ class MainWindow(QMainWindow):
         self.btn_upgrade = QPushButton("目录保护" if runtime.formal() else "备份与切换")
         self.btn_upgrade.setStyleSheet("background:#234364;color:white;border:1px solid #436586;padding:6px;")
         self.btn_upgrade.clicked.connect(self.open_upgrade)
+        self.scan_toggle = QPushButton()
+        self.scan_toggle.setStyleSheet("background:#234364;color:white;padding:5px 2px;")
+        self.scan_toggle.clicked.connect(lambda:self.book.toggle_scan())
+        self.scan_toggle.hide()
+        lay.addWidget(self.scan_toggle)
         lay.addWidget(self.btn_upgrade)
         lay.addWidget(self.heartbeat_card)
+        self._tools_visible(False)
         return sidebar
+
+    def _tools_visible(self, opened):
+        self.tools_toggle.setText("收起工具" if opened else "工具与设置  +")
+        for i in (4,5,1,3):
+            self._nav_buttons[i].setVisible(opened)
+        self.btn_upgrade.setVisible(opened or not runtime.formal())
 
     def open_upgrade(self):
         if runtime.formal():
@@ -776,12 +801,27 @@ class MainWindow(QMainWindow):
         selected=self.table_view.current_page_id()
         self.open_dispatch(task="当前包" if selected else "这批还有什么问题",page_id=selected)
 
+    def set_fast(self, checked):
+        self.async_jobs.scanner.fast = checked
+        self._prefs["fast_ocr"] = checked
+        self._save_ui_prefs()
+        for view in (self, getattr(self,"home",None)):
+            box = getattr(view,"fast",None)
+            if box and box.isChecked()!=checked:
+                box.blockSignals(True)
+                box.setChecked(checked)
+                box.blockSignals(False)
+
     def start_workbench(self):
+        self.flush_pending_search()
         self.side.print_flow.invalidate()
         from .live import LiveDesk
+        entering=not self.on_home()
         if not hasattr(self, "home"):
             self.home = LiveDesk(self)
             self.centralWidget().layout().addWidget(self.home, 1)
+        if entering:self.home.inherit_scope()
+        self.book.scan_controls()
         self.sidebar.hide()
         self.page_stack.hide()
         self.statusBar().hide()
@@ -796,8 +836,6 @@ class MainWindow(QMainWindow):
         if self.dispatch_window is None:
             self.dispatch_window=DispatchWindow(self)
         w=self.dispatch_window
-        w.resize(max(930,min(1430,self.screen().availableGeometry().width()-32)),
-                 max(536,min(885,self.screen().availableGeometry().height()-58)))
         self.hide()
         w.show()
         w.activateWindow()
@@ -935,7 +973,15 @@ class MainWindow(QMainWindow):
         intro = QLabel("点运单号看原件，商品待补也能打印。" if runtime.formal() else
                        "右键 AI 读写，试用不出纸。")
         intro.setProperty("role", "secondary")
-        heading.addWidget(intro)
+        if runtime.formal():
+            from PySide6.QtWidgets import QCheckBox
+            self.fast = QCheckBox("高效模式")
+            self.fast.setChecked(self.async_jobs.scanner.fast)
+            self.fast.setToolTip("不勾选为均衡。收单、打印优先。更多 → 识别设置可离线测速。")
+            self.fast.toggled.connect(self.set_fast)
+            heading.addWidget(self.fast)
+        else:
+            heading.addWidget(intro)
         head.addLayout(heading, 1)
         self.btn_recognition = QPushButton("识别设置")
         self.btn_recognition.setMinimumHeight(34)
@@ -944,20 +990,22 @@ class MainWindow(QMainWindow):
         from .queue_side import action
         self.demo=action(head,"试用 9 张",self.seed_demo)
         from . import priority
-        self.priority_button=action(head,"单号排序", lambda:priority.show_menu(self))
-        self.priority_button.setToolTip("导出全部排单明细、保存模板、按行导入与撤销")
-        self.btn_proof=QPushButton("顺单助手")
+        self.priority_button=action(head,"单号表排序", lambda:priority.show_menu(self))
+        self.priority_button.setToolTip("按表格中的单号行序排列整台面单，可下载模板、导出和撤销")
+        self.priority_button.setFixedHeight(34)
+        self.btn_proof=QPushButton("排单助手")
         self.btn_proof.setMinimumHeight(34)
-        self.btn_proof.setShortcut(QKeySequence("Ctrl+K"))
+        QShortcut(QKeySequence("Ctrl+K"), page, activated=self.open_sort_chat)
         self.btn_proof.setToolTip("Ctrl+K　按图表排单、交流与本机学习")
         self.btn_proof.clicked.connect(self.open_sort_chat)
         head.addWidget(self.btn_proof)
-        self.btn_dispatch = QPushButton("发货工作台")
+        self.btn_dispatch = QPushButton("装箱分单")
         self.btn_dispatch.setMinimumHeight(34)
         self.btn_dispatch.clicked.connect(self.open_dispatch)
         head.addWidget(self.btn_dispatch)
-        self.btn_import = QPushButton("导入文件")
-        self.btn_import.setProperty("variant","primary")
+        self.btn_import = QPushButton("导入面单 / 装箱表")
+        self.btn_import.setToolTip("表格用于装箱分单。按单号表排顺序，请点单号表排序。")
+        self.priority_button.setProperty("variant","primary")
         self.btn_import.setMinimumHeight(34)
         self.btn_import.clicked.connect(self._on_import_files_clicked)
         head.addWidget(self.btn_import)
@@ -965,7 +1013,7 @@ class MainWindow(QMainWindow):
         self.btn_more.setObjectName("MoreBtn")
         self.btn_more.setAccessibleName("更多队列操作")
         self.btn_more.setFixedSize(48, 34)
-        self.btn_more.setToolTip("导入 ERP、导出排序 XPS、检查更新、清空队列")
+        self.btn_more.setToolTip("装箱分单、读商品、导出、维护、检查更新")
         self.btn_more.clicked.connect(self._show_more_queue_menu)
         head.addWidget(self.btn_more)
         root.addLayout(head)
@@ -976,8 +1024,8 @@ class MainWindow(QMainWindow):
         row1 = self._workbench_row1
         row1.setContentsMargins(14, 7, 14, 7)
         row1.setSpacing(16)
-        for attribute, text, color in (("badge_total", "面单总数（张）", "ink_primary"), ("badge_safe", "可打印（张）", "emerald"),
-                                       ("badge_review", "打印提醒（张）", "amber"), ("badge_ready", "可入批（包）", "emerald"), ("badge_goods", "商品待补（张）", "amber"),
+        for attribute, text, color in (("badge_total", "全台（张）", "ink_primary"), ("badge_safe", "可首打（张）", "emerald"),
+                                       ("badge_review", "打印提醒（张）", "amber"), ("badge_ready", "装箱可用（包）", "emerald"), ("badge_goods", "商品待核（张）", "amber"),
                                        ("badge_dup", "重复面单", "crimson")):
             metric = QVBoxLayout()
             metric.setSpacing(0)
@@ -1019,22 +1067,22 @@ class MainWindow(QMainWindow):
 
         list_actions = QHBoxLayout()
         list_actions.setSpacing(6)
-        list_label = QLabel("待处理队列")
+        list_label = QLabel("点蓝色单号看原件")
         list_label.setProperty("role", "section-title")
         list_actions.addWidget(list_label)
+        list_actions.addStretch(1)
         self.btn_goods=action(list_actions,"批次商品",lambda:self.side.batch())
+        self.btn_goods.setToolTip("核对批次商品与印时明细")
         self.mutations = QWidget()
         actions = QHBoxLayout(self.mutations)
         actions.setContentsMargins(0,0,0,0)
         actions.setSpacing(5)
         list_actions.addWidget(self.mutations)
-        self.btn_remove=action(actions,"删除所选",lambda:self.discard_selected(False))
+        self.btn_remove=action(actions,"移出所选",lambda:self.discard_selected(False))
         self.btn_remove.setStyleSheet("color:#BA2626")
         self.btn_keep=action(actions,"按号留一",lambda:self.discard_selected(True))
         self.btn_keep.setToolTip("只删已选的同店、同批、同包复收页，保留明确的首张")
-        self.btn_undo=action(actions,"撤销删除",self.undo_selected)
-        list_actions.addStretch(1)
-
+        self.btn_undo=action(actions,"撤销移出",self.undo_selected)
         self.btn_recent_misprint = QPushButton("错打处理")
         self.btn_recent_misprint.setProperty("variant", "warning-soft")
         self.btn_recent_misprint.setFixedHeight(28)
@@ -1082,13 +1130,14 @@ class MainWindow(QMainWindow):
         self._status_pill_group.setExclusive(True)
         self._status_pills: dict[str, QPushButton] = {}
         pill_defs = [
+            ("work", "待处理"),
             ("all", "全部"),
             ("printable", "可打"),
             ("review", "打印提醒"),
-            ("goods", "商品待补"),
+            ("goods", "商品待核"),
             ("duplicate", "重复"),
-            ("submitted", "已打印"),
-            ("unknown", "未知"),
+            ("submitted", "提交历史"),
+            ("unknown", "回执待核"),
             ("failed", "失败"),
         ]
         self.filter_compact = QComboBox()
@@ -1136,7 +1185,8 @@ class MainWindow(QMainWindow):
         self.cb_rules.setFixedHeight(28)
         self.cb_rules.setToolTip(f"{DEFAULT_SKU_CLUSTER_RULE_NAME}：{DEFAULT_SKU_CLUSTER_DESCRIPTION}")
         self.cb_rules.activated.connect(self._on_quick_sort_activated)
-        row2.addWidget(self.cb_rules)
+        self.cb_rules.setParent(self)
+        self.cb_rules.hide()
 
         root.addLayout(row2)
 
@@ -1153,6 +1203,7 @@ class MainWindow(QMainWindow):
         list_actions.addWidget(self.btn_export_xlsx)
         self._rebuild_workbench_export_buttons()
         actions.addWidget(self.btn_recent_misprint)
+        self.btn_toggle_drawer.hide()
         list_actions.addWidget(self.btn_toggle_drawer)
         root.addLayout(list_actions)
 
@@ -1189,6 +1240,7 @@ class MainWindow(QMainWindow):
 
         self.table_view = WaybillTableView(self)
         self.table_view.bind_models(self.table_model, self.proxy_model)
+        self.table_view.before_selection.connect(self.flush_pending_search)
         self.table_view.setAccessibleName("排单列表。空格勾选，回车查看原件，Alt 加上下方向键调序")
         self.table_view.apply_column_config(self.table_column_config)
         self.table_view.tracking_copied.connect(self._on_tracking_copied)
@@ -1395,7 +1447,8 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
 
-        for timer in (self.mode_timer,self.intake.timer,self.intake.advanced,self.intake.relink_timer):
+        self.book.shutdown()
+        for timer in (self.receipt_timer,self._ocr_timer,self.mode_timer,self.intake.timer,self.intake.advanced,self.intake.relink_timer):
             timer.stop()
         self.reader.cancel.set()
         self.reader.job=""
@@ -1495,26 +1548,21 @@ class MainWindow(QMainWindow):
         # 根据左栏实际宽度收纳工具，筛选和低频动作始终可达。
         short = self.height() < 610
         self.queue_layout.setSpacing(5 if short else 9)
-        self.intro.setVisible(left >= 660 and not short)
+        self.intro.setVisible(not runtime.formal() and left >= 660 and not short)
         self.summary.setVisible(left >= 805 and self.height() >= 508)
-        self.btn_proof.setVisible(left >= 558)
-        self.btn_dispatch.setVisible(left >= 660)
+        self.btn_proof.setVisible(left >= 650)
+        self.btn_dispatch.hide()
         self.priority_button.setVisible(left >= 430)
+        self.btn_import.setText("导入面单 / 装箱表" if left>=640 else "导入")
         self.list_label.setVisible(left >= 810)
-        self.btn_group_carrier.setVisible(left >= 770)
-        self.cb_rules.setVisible(left >= 880)
+        self.btn_group_carrier.hide()
         status = self.proxy_model.status_filter
+        self._sync_status_pills_ui(status)
         self.filter_compact.setCurrentIndex(self.filter_compact.findData(status))
-        compact = left < self.filters.minimumSizeHint().width() + 152
+        compact = left < max(950, self.filters.minimumSizeHint().width() + 215)
         self.filters.setVisible(not compact)
         self.filter_compact.setVisible(compact)
-        actions = self.mutations.minimumSizeHint().width()
-        self.mutations.setVisible(left >= actions + 202)
-        exports = sum(b.sizeHint().width()+6 for b in self.workbench_export_rule_buttons) or 108
-        show_exports = left >= max(815, 306 + actions + exports)
-        for btn in self.workbench_export_rule_buttons:
-            btn.setVisible(show_exports)
-        self.btn_export_xlsx.setVisible(show_exports and not self.workbench_export_rule_buttons)
+        self.mutations.setVisible(left >= self.mutations.minimumSizeHint().width() + 245)
 
     def _apply_responsive_header_layout(self) -> None:
         compact = self.width() < 1180
@@ -1560,6 +1608,8 @@ class MainWindow(QMainWindow):
             self.statusBar().show()
             self.refresh_goods_review()
         idx = max(0, min(self.page_stack.count() - 1, int(index)))
+        if idx not in (0,2):
+            self.tools_toggle.setChecked(True)
         nav_has_focus = any(btn.hasFocus() for btn in self._nav_buttons)
         if self.page_stack.currentIndex()==2 and idx!=2:
             self.lbl_status_left.setText("就绪")
@@ -1573,6 +1623,9 @@ class MainWindow(QMainWindow):
             self._nav_buttons[idx].setFocus(Qt.FocusReason.OtherFocusReason)
         self.lbl_status_right.setVisible(idx == 0)
         if idx == 2:
+            if getattr(self, "_book_revisit", False):
+                self._book_revisit = False
+                self.book.show_prints()
             self._sync_ledger_page()
         elif idx == 3:
             self._sync_settings_printer_form()
@@ -1622,7 +1675,10 @@ class MainWindow(QMainWindow):
         self.async_jobs.job_failed.connect(self._on_async_failed)
         self.async_jobs.import_finished.connect(self._on_async_import_finished)
         self.async_jobs.reprocess_finished.connect(self._on_async_reprocess_finished)
-        self.async_jobs.ocr_backfill_page_ready.connect(self._on_async_ocr_backfill_page_ready)
+        self._ocr_rows = {}
+        self._ocr_timer = QTimer(self, singleShot=True)
+        self._ocr_timer.timeout.connect(self._flush_ocr_rows)
+        self.async_jobs.ocr_backfill_page_ready.connect(self._queue_ocr_row)
         self.async_jobs.ocr_backfill_finished.connect(self._on_async_ocr_backfill_finished)
         self.async_jobs.print_finished.connect(self._on_async_print_finished)
         self.async_jobs.export_finished.connect(self._on_async_export_finished)
@@ -1639,6 +1695,7 @@ class MainWindow(QMainWindow):
         if kind == "thermal" or (hasattr(self,"reader") and _job_id==self.reader.job):
             return
         if kind=="print" and runtime.formal():
+            self._pending_print_scopes.pop(_job_id,None)
             self.pending_unknown_batches=self.history_db.unresolved()
             self.page_settings.refresh_operation_logs()
             if hasattr(self,"home"): self.home.schedule()
@@ -1680,7 +1737,7 @@ class MainWindow(QMainWindow):
             self.refresh_goods_review()
             resume = [r for r in active_pages if r.product_issue == "待补识别" and not r.manual_verified]
             if resume and self.print_settings_store.ocr_enabled:
-                self.async_jobs.submit_ocr_backfill(resume, history_db=self.history_db, existing_records=active_pages)
+                self.async_jobs.submit_ocr_backfill(resume, automatic=True, history_db=self.history_db, existing_records=active_pages)
             self.lbl_status_left.setText(f"已从本地数据库恢复 {len(active_pages)} 张工作台面单")
 
         self._update_counters_and_badges()
@@ -1700,6 +1757,12 @@ class MainWindow(QMainWindow):
             return None
 
         tracking_map = {ensure_record_page_id(r): (r.tracking_no or r.page_id) for r in self.records}
+        from ..book_recovery import tracking
+        with self.history_db.batch_transaction(read_only=True) as con:
+            for batch in unknowns:
+                for a in batch["attempts"]:
+                    code=tracking(con,a)
+                    if code:tracking_map[a["page_id"]]=code
         dlg = UnknownRecoveryDialog(unknowns, self.history_db, page_tracking_map=tracking_map, parent=self)
         dlg.batch_reconciled.connect(self._on_unknown_batch_reconciled)
         if auto_exec:
@@ -1721,7 +1784,7 @@ class MainWindow(QMainWindow):
                     rec.last_batch_id,rec.last_attempt_id = updated.last_batch_id,updated.last_attempt_id
                     rec.batch_state = updated.batch_state
                     rec.print_status = updated.print_status
-                    rec.selected = updated.selected
+                    rec.selected = False
                     rec.review_reasons = list(updated.review_reasons)
                     rec.needs_review = updated.needs_review
                     self.table_model.update_record_in_place(rec)
@@ -1729,16 +1792,27 @@ class MainWindow(QMainWindow):
         self.pending_unknown_batches = [
             b for b in self.history_db.unresolved() if b.get("status") == BATCH_STATE_UNKNOWN
         ]
+        from ..book import outstanding
+        batch=self.history_db.get_print_batch(batch_id)
+        touched={a["page_id"] for a in batch["attempts"]} if batch else set()
+        other={r.last_batch_id for pid,r in fresh_pages.items() if pid in touched and r.last_batch_id!=batch_id}
+        closed=resolution=="confirmed" and self.finish_book(batch_id)
+        if other:
+            for run in outstanding(self.history_db):
+                if run in other:closed=self.finish_book(run) or closed
+        if closed:return
         if resolution=="confirmed":
             batch=self.history_db.get_print_batch(batch_id)
             if batch:
                 try:
-                    self.shipping.registered_print(batch_id,[a["page_id"] for a in batch["attempts"] if a["status"]=="confirmed"])
+                    registered=[a["page_id"] for a in batch["attempts"] if a["status"]=="confirmed"
+                                and (a["page_id"] not in fresh_pages or fresh_pages[a["page_id"]].tracking_no)]
+                    if registered:self.shipping.registered_print(batch_id,registered)
                 except Exception:
                     self.toast.warning("出纸已核实，原发货批次请人工复查")
         current=set(fresh_pages)-{r.page_id for r in self.records}
         if current:
-            self.table_model.set_records(list(fresh_pages.values()))
+            self._restore_unchecked(list(fresh_pages.values()))
         self.page_settings.refresh_operation_logs()
         if hasattr(self,"home"): self.home.schedule()
         self._update_counters_and_badges()
@@ -2114,6 +2188,11 @@ class MainWindow(QMainWindow):
         if not runtime.formal():
             self.lbl_status_left.setText("安全试用 · 已拦截业务操作，可预览或导出")
             return
+        if self._tcp_receiver:
+            # 在同一把接收锁内核对活跃及待接连接，并阻止新接入。
+            if not self._tcp_receiver.prepare_update_shutdown():
+                self.toast.warning("有传输中或待接收的作业，未重启。请先暂停上游发送并等待接收完成。")
+                return
         self._stop_tcp_receiver(close_logger=False)
         self._stop_harvester_thread()
         if hasattr(self._harvester, "reset"):
@@ -2133,11 +2212,15 @@ class MainWindow(QMainWindow):
             self.toast.info("本地 TCP 拦截接收器与后台监控已重启")
 
     def _on_tcp_receiver_alert(self, message: str) -> None:
+        if "加密隔离" in message:
+            self.intake.batch.isolated += 1
+            self.intake.changed.emit()
         self.intake.error = message
         self.refresh_mode_status()
         self.lbl_status_left.setText(f"本地 TCP 拦截通道告警：{message}")
         self.toast.warning(message)
-        self.refresh_virtual_printer_status_async()
+        if not getattr(sys, '_shundan_guard', False):
+            self.refresh_virtual_printer_status_async()
 
     def _on_harvester_retention_alert(self, message: str) -> None:
         self.lbl_status_left.setText("虚拟打印机「保留打印作业」被外部关闭，请点击修复")
@@ -2194,7 +2277,7 @@ class MainWindow(QMainWindow):
     def _on_import_files_clicked(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self,
-            "选择面单、订单表或装箱表",
+            "导入面单或装箱订单。按表排序请用「单号表排序」",
             str(self.dirs["inbox"]),
             "面单与订单 (*.xps *.oxps *.spl *.raw *.prn *.zpl *.tspl *.csv *.xlsx *.xlsm *.epl *.cpcl);;所有文件 (*.*)",
         )
@@ -2242,9 +2325,8 @@ class MainWindow(QMainWindow):
                 self._active_session_hashes.add(r.file_sha256)
 
         if new_recs:
-            if not self.on_home() or self.records:
-                for r in new_recs:
-                    r.selected=False
+            for r in new_recs:
+                r.selected=False
             self.table_model.append_records(new_recs)
             dup_cnt = sum(1 for r in new_recs if r.is_duplicate)
             if res.get("live"):
@@ -2299,6 +2381,7 @@ class MainWindow(QMainWindow):
             self.lbl_status_left.setText(f"已合入队列 · 后台正在为 {len(ocr_pending)} 张图片/混合面单补齐商品与省市…")
             res["ocr_job"] = self.async_jobs.submit_ocr_backfill(
                 ocr_pending,
+                automatic=checkpoint is None,
                 checkpoint=checkpoint,
                 gateway=None if checkpoint else self.recognition_queue(),
                 history_db=self.history_db,
@@ -2313,6 +2396,8 @@ class MainWindow(QMainWindow):
             self.page_settings.refresh_operation_logs()
             self.page_settings.refresh_ocr_status()
 
+        if res.get("kept_history"):
+            self.toast.info(f"已保留 {res['kept_history']} 张旧页，未重复导入。补打请查看发货簿和历史归档")
         if res.get("protected_count"):
             self._protected_import_warning(res["protected_count"])
 
@@ -2339,6 +2424,7 @@ class MainWindow(QMainWindow):
 
         from .. import vault
         rejected = 0
+        claimed = set(self._active_session_hashes)
         for raw_p in paths:
             fpath = Path(raw_p)
             if not fpath.is_file():
@@ -2350,7 +2436,7 @@ class MainWindow(QMainWindow):
                 continue
             fhash = compute_file_sha256(fpath)
             decision = self.history_db.check_source_file_load_status(
-                fhash, active_session_hashes=self._active_session_hashes
+                fhash, active_session_hashes=claimed
             )
             if decision.action == "skip_active":
                 continue
@@ -2361,7 +2447,7 @@ class MainWindow(QMainWindow):
                 if decision.action == "reload_printed":
                     r.is_archived_reloaded = True
             parsed.extend(recs)
-            self._active_session_hashes.add(fhash)
+            claimed.add(fhash)
             stype = "raw" if recs and (recs[0].source_format or "").upper() == "RAW" else "xps"
             files_to_register.append((fhash, fpath.name, str(fpath.resolve()), stype))
 
@@ -2370,6 +2456,12 @@ class MainWindow(QMainWindow):
         if not parsed:
             return 0
 
+        prior = len(parsed)
+        parsed = self.history_db.importable_pages(parsed)
+        if len(parsed)!=prior:
+            self.toast.info(f"已保留 {prior-len(parsed)} 张旧页，未重复导入。补打请查看发货簿和历史归档")
+        if not parsed:
+            return 0
         hist_cache = self.history_db.query_tracking_summaries_bulk([r.tracking_no for r in parsed])
         running = list(self.records)
         base_order = max((r.orig_order for r in running), default=0)
@@ -2394,7 +2486,13 @@ class MainWindow(QMainWindow):
             running.append(rec)
 
         with self.history_db.batch_transaction():
+            parsed = self.history_db.importable_pages(parsed)
+            if not parsed:
+                return 0
+            admitted = {r.file_sha256 for r in parsed}
             for fhash, fname, fpath_s, stype in files_to_register:
+                if fhash not in admitted:
+                    continue
                 self.history_db.register_source_file(
                     fhash, fname, fpath_s, received_at=now_str, source_type=stype
                 )
@@ -2427,9 +2525,10 @@ class MainWindow(QMainWindow):
                 created_at=now_str,
             )
 
-        if self.records:
+        if self.records or runtime.formal() and not self._is_headless:
             for r in parsed:
                 r.selected=False
+        self._active_session_hashes.update(r.file_sha256 for r in parsed)
         self.table_model.append_records(parsed)
         self.refresh_links(linked)
         for rec in self.shipping.reconcile(self.records):
@@ -2639,6 +2738,7 @@ class MainWindow(QMainWindow):
             self.apply_rule_by_name(name, persist_default=True)
 
     def _document_scope(self, scope: str) -> list[str]:
+        self.flush_pending_search()
         if scope == "current":
             page_id = self.table_view.current_page_id()
             return [page_id] if page_id else []
@@ -2807,16 +2907,28 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.lbl_status_left.setText(str(exc))
 
+    def _sync_active_hashes(self):
+        # Linked detail pages may come from separate files. Retain only live and queued sources.
+        self._active_session_hashes = {r.file_sha256 for r in
+            (*self.records, *self.table_model._pending_appends) if r.file_sha256}
+
     def discard_selected(self,keep):
-        from ..desk_queue import discard
         self.flush_pending_search()
-        if getattr(getattr(self.side,"print_flow",None),"locked",False):
+        self._discard(self.proxy_model.selection()[0],keep)
+
+    def _discard(self,chosen,keep=False):
+        from ..desk_queue import discard
+        if self.side.print_flow.busy() or self.table_model.mutations_paused:
+            self.lbl_status_left.setText("请先完成当前核对或打印")
             return
-        chosen=[r for r in self.proxy_model.visible_records() if r.selected]
         gone=discard(self.history_db,self.records,chosen,keep)
         if gone:
             self.side.dismiss()
-            self.table_model.set_records([r for r in self.records if r.page_id not in gone])
+            self.table_model.remove_pages(gone,emit_order=False)
+            self._sync_active_hashes()
+            linked={child for r in chosen if r.page_id in gone for child in r.detail.get("pages",()) if isinstance(child,str)}
+            self.intake.batch.retire(gone|linked)
+            self._refresh_current_drawer()
             self.refresh_goods_review()
         note=f"已移出 {len(gone)} 张，队列剩 {len(self.records)} 张"
         if gone: note+="，可撤销"
@@ -2834,6 +2946,7 @@ class MainWindow(QMainWindow):
         if rows:
             trial_states(self.history_db,rows)
             self.table_model.set_records(rows)
+            self._sync_active_hashes()
             self.refresh_goods_review()
             self.lbl_status_left.setText(f"已恢复 {len(rows)-before} 张，未选中新单")
         self._update_counters_and_badges()
@@ -2890,6 +3003,7 @@ class MainWindow(QMainWindow):
         self.toast.info("已更新面单打印顺序")
 
     def _on_context_move_page(self, page_id: str, direction: str) -> None:
+        self.flush_pending_search()
         vis = self.proxy_model.visible_page_ids()
         if page_id not in vis:
             return
@@ -3018,6 +3132,23 @@ class MainWindow(QMainWindow):
         )
         self._update_counters_and_badges()
 
+    def _queue_ocr_row(self, job, pid, rec):
+        self._ocr_rows[pid] = (job, pid, rec)
+        if not self._ocr_timer.isActive():
+            self._ocr_timer.start(45)
+
+    def _flush_ocr_rows(self):
+        self._ocr_timer.stop()
+        rows, self._ocr_rows = self._ocr_rows, {}
+        self.table_model.coalescing = True
+        try:
+            for row in rows.values():
+                self._on_async_ocr_backfill_page_ready(*row)
+        finally:
+            self.table_model.coalescing = False
+            if rows:
+                self.table_model.records_changed.emit()
+
     def _on_async_ocr_backfill_page_ready(self, _job_id: str, page_id: str, updated_rec: WaybillRecord) -> None:
         if getattr(updated_rec,"_linked",None):
             self.refresh_links(updated_rec._linked)
@@ -3027,16 +3158,20 @@ class MainWindow(QMainWindow):
             return
         previous = self.table_model.get_record(page_id)
         if not previous:
+            if self.table_model.mutations_paused and page_id in self.table_model._pending_append_ids:
+                self.table_model.update_record_in_place(updated_rec)
             return
-        updated_rec.selected = previous.selected
+        updated_rec.selected = previous.selected and not updated_rec.needs_review
         self.table_model.update_record_in_place(updated_rec)
         if self.table_view.current_page_id() == page_id:
             self.detail_drawer.set_record(updated_rec, keep_preview_state=True)
         if getattr(updated_rec,"_crop_available",False):
             self.btn_recognition.setText("识别设置 · 待核图")
-        self._update_counters_and_badges()
+        if not getattr(self.table_model, "coalescing", False):
+            self._update_counters_and_badges()
 
     def _on_async_ocr_backfill_finished(self, _job_id: str, summary: dict[str, Any]) -> None:
+        self._flush_ocr_rows()
         if hasattr(self,"home"):
             self.home.feedback.rounds.pending.pop(_job_id,None)
             if not self.async_jobs.recognition_depth():
@@ -3072,7 +3207,7 @@ class MainWindow(QMainWindow):
         self.table_model.set_mutations_paused(True)
         try:
             dlg = ManualOverrideDialog(
-                rec,
+                deepcopy(rec),
                 history_db=self.history_db,
                 existing_records=self.records,
                 parent=self,
@@ -3159,24 +3294,16 @@ class MainWindow(QMainWindow):
             self.detail_drawer.request_hd_preview(skip_confirm=False)
 
     def _on_remove_single_page(self, page_id: str) -> None:
-        removed = self.table_model.remove_page(page_id)
-        if removed is None:
-            return
-        with self.history_db.batch_transaction() as conn:
-            conn.execute("UPDATE pages SET is_active = 0 WHERE page_id = ?", (page_id,))
-        self._refresh_current_drawer()
-        self.toast.info(f"已从当前队列移除：{removed.tracking_no or page_id}")
+        self.flush_pending_search()
+        self._discard([r for r in self.proxy_model.visible_records() if r.page_id==page_id])
 
-    def _on_clear_all(self) -> None:
-        """清空当前工作台队列（释放未打印原件哈希，保留历史记录，绝不锁死重导）。"""
-        hashes = list({r.file_sha256 for r in self.records if r.file_sha256} | set(self._active_session_hashes))
-        self.history_db.clear_active_pages()
-        self.history_db.mark_unprinted_source_files_cleared(hashes)
-        self._active_session_hashes.clear()
-        self.table_model.clear()
-        self.detail_drawer.set_record(None)
-        self._update_counters_and_badges()
-        self.lbl_status_left.setText("已清空当前工作台队列（历史打印记录已保留）")
+    def _on_clear_all(self, expected=None) -> None:
+        self.flush_pending_search()
+        pages=list(self.records)
+        if expected is not None and expected!=[r.page_id for r in pages]:
+            self.toast.warning("队列已变化，请重新核对。未清空。")
+            return
+        self._discard(pages)
 
     # ------------------------------------------------------------------
     # 安全打印流程（严格仅打印当前筛选可见已勾选页 + 异常默认跳过）
@@ -3230,89 +3357,165 @@ class MainWindow(QMainWindow):
             return False
 
     def _on_confirm_print_clicked(self) -> None:
-        if self.side.print_flow.snapshot is not None: return
-        if self.side.print_flow.locked or (hasattr(self,"home") and self.home.print_job):
-            self.toast.warning("首页已有打印正在提交，请先核对出纸结果。")
-            return
-        self.flush_pending_search()
-        printer_name = self.cb_printer.currentText().strip()
-        if not printer_name:
-            QMessageBox.warning(self, "未选择目标打印机", "请先在表格下方选择一台真实热敏打印机。")
-            return
-
-        selected_vis, hidden_cnt = self.proxy_model.visible_selected_records()
-        selected_vis = self.shipping.print_order(selected_vis)
-        if not selected_vis:
-            msg = "当前筛选可见范围内没有已勾选的可打印面单。"
-            if hidden_cnt > 0:
-                msg += f"\n（另有 {hidden_cnt} 张已勾选面单正被当前筛选隐藏，为防误打已被拦截。）"
-            QMessageBox.information(self, "无可打印面单", msg)
-            return
-
-        cfg = deepcopy(self._get_current_print_settings(printer_name))
-        reviewed = ()
-        if runtime.formal():
-            try:
-                reviewed,_ = print_plan.capture(self.history_db,selected_vis,"queue")
-                for rec,page in zip(selected_vis,reviewed):
-                    rec._print_source=page.related[1] if page.related else ""
-            except ValueError as exc:
-                self.toast.warning(str(exc))
-                return
-        self.table_model.set_mutations_paused(True)
-        confirmed: list[WaybillRecord] = []
-        is_reprint = False
-        accepted = False
+        flow=self.side.print_flow
+        if flow.snapshot is not None or not flow.acquire():return
         try:
-            dlg = BatchPrintConfirmDialog(
-                selected_vis,
-                printer_name,
-                cfg,
-                hidden_selected_count=hidden_cnt,
-                shipping_review=self.shipping.print_review(selected_vis),
-                parent=self,
-            )
+            flow.freeze()
+            self._preview_checked(flow)
+        except (ValueError,OSError) as exc:
+            self.lbl_status_left.setText(str(exc))
+            self.toast.warning(str(exc))
+        finally:
+            flow.rows=flow.ready=[]
+            if not flow.job:flow.unlock()
+
+    def _preview_checked(self,flow):
+        selected=flow.rows
+        printer,cfg=flow.printer,flow.cfg
+        reviewed=()
+        if runtime.formal():
+            if any(not r.is_printable or r.batch_state in ("submitting","unknown") for r in selected):
+                raise ValueError("含回执待核或缺原件的页，请先取消勾选")
+            reviewed,_=print_plan.capture(self.history_db,selected,"queue")
+            if any(p.conflict or (p.prior and not p.parent) for p in reviewed):
+                raise ValueError("含已提交或归属冲突页，请先核对原批。")
+            if any(p.parent or p.related for p in reviewed):
+                for r,p in zip(selected,reviewed):
+                    if p.parent or p.related:
+                        r.is_duplicate=True
+                        r._print_source=p.parent[0] if p.parent else p.related[1]
+                        active=self.table_model.get_record(r.page_id)
+                        if active:active._print_source=r._print_source
+        shipping={p.pid for p in reviewed if p.risk[0]} if any(p.lock for p in reviewed) else set()
+        # This dialog confirms original labels only. Missing goods do not authorize shipping.
+        self.table_model.set_mutations_paused(True)
+        dlg=None
+        try:
+            dlg=BatchPrintConfirmDialog(selected,printer,cfg,hidden_selected_count=flow.hidden,
+                                        shipping_review=shipping,parent=self)
+            if flow.reordered:
+                dlg.setWindowTitle("锁定批次顺序与表格不同 · 按下表打印")
+                dlg.order_label.setText("锁定批次顺序与表格不同 · 请核对下表")
             if not runtime.formal():
                 dlg.setWindowTitle("试用预检 · 不提交打印")
                 dlg.btn_confirm.hide()
-            if dlg.exec() == BatchPrintConfirmDialog.DialogCode.Accepted and runtime.formal():
-                accepted = True
-                confirmed = dlg.get_confirmed_records()
-                is_reprint = dlg.has_reprint_override()
+            if dlg.exec()!=BatchPrintConfirmDialog.DialogCode.Accepted or not runtime.formal():return
+            confirmed=dlg.get_confirmed_records()
+            authorized=dlg.chk_authorize_risk.isChecked()
+            is_reprint=dlg.has_reprint_override()
         finally:
             self.table_model.set_mutations_paused(False)
+            if dlg is not None:dlg.deleteLater()
+        if not confirmed:return
+        if not flow.matches():raise ValueError(print_plan.CHANGED)
+        if not self._preflight_physical_printer(printer):return
+        if not flow.matches():raise ValueError(print_plan.CHANGED)
+        allowed={r.page_id for r in confirmed}
+        excluded=[print_plan.manifest.page(p.line,0,"预检跳过") for p in reviewed if p.pid not in allowed and p.line]
+        if not authorized and any(p.pid in shipping or p.parent or p.related or any(p.risk[1:]) for p in reviewed if p.pid in allowed):
+            raise ValueError("请核对待核面单")
+        plan=print_plan.approve("queue",reviewed,confirmed,printer,cfg,authorized=True,
+                                excluded=excluded,hidden=flow.hidden)
+        self.lbl_status_left.setText(f"正在提交 {len(confirmed)} 张原件…")
+        flow.job=self._submit_print(confirmed,printer,approval=plan,print_settings=cfg,
+                    log_path=self.log_path,history_db=self.history_db,is_reprint=is_reprint,verify_spooler=True)
 
-        if not runtime.formal() or not accepted or not confirmed:
-            return
+    def _print_scope(self):
+        # Freeze only checked original pages. New clicks may occur during verification.
+        desk=frozenset(r.page_id for r in self.records if r.selected)
+        live=frozenset(self.home.seen-self.home.queue.omitted) if hasattr(self,"home") else frozenset()
+        return desk,live
 
-        if not self._preflight_physical_printer(printer_name):
-            self.lbl_status_left.setText(f"已取消提交：目标打印机「{printer_name}」物理状态异常")
-            return
+    def _submit_print(self,*args,**kwargs):
+        scope=self._print_scope()
+        job=self.async_jobs.submit_print(*args,**kwargs)
+        if job:self._pending_print_scopes[job]=scope
+        return job
 
-        current, hidden = self.proxy_model.visible_selected_records()
-        if (printer_name!=self.cb_printer.currentText().strip() or cfg!=self._get_current_print_settings(printer_name)
-            or hidden!=hidden_cnt or [p.pid for p in reviewed]!=[r.page_id for r in self.shipping.print_order(current)]):
-            self.toast.warning(print_plan.CHANGED)
-            return
+    def _remember_print_scope(self,bid,scope):
+        # Keep the job snapshot for manual confirmation, never infer it from the current view.
+        if not bid or bid in self._consumed_prints:return
+        self._consumed_prints[bid]=scope
+        if len(self._consumed_prints)>256:self._consumed_prints.pop(next(iter(self._consumed_prints)))
+
+    def _close_print_scope(self,bid):
+        previous=self._consumed_prints.get(bid)
+        if previous is None:return 0
+        self._consumed_prints[bid]=None
+        self.table_view.clear_check_anchor()
+        desk,live=previous
+        cleared=self.table_model.set_page_ids_selected(list(desk),False)
+        if hasattr(self,"home"):
+            h=self.home
+            h.queue.omitted.update(desk|live)
+            h.queue.number()
+            h.queue.viewport().update()
+            h.footer()
+        return cleared
+
+    def finish_book(self,bid):
+        from .. import book, page_evidence, preview_worker
+        if not runtime.formal() or not bid:
+            return False
         try:
-            allowed={r.page_id for r in confirmed}
-            excluded=[print_plan.manifest.page(p.line,0,"预检跳过") for p in reviewed if p.pid not in allowed and p.line]
-            plan=print_plan.approve("queue",reviewed,confirmed,printer_name,cfg,
-                authorized=dlg.chk_authorize_risk.isChecked(),excluded=excluded,hidden=hidden_cnt)
-        except ValueError as exc:
-            self.toast.warning(str(exc))
-            return
-        self.lbl_status_left.setText(f"正在后台渲染并打印 {len(confirmed)} 张面单至「{printer_name}」…")
-        self.async_jobs.submit_print(
-            confirmed,
-            printer_name,
-            approval=plan,
-            print_settings=cfg,
-            log_path=self.log_path,
-            history_db=self.history_db,
-            is_reprint=is_reprint,
-            verify_spooler=True,
-        )
+            ids=book.close_run(self.shipping,bid)
+        except Exception as exc:
+            self.book.unfinished.add(bid)
+            self.book.retry.show()
+            reason="旧批凭据或原件待核，保留原记录" if isinstance(exc,ValueError) else "请核实本批原件及回执"
+            self.book.retry.setToolTip(reason+"。只重试归档，不会重新打印。")
+            message="本批入簿归档未完成，原单保留。请到发货簿点「重试入簿」，勿重复打印"
+            self.lbl_status_left.setText(message)
+            self.toast.warning(message)
+            return True
+        self.book.unfinished.discard(bid)
+        self.book.retry.setVisible(bool(self.book.unfinished))
+        if not ids:
+            if ids is not None:
+                self._close_print_scope(bid)
+                self._update_counters_and_badges()
+            return False
+        for pid in ids:
+            self._ocr_rows.pop(pid,None)
+        self._detail_pending.difference_update(ids)
+        side=self.side
+        flow=side.print_flow
+        if not flow.locked:
+            flow.invalidate()
+            flow.rows=flow.ready=[]
+            side.checks.setRowCount(0)
+        if side.pid in ids:
+            side.dismiss()
+            if side.pid:
+                side.release_original()
+        if self.table_view.current_page_id() in ids:
+            self.table_view.clearSelection()
+            self.detail_drawer.set_record(None)
+        self.async_jobs.failed_pages.difference_update(ids)
+        linked={child for r in self.records if r.page_id in ids for child in r.detail.get("pages",[]) if isinstance(child,str)}
+        self.intake.batch.retire(ids|linked)
+        removed=self.table_model.remove_pages(ids,emit_order=False)
+        self._sync_active_hashes()
+        cleared=self._close_print_scope(bid)
+        for r in removed:
+            r.selected=False
+        page_evidence.release_pages({(r.file_sha256,r.page_index) for r in removed})
+        preview_worker.release_pages(removed)
+        if hasattr(self,"home"):
+            h=self.home
+            h.lines=[x for x in h.lines if x.pid not in ids]
+            h.queue.omitted.difference_update(ids)
+            h.queue.update_lines([x for x in h.queue.lines if x.pid not in ids and
+                                  (current:=self.table_model.get_record(x.pid)) and current.batch_state=="pending"],False)
+            h.schedule()
+        self._book_revisit=False
+        self.switch_page(2)
+        self.book.focus_run(bid)
+        self.book.wake()
+        self._update_counters_and_badges()
+        note=f" · 剩余 {cleared} 张已取消勾选" if cleared else ""
+        self.lbl_status_left.setText("提交已入簿 · 请核实实际出纸，发货另行登记"+note)
+        return True
 
     def _on_async_print_finished(self, _job_id: str, res: dict[str, Any]) -> None:
         if not runtime.formal():
@@ -3325,6 +3528,9 @@ class MainWindow(QMainWindow):
         verified_ok = bool(res.get("ok")) and bool(verification.get("ok", True))
         verify_detail = str(verification.get("detail") or res.get("error") or "")
 
+        scope=self._pending_print_scopes.pop(_job_id,None)
+        if batch_id and batch_id in self._consumed_prints:return
+        self._remember_print_scope(batch_id,scope)
         direct=bool(_job_id and _job_id==self.side.print_flow.job)
         if direct:
             self.side.print_flow.unlock()
@@ -3359,7 +3565,26 @@ class MainWindow(QMainWindow):
         if batch_id and not verified_ok:
             self.pending_unknown_batches = [b for b in self.history_db.unresolved()
                                             if b.get("status")==BATCH_STATE_UNKNOWN]
+        if batch_id and not completed_task_ids and self.finish_book(batch_id):
+            self.page_settings.refresh_operation_logs()
+            if verified_ok and printer_name and (res.get("auto_prefer_gdi") or any(
+                    isinstance(s,dict) and s.get("channel")=="GDI(回退)" for s in res.get("segments",()))):
+                cfg=self.print_settings_store.remember_gdi_preferred(printer_name,
+                    str(res.get("auto_prefer_gdi_reason") or "XPS 失败自动回退 GDI"))
+                if self.page_settings.cb_printer.currentText().strip()==printer_name:
+                    self.page_settings.load_printer_settings(cfg,ocr_enabled=self.print_settings_store.ocr_enabled)
+            if not verified_ok:
+                self.toast.warning("仅已核验部分转出，请返回待处理核实其余页，勿重复打印")
+            self._refresh_dispatch()
+            return
         if verified_ok and batch_id and verification.get("ok"):
+            if not completed_task_ids and any(
+                    r.last_batch_id==batch_id and not r.tracking_no for r in self.records):
+                self._update_counters_and_badges()
+                self.page_settings.refresh_operation_logs()
+                self.toast.warning("提交中有无号页，已按批次和原页保留待核，勿重复打印")
+                self.lbl_status_left.setText("无号页已提交，请在待处理按原页核实，勿重复送打")
+                return
             try:
                 pages = (self.history_db.get_completed_tasks_by_ids(completed_task_ids) if completed_task_ids
                          else self.history_db.list_print_attempts(batch_id))
@@ -3373,9 +3598,9 @@ class MainWindow(QMainWindow):
                 self._sync_ledger_page()
                 self.page_settings.refresh_operation_logs()
                 self.toast.success(
-                    f"已完成 {len(completed_task_ids)} 张台账面单重新打印（打印机：{printer_name}，打印次数已累加）"
+                    f"已提交 {len(completed_task_ids)} 张台账面单补打（打印机：{printer_name}，请核对实际出纸）"
                 )
-                self._set_ready_status_text(f"就绪 · 台账重打完成（批次 {batch_id} · {len(completed_task_ids)} 单）")
+                self._set_ready_status_text(f"就绪 · 台账补打已提交（批次 {batch_id} · {len(completed_task_ids)} 单）")
             else:
                 self.page_settings.refresh_operation_logs()
                 self.toast.error(f"台账面单重打核验未通过：{verify_detail or res.get('error', '')}")
@@ -3407,8 +3632,9 @@ class MainWindow(QMainWindow):
                     f"已通过 GDI 自动回退打印并完成核验（{batch_id}），已为「{printer_name}」记住优先走 GDI 兼容通道"
                 )
             elif not inline_result:
-                self.toast.success(f"批次 {batch_id} 核验通过，已自动入发货簿")
-            self._set_ready_status_text(f"就绪 · 批次 {batch_id} 已入发货簿，实际出纸需另行核对")
+                self.toast.success(f"批次 {batch_id} 已提交。发货簿可查首打及补打依据，实际出纸请另行核实")
+            self._book_revisit = True
+            self._set_ready_status_text(f"批次 {batch_id} 已提交，核对出纸后请查发货簿 Alt+2")
         elif res.get("partial_ok"):
             self.toast.warning(f"批次部分分段异常：{verify_detail or res.get('error', '')}")
             self.lbl_status_left.setText(f"打印批次部分分段异常：{verify_detail or res.get('error', '')}")
@@ -3466,7 +3692,7 @@ class MainWindow(QMainWindow):
         if choice == "archive":
             self.archive_batch_to_completed(batch_id, locked_recs, printer_name)
         elif choice == "keep":
-            self.toast.info(f"已自动入簿，工作台保留 {len(locked_recs)} 张，便于核对与补打")
+            self.toast.info(f"提交历史保留 {len(locked_recs)} 张，出纸及发货请另行核实")
         elif choice == "misprint" and batch_id:
             self.open_misprint_recovery_dialog(batch_id)
         elif choice == "revert" and batch_id:
@@ -3556,6 +3782,12 @@ class MainWindow(QMainWindow):
             self.toast.warning(f"未找到打印批次：{batch_id}")
             return {"ok": False, "error": "未找到打印批次"}
 
+        from ..print_receipts import shipped_run
+        if shipped_run(self.history_db,batch_id):
+            msg="已登记发货，不能直接回退。核对后请先撤销对应发货登记。"
+            self.lbl_status_left.setText(msg)
+            self.toast.warning(msg)
+            return dict(ok=False,blocked=True,error=msg)
         pname = str(batch.get("printer_name") or "")
         spool_jids = list(batch.get("spool_job_ids") or [])
         if not spool_jids:
@@ -3574,14 +3806,16 @@ class MainWindow(QMainWindow):
         cancelled_jobs = list((cancel_res or {}).get("cancelled") or [])
 
         res = self.history_db.revert_print_batch(batch_id, cancelled_spool_jobs=cancelled_jobs)
+        if res.get("blocked"):
+            self.toast.warning(res["error"])
+            return res
         if res.get("already_reverted"):
             self.toast.info(f"批次 {batch_id} 已执行过「这次打印不算」回退")
             return res
 
         # 重新从数据库按原始 sort_order 加载活跃工作台队列，确保已归档面单完整迁回并恢复原序
         active_pages = self.history_db.load_active_pages()
-        self._active_session_hashes = {r.file_sha256 for r in active_pages if r.file_sha256}
-        self.table_model.set_records(active_pages)
+        self._restore_unchecked(active_pages)
 
         latest = self.history_db.get_latest_printable_batch(exclude_reverted=True)
         self._latest_batch_id = str(latest.get("batch_id") or "") if latest else ""
@@ -3702,18 +3936,24 @@ class MainWindow(QMainWindow):
             self.toast.warning(str(exc))
             return ""
         self.lbl_status_left.setText(f"正在后台重新打印 {len(records)} 张面单至「{target_printer}」…")
-        return self.async_jobs.submit_print(
-            list(records),
-            target_printer,
-            approval=plan,
-            print_settings=cfg,
-            log_path=self.log_path,
-            history_db=self.history_db,
-            is_reprint=True,
-            reprint_of_batch_id=reprint_of_batch_id,
-            completed_task_ids=completed_task_ids,
-            verify_spooler=True,
-        )
+        flow=self.side.print_flow
+        if flow.snapshot is not None or not flow.acquire():return ""
+        try:
+            flow.job=self._submit_print(
+                list(records),
+                target_printer,
+                approval=plan,
+                print_settings=cfg,
+                log_path=self.log_path,
+                history_db=self.history_db,
+                is_reprint=True,
+                reprint_of_batch_id=reprint_of_batch_id,
+                completed_task_ids=completed_task_ids,
+                verify_spooler=True,
+            )
+            return flow.job
+        finally:
+            if not flow.job:flow.unlock()
 
     def _on_reprint_completed_tasks_requested(self, task_ids: list[int]) -> None:
         """打印台账右键重打（兼容单选与多选）：弹出选机 + 打字输入「确认」对话框并从归档原件重打。"""
@@ -3784,17 +4024,29 @@ class MainWindow(QMainWindow):
             missing=[t["page_id"] for t in tasks if t["id"] not in printable_ids],
         )
 
+    def _restore_unchecked(self, active_pages):
+        # A persisted parse default is not a live checkbox, even for an unrelated page.
+        for rec in active_pages:
+            rec.selected=False
+        self._active_session_hashes = {r.file_sha256 for r in active_pages if r.file_sha256}
+        self.table_view.clear_check_anchor()
+        self.table_model.set_records(active_pages)
+
     def _on_restore_completed_tasks_requested(self, task_ids: list[int]) -> None:
         restored = self.history_db.restore_completed_tasks_to_workbench(task_ids)
         if not restored:
             return
         active_pages = self.history_db.load_active_pages()
-        self._active_session_hashes = {r.file_sha256 for r in active_pages if r.file_sha256}
-        self.table_model.set_records(active_pages)
+        self._restore_unchecked(active_pages)
+        self.edt_search.clear()
+        self.flush_pending_search()
+        # A deliberate restore should expose the selected history without reprinting it.
+        self.proxy_model.reset_filters()
+        self._sync_status_pills_ui("all")
         self._sync_ledger_page()
         self.page_settings.refresh_operation_logs()
         self._update_counters_and_badges()
-        self.toast.success(f"已将 {len(restored)} 张已完成面单移回待打工作台")
+        self.toast.success(f"已移回 {len(restored)} 张历史面单，请在工作台「全部」核对，未重新打印")
 
     def _open_cleanup_rule_settings(self) -> None:
         self.switch_page(3)
@@ -3838,6 +4090,8 @@ class MainWindow(QMainWindow):
     ) -> dict[str, Any]:
         """兼容 app.py 自动化验收与测试调用的同步打印入口（严格遵循可见优先策略）。"""
         runtime.require_formal()
+        if self.side.print_flow.busy() or self.side.print_flow.snapshot is not None:
+            return dict(ok=False,blocked=True,error="请先完成当前核对或提交")
         selected = self.get_selected_printable_records(visible_only=True)
         if not selected:
             return {"ok": False, "status": "无记录", "error": "没有勾选任何可见可打印面单"}
@@ -3870,6 +4124,7 @@ class MainWindow(QMainWindow):
             plan=print_plan.approve("sync",reviewed,selected,printer_name,cfg,authorized=is_reprint)
         except ValueError as exc:
             return dict(ok=False,blocked=True,error=str(exc))
+        scope=self._print_scope()
         res = execute_batch_print(
             selected,
             printer_name,
@@ -3883,9 +4138,11 @@ class MainWindow(QMainWindow):
         for rec in selected:
             self.table_model.update_record_in_place(rec)
         self._update_counters_and_badges()
+        self._remember_print_scope(res.get("batch_id"),scope)
+        self.finish_book(res.get("batch_id"))
         if not silent:
             if res.get("ok"):
-                self.toast.success("打印任务已完成（状态：已打印）")
+                self.toast.info("已提交，请核对实际出纸和回执")
             else:
                 self.toast.error(f"打印失败：{res.get('error', '')}")
         return res
@@ -4190,7 +4447,8 @@ class MainWindow(QMainWindow):
             self._workbench_export_btn_layout.addWidget(btn)
             self.workbench_export_rule_buttons.append(btn)
 
-        self.btn_export_xlsx.setVisible(len(enabled_rules) == 0)
+            btn.hide()
+        self.btn_export_xlsx.hide()
 
     def _find_export_rule(self, rule_id: str) -> ExportRule | None:
         for r in self.export_rules:
@@ -4477,19 +4735,37 @@ class MainWindow(QMainWindow):
             self.toast.error(f"导出失败：{exc}")
 
     def _show_more_queue_menu(self) -> None:
+        self.flush_pending_search()
         menu = QMenu(self)
         from .update_dialog import open_updates
         menu.addAction("检查更新", lambda: open_updates(self))
         menu.addSeparator()
-        if self.mutations.isHidden():
-            for btn in (self.btn_remove,self.btn_keep,self.btn_undo):
-                if not btn.isHidden():
-                    menu.addAction(btn.text(),btn.click).setEnabled(btn.isEnabled())
-        for btn in (self.btn_proof,self.btn_dispatch,self.btn_group_carrier):
-            if btn.isHidden():
-                menu.addAction(btn.text(),btn.click)
-        from .priority import add_actions
-        add_actions(self, menu)
+        if self.priority_button.isHidden():
+            from .priority import add_actions
+            add_actions(self, menu.addMenu("单号表排序"))
+        if self.btn_proof.isHidden():
+            menu.addAction(self.btn_proof.text(),self.btn_proof.click)
+        menu.addAction("装箱分单", self.btn_dispatch.click)
+        ordering=menu.addMenu("按规则排整台")
+        total=len(self.records)
+        stamp=[r.page_id for r in self.records]
+        ordering.addAction(f"整台 {total} 张 · 含筛选隐藏页 · 同时设为默认规则").setEnabled(False)
+        def choose(index):
+            if (stamp!=[r.page_id for r in self.records] or self.table_model.mutations_paused
+                    or self.side.print_flow.busy()):
+                self.toast.warning("队列已变或正在打印，请重新选择排序规则")
+                return
+            self._on_quick_sort_activated(index)
+        for i in range(self.cb_rules.count()):
+            option=ordering.addAction(self.cb_rules.itemText(i),lambda checked=False,index=i:choose(index))
+            option.setCheckable(True)
+            option.setChecked(i==self.cb_rules.currentIndex())
+        ordering.addSeparator()
+        grouping=ordering.addAction("按快递分组",self.btn_group_carrier.click)
+        grouping.setCheckable(True)
+        grouping.setChecked(self.btn_group_carrier.isChecked())
+        menu.addAction("导入 ERP 补商品 / SKU…",self._on_import_erp_clicked)
+        menu.addSeparator()
         from .reader import checked
         ids=checked(self)
         hidden=sum(r.selected for r in self.records)-len(ids)
@@ -4501,45 +4777,34 @@ class MainWindow(QMainWindow):
             if ids==checked(self):self.reader.start(ids)
             else:self.reader.note("筛选或勾选已变，请重新打开更多")
         read.triggered.connect(run)
+        lines=menu.addMenu("三行读取与副本")
         for label,fill in [("三行读取",False),("三行读取并补空商品",True)]:
-            mode=menu.addAction(f"AI 读写 · {label}（勾选 {len(ids)} 张）")
+            mode=lines.addAction(f"{label}（勾选 {len(ids)} 张）")
             mode.setEnabled(bool(ids) and not self.reader.job)
             mode.triggered.connect(lambda _,fill=fill:self.reader.three(ids,fill) if ids==checked(self)
                             else self.reader.note("筛选或勾选已变化，请重开菜单"))
-        menu.addAction("查看三行结果与加密副本…",self.reader.report)
+        lines.addAction("查看结果与加密副本…",self.reader.report)
         menu.addSeparator()
         menu.addAction(self.btn_recognition.text(),self.open_recognition)
-        act_erp = QAction("导入 ERP 订单表补全商品/SKU…", menu)
-        act_erp.triggered.connect(self._on_import_erp_clicked)
-        menu.addAction(act_erp)
-
-        act_full_xlsx = QAction("导出全字段屏序明细 Excel…", menu)
-        act_full_xlsx.triggered.connect(self._on_export_xlsx_clicked)
-        menu.addAction(act_full_xlsx)
-
-        act_xps = QAction("导出当前已选排序 XPS…", menu)
-        act_xps.triggered.connect(self._on_export_sorted_xps_clicked)
-        menu.addAction(act_xps)
-
-        act_sample = QAction("导出待核疑难样本包 (.zip)…", menu)
-        act_sample.triggered.connect(self._on_export_sample_pack_clicked)
-        menu.addAction(act_sample)
-
-        if self._latest_batch_id:
-            menu.addSeparator()
-            act_misprint = QAction(f"最近批次错打处理（{self._latest_batch_id}）…", menu)
-            act_misprint.triggered.connect(self._on_recent_misprint_clicked)
-            menu.addAction(act_misprint)
-
+        export=menu.addMenu("导出")
+        for btn in self.workbench_export_rule_buttons:
+            export.addAction(btn.text(),btn.click)
+        export.addAction("可见明细 Excel…",self.btn_export_xlsx.click)
+        export.addAction("已选排序 XPS…",self._on_export_sorted_xps_clicked)
+        export.addAction("待核样本包…",self._on_export_sample_pack_clicked)
         menu.addSeparator()
-
-        act_clear = QAction("清空当前工作台队列", menu)
-        act_clear.triggered.connect(self._on_clear_all_confirmed)
-        menu.addAction(act_clear)
-
+        if self._latest_batch_id and runtime.formal():
+            menu.addAction("最近批次错打处理…",self.btn_recent_misprint.click)
+        cleanup=menu.addMenu("队列维护")
+        if self.mutations.isHidden():
+            for btn in (self.btn_remove,self.btn_keep,self.btn_undo):
+                if not btn.isHidden():
+                    cleanup.addAction(btn.text(),btn.click).setEnabled(btn.isEnabled())
+        cleanup.addAction("清空当前工作台队列…", self._on_clear_all_confirmed)
         anchor=self.btn_more.rect().bottomRight()
         anchor.setX(anchor.x()-menu.sizeHint().width()+1)
         menu.exec(self.btn_more.mapToGlobal(anchor))
+        menu.deleteLater()
 
     def _on_export_sorted_xps_clicked(self) -> None:
         if not self._allow_queue_export(self.get_selected_printable_records()):
@@ -4562,17 +4827,20 @@ class MainWindow(QMainWindow):
     def _on_clear_all_confirmed(self) -> None:
         if not self.records:
             return
+        self.flush_pending_search()
+        expected=[r.page_id for r in self.records]
+        hidden=len(expected)-len(self.proxy_model.visible_records())
         ans = QMessageBox.question(
             self,
             "清空当前工作台队列",
-            f"确定清空当前工作台中的 {len(self.records)} 张面单？\n"
+            f"全台共 {len(expected)} 张，含筛选隐藏的 {hidden} 张。移出可清理的面单？待核回执和锁定页保留。\n"
             "（历史打印记录与原件文件不会删除，未打印文件清空后可重新导入。）",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if ans == QMessageBox.StandardButton.Yes:
-            self._on_clear_all()
-            self.toast.info("工作台队列已清空")
+            self._on_clear_all(expected)
+            self.toast.info(self.lbl_status_left.text())
 
     # ------------------------------------------------------------------
     # 打印台账与设置页联动
@@ -4607,6 +4875,7 @@ class MainWindow(QMainWindow):
                 rec.print_status = "已确认出纸"
                 rec.selected = False
                 self.table_model.update_record_in_place(rec)
+        self.finish_book(batch_id)
         self._sync_ledger_page()
         self._update_counters_and_badges()
         self._refresh_current_drawer()
@@ -4646,6 +4915,10 @@ class MainWindow(QMainWindow):
         self.side.print_flow.invalidate()
         QTimer.singleShot(0,self._update_counters_and_badges)
         self.print_settings_store.ocr_enabled = bool(ocr_enabled)
+        if ocr_enabled:
+            self.book.wake()
+        elif self.book.scan_stop:
+            self.book.set_pause(True)
         if printer_name:
             self.print_settings_store.set(printer_name, cfg)
         else:
@@ -4836,6 +5109,12 @@ class MainWindow(QMainWindow):
     def _persist_sort_orders(self, ordered_ids: list[str]) -> None:
         if ordered_ids:
             try:
+                locked=self.shipping.print_order(self.records)
+                actual=[r.page_id for r in locked]
+                if actual!=ordered_ids:
+                    self.table_model.reorder_records(locked,emit_order=False)
+                    self.toast.warning("装箱批次已锁序，已按锁定顺序显示")
+                    ordered_ids=actual
                 self.history_db.update_page_sort_orders(ordered_ids)
             except Exception:
                 pass
@@ -4875,6 +5154,7 @@ class MainWindow(QMainWindow):
             model.append_records(restored)
             rank={r.page_id:i for i,r in enumerate(rows)}
             model.reorder_records(sorted(self.records,key=lambda r:rank.get(r.page_id,len(rank))),emit_order=False)
+        self._sync_active_hashes()
         self.side.print_flow.invalidate()
         if focus in ids and (focus in current or target):
             self.table_view.select_page_id(focus if focus in current else target,scroll=False)
@@ -4919,7 +5199,7 @@ class MainWindow(QMainWindow):
             return
         recs = self.records
         total = len(recs)
-        safe_cnt = sum(1 for r in recs if is_record_safe_printable(r) and r.batch_state=="pending" and not getattr(r,"_trial",""))
+        safe_cnt = sum(is_record_safe_printable(r) for r in recs)
         review_cnt = sum(1 for r in recs if r.needs_review and r.batch_state=="pending" and not getattr(r,"_trial",""))
         dup_cnt = sum(1 for r in recs if r.is_duplicate or r.duplicate_kind != DUPLICATE_KIND_NONE)
         unk_cnt = sum(1 for r in recs if r.batch_state == BATCH_STATE_UNKNOWN)
@@ -4930,7 +5210,7 @@ class MainWindow(QMainWindow):
         goods_count = sum(bool(r.goods_review) for r in recs)
         self.badge_goods.setText(str(goods_count))
         self.badge_safe.setToolTip("只统计打印条件，商品和发货批次须另行核对。")
-        self._status_pills["goods"].setText("商品待补")
+        self._status_pills["goods"].setText("商品待核")
         self.badge_dup.setText(str(dup_cnt))
 
         self._status_pills["unknown"].setVisible(unk_cnt > 0 or bool(self.pending_unknown_batches))
@@ -4972,7 +5252,7 @@ class MainWindow(QMainWindow):
                 self._latest_batch_id = str(latest.get("batch_id") or "")
         if hasattr(self, "btn_recent_misprint"):
             has_recent = bool(self._latest_batch_id)
-            self.btn_recent_misprint.setVisible(has_recent and runtime.formal())
+            self.btn_recent_misprint.hide()
             if has_recent:
                 self.btn_recent_misprint.setToolTip(
                     f"最近打印批次 {self._latest_batch_id} 错打处理（「这次打印不算」回退 / 换机打字确认重打）"
@@ -4988,47 +5268,40 @@ class MainWindow(QMainWindow):
             ("队列为空", "导入面单，或在打单软件中选择聚合单打印助手。" if runtime.formal() else "点上方「试用 9 张」开始演练。"),
         )
 
-        # 主 CTA 按钮动态计数
-        vis_sel, hidden_sel = self.proxy_model.visible_selected_records()
-        if vis_sel:
-            self.btn_print.setText(f"打印预检 ({len(vis_sel)})")
-        else:
-            self.btn_print.setText("确认打印")
-        risk = sum(1 for r in vis_sel if not is_record_safe_printable(r))
-        selection = f"可见已勾选 {len(vis_sel)} 张" if vis_sel else "尚未勾选可见面单"
-        if risk:
-            selection += f"  /  预检待处理 {risk} 张"
-        goods = sum(bool(r.goods_review) for r in vis_sel)
-        if goods:
-            selection += f"  /  商品待核 {goods} 张"
-        if hidden_sel:
-            selection += f"  /  筛选隐藏 {hidden_sel} 张"
-        self.print_selection.setText(selection)
-        if not runtime.formal():
-            self.btn_print.setText(f"模拟预检 ({len(vis_sel)})")
-        self.btn_print.setToolTip(f"打开打印预检 (Ctrl+P)。{selection}")
         from ..desk_queue import removed
-        selected=[r for r in vis_recs if r.selected]
+        selected,hidden_sel=self.proxy_model.selection(vis_recs)
         n=len(selected)
-        dup=sum(r.is_duplicate for r in selected)
-        self.demo.setVisible(not total and not runtime.formal() and not removed(self.history_db))
+        safe=sum(is_record_safe_printable(r) for r in selected)
+        dup=sum(bool(r.is_duplicate or r.duplicate_kind!=DUPLICATE_KIND_NONE) for r in selected)
+        pending=sum(r.product_issue=="待补识别" for r in selected)
+        goods=sum(bool(r.goods_review) and r.product_issue!="待补识别" for r in selected)
+        flow=self.side.print_flow
+        confirming=flow.snapshot is not None
+        history=removed(self.history_db)
+        self.demo.setVisible(not total and not runtime.formal() and not history)
         self.btn_keep.setVisible(bool(dup))
-        self.btn_remove.setEnabled(bool(n))
-        self.btn_print.setText("打印预检")
-        confirming=self.side.print_flow.snapshot is not None
-        self.btn_print.setEnabled(bool(n) and not confirming and not self.side.print_flow.locked)
-        self.btn_undo.setVisible(bool(removed(self.history_db)))
+        self.btn_remove.setVisible(bool(n))
+        self.btn_remove.setEnabled(bool(n) and not flow.busy())
+        self.btn_undo.setVisible(bool(history))
+        self.btn_undo.setEnabled(not flow.busy())
+        self.btn_keep.setEnabled(not flow.busy())
+        self.btn_print.setText("打印预检" if runtime.formal() else "模拟预检")
         self.btn_direct.setText("请看右栏" if confirming else f"直接打印（{n} 张）" if n else "直接打印")
-        self.btn_direct.setEnabled(bool(n) and not confirming and not self.side.print_flow.locked)
+        can_start=flow.available(selected)
+        self.btn_print.setEnabled(can_start)
+        self.btn_direct.setEnabled(can_start)
         copies=self._get_current_print_settings().copies
         self.print_title.setText(("按原件打印" if runtime.formal() else "演练 · 不出纸")+f"   {copies} 份")
-        tip=f"已选 {n} 张" if n else "勾选后按表格顺序打印"
-        if dup: tip+=f" · 含重复 {dup} 张，×N 是出现次数"
-        if goods: tip+=f" · 发货待核 {goods} 张，商品不挡打印"
-        if hidden_sel: tip+=f" · 隐藏 {hidden_sel} 张不打"
+        tip=f"勾选 {n} · 可首打 {safe}" if n else "勾选后按表格顺序打印"
+        if hidden_sel: tip+=f" · 隐藏 {hidden_sel} 不打"
+        if n-safe: tip+=f" · 需核对 {n-safe}"
+        if pending: tip+=f" · 待读 {pending}"
+        if goods: tip+=f" · 商品待核 {goods}"
+        if dup: tip+=f" · 重复 {dup}"
         self.print_selection.setText(tip)
         self.print_selection.setToolTip(tip)
-        self.btn_direct.setToolTip(tip+"。仅本次勾选授权，按原件打印，不登记发货。")
+        self.btn_print.setToolTip("Ctrl+P 核对原件、顺序和张数。"+tip)
+        self.btn_direct.setToolTip(tip+"。商品缺失可按原件打印。补打、留队和批次顺序变化需另行核对。")
         self.fit_queue_controls(self.split.queue.width())
         if hasattr(self, "lbl_status_right"):
             if vis_total > 0:

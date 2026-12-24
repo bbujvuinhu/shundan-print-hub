@@ -4,7 +4,9 @@ from PySide6.QtCore import QAbstractTableModel,QDate,QModelIndex,Qt,QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView,QComboBox,QDateEdit,QFrame,QHeaderView,
     QLabel,QLineEdit,QStackedWidget,QTableView,QVBoxLayout,QWidget,QSizePolicy)
-from .. import book, runtime
+from .. import book, runtime, book_local, book_scan
+from threading import Event
+from ..models import original_caption
 from .queue_side import action,row
 
 
@@ -33,12 +35,12 @@ class Lines(QAbstractTableModel):
         j=index.column()
         r=self.data_rows[index.row()]
         if role in (Qt.DisplayRole,Qt.ToolTipRole):
-            return (r["at"][5:] or "—",r["shop"] or "—",r["carrier"] or "—",r["tracking"] or "无号 · "+r["pid"][-6:],
+            return (r["at"][5:] or "—",r["shop"] or "—",r["carrier"] or "—",r["tracking"] or original_caption(r["pid"],r.get("page")),
                     book.detail(r["goods"]),str(r["qty"] or "—"),str(r["count"] or "—"),r["state"],
                     r["sent"][5:] or "—",r["wave"] or r["run"])[j]
         if role==Qt.TextAlignmentRole:return int(Qt.AlignVCenter|(Qt.AlignRight if j in (5,6) else Qt.AlignLeft))
         if role==Qt.ForegroundRole:
-            if j==3:return QColor("#1856BA")
+            if j==4 and not r["goods"]:return QColor("#AA5009")
             if j==7:return QColor("#AA5009" if r["issue"] else "#057A72" if r["sent"] else "#192B43")
 
 
@@ -50,17 +52,38 @@ class Book(QWidget):
         self.rows=[]
         self.cached=[]
         self.last_export=None
+        self.run=""
+        self.unfinished=set()
         v=QVBoxLayout(self)
         v.setContentsMargins(16,12,16,12)
         v.setSpacing(9)
         h=row(v)
         h.addWidget(caption("发货簿","view-title"))
-        self.tip=caption("演练簿 · 不出纸，不联网" if not runtime.formal() else "核验后自动入簿 · 发货单独登记")
+        self.tip=caption("演练簿 · 不出纸，不联网" if not runtime.formal() else "提交记录不证明出纸 · 发货单独登记")
         h.addWidget(self.tip)
         h.addStretch()
         if not runtime.formal():
             self.demo=action(h,"试用跨日样例",self.seed)
-        self.legacy=action(h,"打印记录",self.toggle)
+        self.supplement=action(h,"补识别本批",self.scan_batch)
+        self.supplement.hide()
+        self.supplement.setToolTip("本机读取本批待发空明细原件，保留已发、人工值和不可核实的页。全簿中先选一行指定批次。")
+        self.scan_stop=None
+        self.scan_job=""
+        self.scan_run=""
+        self.scan_pages=[]
+        self.scan_count=self.scan_errors=self.scan_added=0
+        self.closing=False
+        self.paused=book_scan.paused(self.db)
+        self.w.async_jobs.job_finished.connect(self.scan_result)
+        self.w.async_jobs.job_failed.connect(self.scan_result)
+        self.idle=QTimer(self,singleShot=True)
+        self.idle.timeout.connect(self.scan_next)
+        self.idle.start(1400)
+        self.retry=action(h,"重试入簿",self.retry_book)
+        self.retry.setToolTip("只校验已保存的打印回执和归档，不会提交任何打印")
+        self.retry.hide()
+        self.back=action(h,"返回待处理",self.resume,True)
+        self.legacy=action(h,"历史归档",self.toggle)
         self.stack=QStackedWidget()
         v.addWidget(self.stack,1)
         pane=QWidget()
@@ -84,6 +107,8 @@ class Book(QWidget):
         h.addWidget(self.search,1)
         self.excel=action(h,"导出当前结果",lambda:self.export("xlsx"),True)
         self.txt=action(h,"纯单号",lambda:self.export("txt"))
+        self.txt.setToolTip("导出当前筛选结果的全部单号，忽略行选择")
+        self.excel.setToolTip("导出当前筛选结果，忽略行选择")
         self.custom=QWidget()
         line=QVBoxLayout(self.custom)
         line.setContentsMargins(0,0,0,0)
@@ -133,6 +158,7 @@ class Book(QWidget):
         self.table.setStyleSheet("QTableView{background:white;border:1px solid #cfdaea;border-radius:6px;selection-background-color:#e4edfc;selection-color:#192B43} QTableView::item{border-bottom:1px solid #e9edf4;padding:0 5px} QHeaderView::section{padding:0 5px}")
         self.table.selectionModel().selectionChanged.connect(self.details)
         self.table.doubleClicked.connect(self.original)
+        self.table.setToolTip("单击选择，双击查看原件。按住 Ctrl 或 Shift 可多选。")
         v.addWidget(self.table,1)
         self.info=caption("")
         self.info.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
@@ -147,6 +173,7 @@ class Book(QWidget):
         self.show_page=action(h,"看原件",self.original)
         self.reverse=action(h,"撤销发货登记",lambda:self.change(True))
         self.send=action(h,"登记已发",lambda:self.change(False),True)
+        self.axis.currentIndexChanged.connect(self.leave_run)
         self.search.textChanged.connect(self.filter)
         self.axis.currentIndexChanged.connect(self.filter)
         self.mode=0
@@ -159,10 +186,12 @@ class Book(QWidget):
     def showEvent(self,e):
         super().showEvent(e)
         self.timer.start()
+        self.scan_controls()
 
     def hideEvent(self,e):
         self.timer.stop()
         super().hideEvent(e)
+        if not self.closing:self.scan_controls()
 
     def stamp(self):
         with self.db.batch_transaction(read_only=True) as c:
@@ -170,7 +199,7 @@ class Book(QWidget):
 
     def poll(self):
         if self.stack.currentIndex()==0 and self.stamp()!=getattr(self,"last",None):
-            self.refresh()
+            self.refresh(preserve=True)
 
     def resizeEvent(self,e):
         super().resizeEvent(e)
@@ -182,9 +211,179 @@ class Book(QWidget):
         self.table.setColumnHidden(0,tight and bool(self.axis.currentIndex()))
         self.table.horizontalHeader().setSectionResizeMode(4,QHeaderView.Stretch)
 
+    def shutdown(self):
+        self.closing=True
+        self.idle.stop()
+        self.timer.stop()
+        if self.scan_stop:self.scan_stop.set()
+
+    def wake(self):
+        if not self.closing and not self.scan_stop and runtime.formal():
+            self.idle.start(1000)
+
+    def set_pause(self,value):
+        if not runtime.formal():return
+        if value and self.scan_stop:self.scan_stop.set()
+        book_scan.pause(self.db,value)
+        self.paused=value
+        if not value:self.wake()
+        self.details()
+
+    def toggle_scan(self):
+        self.set_pause(not self.paused)
+
+    def scan_controls(self):
+        stop=self.scan_stop
+        active=bool(stop or self.paused)
+        if self.paused:
+            title="已暂停 · 继续补读"
+        elif stop:
+            title=f"暂停补读 {self.scan_count}/{len(self.scan_pages)}"
+        else:
+            title="补识别本批"
+        buttons=[self.w.scan_toggle,getattr(getattr(self.w,"home",None),"scan_toggle",None)]
+        for btn in buttons:
+            if btn is None:continue
+            btn.setText(title)
+            btn.setVisible(active and not self.isVisible())
+            btn.setToolTip("发货簿待发空明细，仅本机。暂停状态在重启后保留。")
+        self.supplement.setText(title)
+        self.supplement.setEnabled(not stop or not stop.is_set())
+        if active:self.supplement.show()
+
+    def scan_batch(self):
+        if self.scan_stop or self.paused:
+            self.toggle_scan()
+            return
+        selected={r["run"] for r in self.choice()}
+        run=self.run or (next(iter(selected)) if len(selected)==1 else "")
+        if not run or not runtime.formal():return
+        self.begin_scan(run,True)
+
+    def begin_scan(self,run,manual):
+        if self.closing or self.scan_stop or self.paused:return
+        self.scan_pages=book_scan.candidates(self.db,run,manual)
+        if not self.scan_pages:
+            if manual:self.w.lbl_status_left.setText("本批没有未读的待发空明细。已读空白页请查原件。")
+            return
+        self.scan_run=run
+        self.manual=manual
+        self.scan_stop=Event()
+        self.scan_count=self.scan_added=self.scan_errors=0
+        self.scan_controls()
+        self.scan_next()
+
+    def scan_progress(self,extra=""):
+        if not self.scan_stop:return
+        self.scan_controls()
+        text=(f"本机补读 {self.scan_count}/{len(self.scan_pages)}　已补 {self.scan_added} 页　"
+              f"待核 {self.scan_count-self.scan_added-self.scan_errors} 页　异常 {self.scan_errors} 页　{extra}")
+        if self.run==self.scan_run:
+            self.period_label.setText(text)
+        self.supplement.setToolTip(text+" · "+self.scan_run)
+
+    def scan_next(self):
+        if self.closing or self.scan_job or not runtime.formal():return
+        w=self.w
+        jobs=w.async_jobs
+        if self.scan_stop and (self.scan_stop.is_set() or self.scan_count>=len(self.scan_pages)):
+            label="已暂停" if self.paused else "已停止本批补读" if self.scan_stop.is_set() else "本机补读完成"
+            summary=f"{label} · 已补 {self.scan_added} 页，待核 {self.scan_count-self.scan_added-self.scan_errors} 页，异常 {self.scan_errors} 页"
+            self.scan_stop=None
+            self.scan_pages=[]
+            self.scan_controls()
+            if self.isVisible():
+                self.refresh(preserve=True)
+                self.details()
+                if self.run==self.scan_run:
+                    self.w.lbl_status_left.setText(summary)
+                    self.filter_caption(summary)
+            self.wake()
+            return
+        if self.paused:
+            self.scan_controls()
+            return
+        if not self.scan_stop:
+            if not w.print_settings_store.ocr_enabled:return
+            run=book_scan.next_run(self.db)
+            if run:self.begin_scan(run,False)
+            return
+        if (not self.manual and not w.print_settings_store.ocr_enabled):
+            self.set_pause(True)
+            self.idle.start(1)
+            return
+        if (w.intake.busy or w.intake.link or jobs.recognition_depth() or jobs.recognition_paused()
+                or jobs.busy or w._ocr_rows or w.side.print_flow.busy() or w.side.print_flow.snapshot is not None
+                or w.reader.job or getattr(w._tcp_receiver,"has_active_transfer",False)
+                or not w.side.edit_box.isHidden() or w.table_model.mutations_paused):
+            self.scan_progress("优先接单、核对和打印")
+            self.idle.start(420)
+            return
+        self.scan_progress()
+        aid=self.scan_pages[self.scan_count]
+        stop=self.scan_stop
+        self.scan_job=jobs.submit_dispatch(lambda:book_scan.read_one(self.db,aid,stop))
+
+    def filter_caption(self,summary):
+        self.period_label.setText(summary+f"　·　本批首打 {self.totals['printed']} 包 / 有明细 {self.totals['goods']} 件")
+
+    def scan_result(self,jid,kind,result):
+        if self.closing or not self.scan_job or jid!=self.scan_job:return
+        self.scan_job=""
+        if result not in ("已补","待核","保留","停止","异常"):
+            # A worker failed before it could record the claim. Require explicit resume.
+            self.set_pause(True)
+        if result!="停止":
+            self.scan_count+=1
+            self.scan_added+=int(result=="已补")
+            self.scan_errors+=int(result not in ("已补","待核","保留"))
+        self.scan_progress()
+        self.idle.start(180)
+
+    def resume(self):
+        w=self.w
+        w.side.dismiss()
+        w.set_drawer_visible(False,user_action=False)
+        w.edt_search.clear()
+        w.flush_pending_search()
+        w.proxy_model.reset_filters()
+        w.proxy_model.set_status_filter("work")
+        w._sync_status_pills_ui("work")
+        w.switch_page(0)
+        w.table_view.setFocus()
+
+    def retry_book(self):
+        for bid in list(self.unfinished):
+            self.w.finish_book(bid)
+
+    def leave_run(self,*args):
+        self.run=""
+        self.quick[3].setText("全部")
+
+    def focus_run(self,bid):
+        self.stack.setCurrentIndex(0)
+        self.legacy.setText("历史归档")
+        self.axis.setCurrentIndex(0)
+        self.search.clear()
+        self.period(3)
+        self.run=bid
+        self.quick[3].setText("全簿")
+        self.quick[3].setChecked(False)
+        self.quick[3].setStyleSheet("")
+        self.filter()
+        self.table.setFocus()
+
+    def show_prints(self):
+        """After a new print, leave the legacy archive and clear stale constraints once."""
+        self.stack.setCurrentIndex(0)
+        self.legacy.setText("历史归档")
+        self.axis.setCurrentIndex(0)
+        self.search.clear()
+        self.period(0)
+
     def toggle(self):
         self.stack.setCurrentIndex(1-self.stack.currentIndex())
-        self.legacy.setText("返回发货簿" if self.stack.currentIndex() else "打印记录")
+        self.legacy.setText("返回发货簿" if self.stack.currentIndex() else "历史归档")
         if not self.stack.currentIndex():self.refresh()
 
     def seed(self):
@@ -195,6 +394,7 @@ class Book(QWidget):
         self.w.lbl_status_left.setText("演练 · 昨天茶杯首打 1 包，今天补打并登记发出 2 件。切换「按发货时间」查看。")
 
     def period(self,i):
+        self.leave_run()
         self.mode=i
         for j,b in enumerate(self.quick):
             b.setChecked(i==j)
@@ -202,10 +402,28 @@ class Book(QWidget):
         self.custom.setVisible(i==4)
         self.refresh()
 
-    def refresh(self):
+    def refresh(self,preserve=False):
+        # Only an unchanged, previously selected receipt can remain selected across a poll.
+        picked={r["aid"]:r for r in self.choice()} if preserve else {}
+        scroll=self.table.verticalScrollBar()
+        offset=scroll.value()
         self.last=self.stamp()
-        self.cached=book.snapshot(self.db)
+        current=book.snapshot(self.db)
+        if preserve and self.cached==current:return
+        self.cached=current
         self.filter()
+        if preserve:
+            from PySide6.QtCore import QItemSelectionModel
+            selection=self.table.selectionModel()
+            selection.blockSignals(True)
+            try:
+                for i,r in enumerate(self.rows):
+                    if picked.get(r["aid"])==r:
+                        selection.select(self.model.index(i,0),QItemSelectionModel.Select|QItemSelectionModel.Rows)
+            finally:
+                selection.blockSignals(False)
+            scroll.setValue(offset)
+            self.details()
 
     def filter(self,*args):
         now=QDate.currentDate()
@@ -216,14 +434,17 @@ class Book(QWidget):
             a=now.addDays((0,-1,-6)[self.mode]).toString(fmt)
             b=now.addDays(-int(self.mode==1)).toString(fmt)
         shipped=bool(self.axis.currentIndex())
-        self.rows=book.select(self.cached,a,b,"sent" if shipped else "at",self.search.text())
+        scope=self.cached
+        if self.run:
+            scope=[r for r in scope if r["run"]==self.run or any(h[1]==self.run for h in r["history"])]
+        self.rows=book.select(scope,a,b,"sent" if shipped else "at",self.search.text())
         self.model.beginResetModel()
         self.model.data_rows=self.rows
         self.model.endResetModel()
         self.table.scrollToTop()
         self.table.setColumnHidden(8,self.width()<1090 and not shipped)
         self.table.setColumnHidden(0,self.width()<1090 and shipped)
-        self.totals=t=book.counts(self.rows)
+        self.totals=t=book.counts(self.rows,self.run)
         for i,title in enumerate(("其中已打印","待发","期间已发","已发商品","缺件数") if shipped else
                                  ("首打","待发","其中已发","已发商品","异常或缺件数")):
             self.labels[i].setText(title)
@@ -234,6 +455,16 @@ class Book(QWidget):
         self.scope="  ·  ".join(x for x in (self.axis.currentText(),(a+(" 至 "+b if a!=b else "")) or "全部日期",self.search.text()) if x)
         self.period_label.setText(("开始日期应早于或等于截止日期" if a>b else
             f"{self.scope[:62]}    /    {len(self.rows)} 行，关联补打 {t['repeat']} 次，不增加包件    ·    缺件数仍计包，异常不计"))
+        if self.run:
+            good=[r for r in self.rows if not r["issue"] and r["printed"] and r["run"]==self.run]
+            missing=sum(not r["goods"] for r in good)
+            other=sum(bool(r["issue"] or not r["printed"]) for r in self.rows)
+            units=sum(r["qty"] for r in good)
+            self.scope="本批 "+self.run
+            self.period_label.setText(f"本批首打 {len(good)} 包 / {units} 件　商品待补 {missing} 包　补打 {t['repeat']} 次　待核 {other} 页　·　{self.run}")
+            self.period_label.setToolTip("点击全簿恢复全部日期和批次。未成功或待核页留在工作台，请核实后处理。")
+        else:
+            self.period_label.setToolTip("")
         self.excel.setEnabled(bool(self.rows))
         self.txt.setEnabled(bool(self.rows))
         self.details()
@@ -244,10 +475,20 @@ class Book(QWidget):
     def details(self,*args):
         rows=self.choice()
         self.selected.setText(f"已选 {len(rows)} 行")
+        self.scan_controls()
+        if self.scan_stop or self.paused:
+            self.scan_progress()
+        else:
+            selected={r["run"] for r in rows}
+            run=self.run or (next(iter(selected)) if len(selected)==1 else "")
+            self.supplement.setVisible(bool(run and runtime.formal() and any(
+                r["run"]==run and book_scan.eligible(r) for r in self.cached)))
         self.send.setEnabled(any(r["state"]=="待发" for r in rows))
         self.reverse.setEnabled(any(r["state"]=="已发" for r in rows))
         self.show_page.setEnabled(len(rows)==1 and bool(rows[0]["file"]))
-        text="暂无匹配记录，可更换日期或清空搜索。" if not self.rows else "选择一行看货品与回执，按住 Ctrl 或 Shift 多选。登记仅写本机，锁定批次须整批选择。"
+        missing=len(rows)==1 and not rows[0]["goods"] and rows[0]["state"]=="待发"
+        self.show_page.setText("看原件 / 补录" if missing else "看原件")
+        text="暂无匹配记录，可更换日期或清空搜索。" if not self.rows else "单击选行，双击看原件。按住 Ctrl 或 Shift 多选。登记仅写本机，锁定批次须整批选择。"
         if len(rows)==1:
             r=rows[0]
             text=f"{r['tracking'] or r['pid']}　{r['wave']}  {book.detail(r['goods'])}　{r['proof']} ×{r['copies']} 份　{r['run']}　首打 {r['at'] or '—'}"
@@ -276,13 +517,13 @@ class Book(QWidget):
             self.info.setText("原页已缺失或版本变化，无法回查。")
             return
         self.w.switch_page(0)
-        self.w.side.original(r["pid"],ledger=True)
+        self.w.side.original(r["pid"],ledger=True,entry=r if book_local.eligible(r) else None)
 
     def export(self,ext):
         try:
             target=self.w.dirs["exports"]/("发货簿-"+datetime.now().strftime("%Y%m%d-%H%M%S-%f")+"."+ext)
             target.parent.mkdir(exist_ok=True,parents=True)
-            n=book.export(self.rows,target,self.tip.text()+"  "+self.scope,"sent" if self.axis.currentIndex() else "at")
+            n=book.export(self.rows,target,self.tip.text()+"  "+self.scope,"sent" if self.axis.currentIndex() else "at",self.run)
             self.last_export=target
             self.w.lbl_status_left.setText(f"已导出 {n} 行 · {target}")
             self.info.setText(str(target))

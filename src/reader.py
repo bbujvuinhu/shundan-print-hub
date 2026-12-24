@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 from . import goods_review, runtime, reading_cloud, reading_memory as memory
 from .models import ProductItem
+from .product_evidence import eq,canonical,in_list,bad_sum
 from .page_evidence import inspect
 from .reading_source import Line, LABEL, NAMES, caption, match
 from .review_edit import identity
@@ -69,7 +70,7 @@ def display(item,fields):
     if "specification" in fields and (item.specification or len(fields)==1):
         values.append(item.specification or "规格未确定")
     text=" · ".join(values)
-    if "quantity" in fields:text+=f" × {item.quantity} 件" if item.quantity else " · 数量未确定"
+    if "quantity" in fields:text+=f" × {item.quantity} {item.unit or '件'}" if item.quantity else " · 数量未确定"
     if "sku" in fields and (item.sku or len(fields)==1):text+=" · SKU "+(item.sku or "未确定")
     return text.lstrip(" ·")
 
@@ -82,12 +83,19 @@ def combine(base,lines,fields):
     if len(values)>16:return items,"商品行过多"
     if any(i.name.strip() in ("件","合计","共计","总计") for i in items):
         return items,"原记录只有单位或汇总，请核对原件"
-    keys=[(x.name,x.specification) for x in values]
+    keys=[(x.name,canonical("specification",x.specification)) for x in values]
     if len(set(keys))!=len(keys):return items,"同款重复，数量待核"
+    for group in (items,values):
+        aliases={}
+        for item in group:
+            if not item.sku:continue
+            key=canonical("sku",item.sku)
+            if aliases.setdefault(key,item.sku)!=item.sku:
+                return items,"多款 SKU 归属不唯一"
     if not items:
         items=[ProductItem() for _ in values]
         pairs=zip(items,values)
-    elif [(x.name,x.specification,x.sku,x.quantity) for x in items]==[(x.name,x.specification,x.sku,x.quantity) for x in values]:
+    elif [(x.name,x.specification,x.sku,x.quantity,x.unit) for x in items]==[(x.name,x.specification,x.sku,x.quantity,x.unit) for x in values]:
         return items,""
     elif len(items)==len(values)==1:
         pairs=[(items[0],values[0])]
@@ -96,16 +104,22 @@ def combine(base,lines,fields):
         pairs=[]
         used=set()
         for it in items:
-            hits=[j for j,x in enumerate(values) if (it.sku and it.sku==x.sku
-                  and (not it.specification or not x.specification or it.specification==x.specification)) or
-                  (it.name and it.name==x.name and it.specification and it.specification==x.specification)]
+            hits=[j for j,x in enumerate(values) if
+                  (it.sku and eq("sku",it.sku,x.sku) and (not it.specification or not x.specification
+                    or eq("specification",it.specification,x.specification))) or
+                  (it.name and it.name==x.name and it.specification and eq("specification",it.specification,x.specification))]
+            if not hits and it.sku:
+                # Report the specific differing field for a unique SKU, never join on row order.
+                hits=[j for j,x in enumerate(values) if eq("sku",it.sku,x.sku)]
             if len(hits)!=1 or hits[0] in used:return items,"多款无法唯一归属"
             used.add(hits[0])
             pairs.append((it,values[hits[0]]))
     for old,new in pairs:
+        if old.unit and new.unit and old.unit!=new.unit:return items,"单位不一致"
+        if 'quantity' in fields and not old.unit and not old.quantity and new.unit and new.quantity:old.unit=new.unit
         for k in NAMES:
             left,right=getattr(old,k),getattr(new,k)
-            if left not in ("",None) and right not in ("",None) and left!=right:
+            if left not in ("",None) and right not in ("",None) and not eq(k,left,right):
                 return items,f"{LABEL[k]}不一致（{left} / {right}）"
             if k in fields and left in ("",None) and right not in ("",None):
                 setattr(old,k,right)
@@ -142,6 +156,7 @@ class Decision:
     local_hint: str=field(default="",repr=False)
     technical: list=field(default_factory=list)
     triplet: tuple=field(default=(),repr=False)
+    goods_warning: str=""
     def trace(self):
         if self.attempts:
             return f"请求 {self.attempts} 次 · 收到响应 {self.responses} 次" + (" · 另有缓存" if self.cache_hits else "")
@@ -167,6 +182,11 @@ def proof(page):
         if any(caption(w.text) for w in page.goods()):
             return [],"另有商品行，待核归属"
         return [Line(item,f"{page.size_source} · 跨行商品与合计核对") for item in sized.items],""
+    from .product_evidence import count_marker
+    counted=[w for w in page.words if w.role=="商品/数量" and count_marker(w.text)]
+    if counted and (len(page.goods())!=1 or len(counted)!=1 or counted[0].box[1]>=840
+                    or counted[0].box[3]>865 or counted[0].score<.95):
+        return [],"计件归属或商品区待核"
     lines=[]
     for j,w in enumerate(page.words,1):
         if w.role!="商品/数量" or w.box[1]>=865:continue
@@ -176,6 +196,8 @@ def proof(page):
         if not item or not .95<=w.score<=1:
             return [],"商品行不完整或置信度低"
         lines.append(Line(item,f"{w.source} 第 {j} 行 · 坐标 {','.join(map(str,w.box))}"))
+    if bad_sum(getattr(page,'totals',[]),[x.item for x in lines]):
+        return [],"商品明细与合计件数不一致"
     return lines,""
 
 
@@ -241,6 +263,11 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
                     else:d.evidence.append("未见明确广告")
 
             local,uncertain=proof(page)
+            if uncertain.startswith("计件归属"):
+                return d.reject(uncertain)
+            if not local and getattr(page,"totals",None) and page.goods():
+                d.cloud_status="未调用 · 商品明细或合计待核"
+                return d.reject(uncertain or "商品明细与合计待核")
             from .mdparse import DETAIL_NOTICE
             if (not ref and not r.items and not r.erp_product and not local and not page.goods()
                     and not getattr(page, "size_block", None)
@@ -296,7 +323,7 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
               and api is not None and not protected(r) and unique and ver and q.fields and q.fill
               and not d.local_hint and goods_review.match_line(page.visible)):
             from .reading_cloud import corroborate
-            from .recognition_cloud import CloudError,EvidenceError
+            from .recognition_cloud import CloudError,EvidenceError,ProcessedCrop
             activity=getattr(api,"activity",lambda:(0,0))
             received=getattr(api,"received",lambda:0)
             sent,cached=activity()
@@ -330,10 +357,13 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
                 stage=getattr(api,"image_stage",lambda:"商品核对")()
                 if not d.attempts:stage=stage.removesuffix(" 附图")
                 d.cloud_status=prefix+" · "+stage+" · "+reason
+                if isinstance(exc,ProcessedCrop):
+                    # Losing session cache must not turn a rejected answer into a local write.
+                    return d.reject("已有回执，未能重核，待核对")
                 if isinstance(exc,EvidenceError):
                     return d.reject("商品响应无效，已保留原值")
                 if "冲突" in reason or "不符" in reason or "没有逐字证据" in reason:
-                    return d.reject("云端与原件证据冲突，保留原值")
+                    return d.reject(reason if "冲突" in reason else "云端与原件证据冲突，保留原值")
                 if cancel.is_set() or getattr(api,"reading_token",None)!=token:
                     return d.reject("已取消或授权已撤销",True)
                 d.evidence.append("云端未通过，保留本机结果")
@@ -371,7 +401,7 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
         sized_only=bool(page and getattr(page,"size_block",None) and not ref and q.fields==GAPS)
         if not all(i.name or (sized_only and i.sku and i.specification and i.quantity) for i in final):
             return d.reject("缺少可核实品名")
-        if r.sku and any(i.sku and i.sku not in r.sku.split(",") for i in final):
+        if r.sku and any(i.sku and not in_list(i.sku,r.sku) for i in final):
             return d.reject("SKU 不一致")
         if final!=r.items:
             for x in final:

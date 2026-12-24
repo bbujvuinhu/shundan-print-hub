@@ -8,7 +8,7 @@ from PySide6.QtCore import QTimer,Qt
 from PySide6.QtTest import QTest
 from src.ui.dialogs import PrintVerificationDialog,ReprintConfirmDialog
 from tests.conftest import formal_session
-from tests.test_live091 import win,create,idle,output,BatchPrintConfirmDialog
+from tests.test_live091 import win,create,idle,output,BatchPrintConfirmDialog,pick_current
 from src.incoming import Arrival
 from src.ui.accept091 import wait,until
 from src import runtime,isolated_guard,manifest,printer_manager
@@ -204,6 +204,7 @@ def done(w,d):
 def test_arch_basic(win,monkeypatch,route,mode):
     w=win
     d,opt=setup(w,monkeypatch,mode+"-"+route)
+    pick_current(w.home)
     if mode=="replace":
         def swap(dlg):
             r=dlg._locked_records[0]
@@ -255,16 +256,25 @@ def reprint_controls(w,d,opt,mp):
 def misprint(w,d):
     if w.on_home():w.switch_page(0)
     wait(35)
-    b=w.btn_recent_misprint
-    d["events"].append(["recent",b.isVisible(),b.isEnabled(),w._latest_batch_id])
-    assert b.isVisible() and b.isEnabled()
-    QTest.mouseClick(b,Qt.MouseButton.LeftButton)
+    from PySide6.QtWidgets import QApplication,QMenu
+    if w.book.isVisible():w.book.back.click()
+    def choose_recent():
+        menu=QApplication.activePopupWidget()
+        assert isinstance(menu,QMenu)
+        action,=[x for x in menu.actions() if "最近批次错打" in x.text()]
+        d["events"].append(["recent",action.isVisible(),action.isEnabled(),w._latest_batch_id])
+        assert action.isVisible() and action.isEnabled()
+        menu.close()
+        action.trigger()
+    QTimer.singleShot(65,choose_recent)
+    QTest.mouseClick(w.btn_more,Qt.MouseButton.LeftButton)
     drain(w)
 
 @pytest.mark.parametrize("mode",["same","swap","ledger","undo","pending"])
 def test_arch_reprint(win,monkeypatch,mode):
     w=win
     d,opt=setup(w,monkeypatch,"reprint-"+mode)
+    pick_current(w.home)
     reprint_controls(w,d,opt,monkeypatch)
     if mode=="pending":opt["verify"]=dict(ok=False,state="timeout",detail="no final result")
     press(w,d,"home")
@@ -307,6 +317,7 @@ def test_arch_barrier(win,monkeypatch,case):
     from src import async_jobs
     w=win
     d,opt=setup(w,monkeypatch,case)
+    pick_current(w.home)
     first,second=case.split("-")[:2]
     entered=threading.Event()
     release=threading.Event()
@@ -341,6 +352,7 @@ def test_arch_windows(win,monkeypatch,step):
     w=win
     ns=(7,"raw",5) if step=="partial" else (7,) if step in ("omit","order","reorder") else (5,)
     d,opt=setup(w,monkeypatch,step,ns)
+    pick_current(w.home)
     db=w.history_db
     class StopHere(Exception):pass
     def cut(*a,**kw):raise StopHere("synthetic interruption at "+step)
@@ -391,6 +403,7 @@ def test_arch_windows(win,monkeypatch,step):
 def test_arch_unknown_confirm(win,monkeypatch,route):
     w=win
     d,opt=setup(w,monkeypatch,"confirm-"+route)
+    pick_current(w.home)
     opt["verify"]=dict(ok=False,state="timeout",detail="synthetic verifier timeout")
     press(w,d,route)
     drain(w)
@@ -408,6 +421,7 @@ def test_arch_unknown_confirm(win,monkeypatch,route):
 def test_arch_timeline(win,monkeypatch,case):
     w=win
     d,opt=setup(w,monkeypatch,case)
+    pick_current(w.home)
     reprint_controls(w,d,opt,monkeypatch)
     if case in ("late-old","late-success"):
         opt["verify"]=dict(ok=False,state="timeout",detail="synthetic timeout")
@@ -467,6 +481,7 @@ def test_arch_timeline(win,monkeypatch,case):
 def test_arch_positive(win,monkeypatch,case):
     w=win
     d,opt=setup(w,monkeypatch,case,("raw",) if "raw" in case else (5,))
+    pick_current(w.home)
     r=w.records[0]
     if case=="same-path":
         from src.incoming import freeze
@@ -526,6 +541,7 @@ def marker(case):
 def test_arch_stage(win,monkeypatch,case):
     w=win
     d,opt=setup(w,monkeypatch,"stage-"+case,(7,"raw",5) if case=="partial" else (5,))
+    pick_current(w.home)
     def cut(*a,**kw):raise RuntimeError("cut-"+case)
     if case=="intent":
         from src import label_output
@@ -573,6 +589,7 @@ def test_arch_boot(formal_session,monkeypatch,case):
 def test_arch_change(win,monkeypatch,case):
     w=win
     d,opt=setup(w,monkeypatch,case,(7,) if case=="order-legacy" else (5,))
+    pick_current(w.home)
     if case=="denied":opt["deny"]=True
     if case=="cross":
         r=w.records[0]
@@ -630,6 +647,7 @@ def test_arch_cap(win,monkeypatch):
     from datetime import datetime,timedelta
     w=win
     d,opt=setup(w,monkeypatch,"limit")
+    pick_current(w.home)
     opt["verify"]=dict(ok=False,state="timeout",detail="forced")
     press(w,d,"home")
     drain(w)
@@ -665,6 +683,7 @@ def test_arch_cap(win,monkeypatch):
 def test_arch_mixed_auth(win,monkeypatch):
     w=win
     d,opt=setup(w,monkeypatch,"mixed",(7,))
+    pick_current(w.home)
     for i,r in enumerate(w.records):
         r.selected=i<3
         if i==1:r.is_duplicate=True
@@ -684,6 +703,7 @@ def test_arch_dual(win,monkeypatch):
     from src import async_jobs
     w=win
     d,opt=setup(w,monkeypatch,"dual")
+    pick_current(w.home)
     origin=async_jobs.execute_batch_print
     barrier=threading.Barrier(2)
     d["races"]=[]
@@ -712,6 +732,7 @@ def test_arch_dual(win,monkeypatch):
 def test_arch_checks(win,monkeypatch,case):
     w=win
     d,opt=setup(w,monkeypatch,case,("raw",) if case=="raw-guard" else (5,))
+    pick_current(w.home)
     db=w.history_db
     if case in ("receipt-repeat","prior-legacy"):
         monkeypatch.setattr(db,"update_batch_verification",lambda *a,**kw:None)
@@ -757,6 +778,7 @@ def test_arch_checks(win,monkeypatch,case):
 def test_arch_fallbacks(win,monkeypatch,case):
     w=win
     d,opt=setup(w,monkeypatch,"check-"+case,(7,) if "moved" in case else (5,))
+    pick_current(w.home)
     if case=="prior-confirm":
         original=w.history_db.update_batch_verification
         monkeypatch.setattr(w.history_db,"update_batch_verification",lambda *a,**kw:None)

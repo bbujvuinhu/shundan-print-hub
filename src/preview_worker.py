@@ -831,6 +831,19 @@ def get_default_preview_worker() -> PersistentWpfPreviewWorker:
         return _DEFAULT_WORKER
 
 
+def release_pages(records):
+    with _DEFAULT_WORKER_LOCK:
+        worker = _DEFAULT_WORKER
+    if not worker:
+        return
+    ids = {r.page_id for r in records}
+    ids.update(f"{Path(r.source_path).resolve()}#p{r.page_index}" for r in records)
+    with worker._cache_lock:
+        for key in list(worker._cache):
+            if key[0][0] in ids:
+                del worker._cache[key]
+
+
 def shutdown_default_preview_worker() -> None:
     """关闭进程级默认共享常驻 WPF 预览渲染器。"""
     global _DEFAULT_WORKER

@@ -50,6 +50,13 @@ def make_page_id(file_sha256: str, page_index_0based: int) -> str:
     return f"pg_{digest[:16]}_{idx:04d}"
 
 
+def original_caption(pid: str, page_index: int | None = None) -> str:
+    """Short human-readable reference only. Never use as a lookup key."""
+    prefix,_,suffix=str(pid or "").rpartition("_")
+    page=page_index or (int(suffix)+1 if suffix.isdigit() else 1)
+    return f"原件 · {prefix.removeprefix('pg_')[:8]}-{page}"
+
+
 def ensure_record_page_id(rec: "WaybillRecord") -> str:
     """确保记录拥有稳定的 page_id；有 file_sha256 时严格遵循不可变公式，否则按元数据派生。"""
     if rec.page_id:

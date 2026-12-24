@@ -118,11 +118,15 @@ def extract(rec,d):
     imgs=extract_page_images_with_names(raw,part,xml)
     symbols=set()
     uncertain=False
+    thin=False
     for _,data in imgs:
         for txt,fmt in decode_barcodes_from_image_bytes(data):
             if is_valid_tracking_no(txt):symbols.add(txt.upper())
         im=imgs.open(data)[0]
-        if im is None or im.width<180 or im.height<90 or im.height<im.width*.22:continue
+        if im is None or im.width<180:continue
+        if im.height<90 or im.height<im.width*.22:
+            thin |= im.height>=36
+            continue
         d.ocr+=1
         results,low=raster_lines(im)
         lines.extend(results)
@@ -138,6 +142,7 @@ def extract(rec,d):
     conflict=len(codes)>1 or bool(tn and rec.tracking_no and tn!=rec.tracking_no.upper())
     if conflict or not is_valid_tracking_no(tn):tn=""
     items=[]
+    incomplete=False
     for text in lines:
         if PHONE.search(text) or NOISE.search(text) or UNSAFE.search(text):continue
         if not LABEL.match(text) and not re.search(r"[×*【]\s*\d+",text):continue
@@ -146,6 +151,31 @@ def extract(rec,d):
             from .reading_source import caption
             it=caption(text)
         if it and not re.search(r"^\d+(?:\.\d+)?$",it.name):items.append(it)
+        elif LABEL.match(text):incomplete=True
+    from .product_evidence import totals,bad_sum
+    from .size_lines import block
+    sized=block(lines,(rec.recipient,rec.address,rec.privacy_phone,rec.tracking_no))
+    if (not items and not uncertain and not conflict and
+            (sized is not None or (thin and not incomplete and len(imgs)==1))):
+        from . import reader
+        page=reader.inspect(rec)
+        d.ocr+=page.calls
+        proof,why=reader.proof(page)
+        if page.separate_detail:lines.append("商品详单另出")
+        goods=page.goods()
+        strict_strip=(thin and len(goods)==1 and len(proof)==1 and goods[0].source=="CPU" and
+                      450<=goods[0].box[1]<=790 and goods[0].score>=.98 and
+                      LABEL.match(goods[0].text) and not any(w.role=="广告" for w in page.words))
+        if not page.note and not page.separate_detail and proof and not why and (
+                (sized is not None and getattr(page,"size_block",None)) or strict_strip):
+            items=[x.item for x in proof]
+            incomplete=False
+    if bad_sum(totals(lines),items):
+        items=[]
+        d.goods_warning="商品明细与合计件数不一致或不全"
+    elif incomplete and items:
+        items=[]
+        d.goods_warning="商品行未读全，未补写"
     addr=address(lines)
     if not addr and not conflict and not any(ADDR.match(t) for t in lines) and (b"Path" in xml or imgs):
         addr=rendered_address(raw,rec.page_index,d)
@@ -189,26 +219,29 @@ def read_original(r,d,db,cancel,fill,unique,ref):
         if waiting:missing.insert(0,WAIT)
         if low:missing.append("图像有低置信字段")
         if missing:d.reason="、".join(missing)+("未读全" if missing!=[WAIT] else "")
+        if d.goods_warning and not items:d.reason=d.goods_warning
         if not any(x!=UNKNOWN for x in d.triplet):
             d.failed=True
             return d.reject("原页未读到可靠字段")
         if items and r.items:
             _,why=reader.combine(r.items,[reader.Line(x,"") for x in items],reader.NAMES)
             if why:
-                d.reason="原件与现有商品不一致，保留记录"
+                d.reason="原件与现有商品"+why.split("（",1)[0]+"，保留记录"
                 return d
         if fill and items and all(i.quantity for i in items) and not low and tn and not r.detail.get("pages"):
             if not d.ver or reader.protected(r):
                 if not r.items:d.reason="已确认或占用，保留原记录"
             else:
                 final,why=reader.combine(r.items,[reader.Line(x,"") for x in items],reader.NAMES)
-                if why or (r.sku and any(x.sku and x.sku not in re.split("[,、]",r.sku) for x in final)):
+                from .product_evidence import in_list
+                if why or (r.sku and any(x.sku and not in_list(x.sku,r.sku) for x in final)):
                     d.reason="原件与记录不一致，未补写"
                 elif final!=r.items:
                     for x in final:
                         matched=[i for i in items if (x.name,x.sku,x.specification)==(i.name,i.sku,i.specification)]
                         if len(matched)==1 and not x.unit: x.unit=matched[0].unit
-                        x.text=" ".join(filter(None,(x.name,x.sku,x.specification,f"×{x.quantity}{x.unit or '件'}")))
+                        if not x.text:
+                            x.text=" ".join(filter(None,(x.name,x.sku,x.specification,f"×{x.quantity}{x.unit or '件'}")))
                     d.proposed=final
                     d.evidence=["三行读取 · 仅补商品空项"]
         return d

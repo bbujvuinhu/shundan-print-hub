@@ -21,6 +21,47 @@ def run(w, app):
             assert widget.grab().save(str(out / (name+".png")))
         w.resize(*( (1092, 540) if float(os.environ.get("QT_SCALE_FACTOR","1"))>1 else (1366,720)))
         take("启动")
+        if (out/"batch.test").is_file():
+            from .guarded_batch import exercise as batch
+            batch(w,app,out,take)
+        if (out/"reopen.test").is_file():
+            assert w.fast.isChecked() == (out/"fast.test").is_file()
+            assert len(w.records)==(120 if (out/"stream.test").exists() else 104)
+            assert not w.async_jobs.recognition_depth()
+            take("重开")
+        if (out/"speed.test").is_file():
+            from ..ocr_benchmark import report
+            from PySide6.QtCore import QEventLoop
+            from .recognition import RecognitionDialog
+            def open_speed():
+                dlg=app.activeModalWidget()
+                if isinstance(dlg,RecognitionDialog):
+                    dlg.speed.click()
+                    check=QTimer(dlg)
+                    def ready():
+                        if dlg.busy:
+                            return
+                        check.stop()
+                        take("本机测速",dlg)
+                        def close_speed():
+                            box=app.activeModalWidget()
+                            if box and box!=dlg:
+                                take("测速结果",box)
+                                box.accept()
+                        QTimer.singleShot(140,close_speed)
+                        dlg.results.click()
+                        original=QFileDialog.getSaveFileName
+                        try:
+                            QFileDialog.getSaveFileName=lambda *a:(str(out/"诊断.json"),"JSON")
+                            dlg.export_diag.click()
+                        finally:
+                            QFileDialog.getSaveFileName=original
+                        dlg.reject()
+                    check.timeout.connect(ready)
+                    check.start(100)
+            QTimer.singleShot(120,open_speed)
+            w.open_recognition()
+            assert (out/"诊断.json").exists() and len(report()["tests"])==4 and all(t["cpu"] for t in report()["tests"])
         if (out / "ocr.test").is_file():
             from .recognition import RecognitionDialog
             # Run the Qt event loop as in normal use. Repeated QTest waits can
@@ -54,7 +95,7 @@ def run(w, app):
                 wait_for(lambda:not panel.busy,90)
                 diag=ocr_choice.detail()
                 (out/"choice-result.txt").write_text(diag,"utf8")
-                assert diag.count("正确 10/10")==2 and "缓存校验通过" in diag,diag
+                assert diag.count("正确 10/10")==2 and ("缓存校验通过" in diag or "随包轻量模型校验通过" in diag),diag
                 take("一键优选",panel)
                 def details():
                     box=app.activeModalWidget()

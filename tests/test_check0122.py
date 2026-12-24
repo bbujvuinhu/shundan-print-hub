@@ -7,7 +7,7 @@ from pathlib import Path
 import os
 import threading
 from copy import deepcopy
-from tests.test_live091 import win,create,idle,deliver,confirmation,output
+from tests.test_live091 import win,create,idle,deliver,confirmation,output,pick_current
 from tests.test_read012 import settle
 from src.ui.accept091 import wait,until
 from src.incoming import Arrival
@@ -246,6 +246,7 @@ def test_rebatch_and_hold(win):
 def test_partial_failure(win,monkeypatch):
     deliver(win,3)
     settle(win)
+    pick_current(win.home)
     f=win.dirs["inbox"]/"spl_20261201_101010_018.raw"
     f.write_bytes(('SIZE 76 mm,130 mm\r\nCLS\r\nBARCODE 20,65,"128",60,1,0,2,2,"YT0000000004151"\r\n'
              'TEXT 30,410,"TSS24.BF2",0,1,1,"商品名称：帆布袋(米白) ×2"\r\nPRINT 1,1\r\n').encode("gb18030"))
@@ -258,10 +259,12 @@ def test_partial_failure(win,monkeypatch):
     monkeypatch.setattr(output,"verify_spool_jobs_completion",lambda *a,**kw:dict(ok=True,state="verified"))
     confirmation(monkeypatch)
     h=win.home
+    assert len(h.selected())==1
+    pick_current(h)
     assert len(h.selected())==2
     h.preview()
     h.preview()
     idle(win)
     assert xps.call_count==raw.call_count==1
-    assert not h.selected() and win.records[1].batch_state=="failed",[(r.batch_state,r.tracking_no) for r in win.records]
+    assert win.book.isVisible() and len(win.records)==1 and not h.selected() and win.records[0].batch_state=="failed",[(r.batch_state,r.tracking_no) for r in win.records]
     assert len(win.history_db.list_print_batches())==1

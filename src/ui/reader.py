@@ -74,9 +74,11 @@ def summary(d,source):
 
 
 def outcome(d,readonly=False):
-    if "商品详单另出" in d.reason:return "详单另出","等待详单","gold"
+    if "商品详单另出" in d.reason or "详单待补" in d.reason:return "详单另出","等待详单","gold"
     if d.failed:return "识别失败","未改","red"
-    if re.search("不一致|冲突|同号",d.reason):return "有冲突","未改","red"
+    if re.search("不一致|冲突|同号多页",d.reason):
+        return "有冲突",("云端未采纳" if d.attempts else "缓存未采纳" if d.cache_hits else "本机未改"),"red"
+    if "已有回执" in d.reason:return "待核对","未重发","gold"
     if re.search("归属|未匹配",d.reason):return "待核对","未改","gold"
     if d.skipped:return "已跳过","未改","gold"
     source="缓存" if d.cloud_token and not d.attempts else "云端" if d.cloud_token else "参考" if "参考" in d.method else "本机"
@@ -606,7 +608,7 @@ class Reader(QObject):
         elif self.interactive and total==1:
             msg=response(rows[0],self.w.table_model.get_record(rows[0].pid))
         else:
-            cloud_failed=any(x.blocked or (x.attempts and not x.cloud_token) for x in rows)
+            cloud_failed=any(x.blocked or ((x.attempts or x.cache_hits) and not x.cloud_token) for x in rows)
             msg=("核对完成" if not self.q.fill else "识别完成") if not pending and not cloud_failed else "已处理"
             msg+=f" {len(rows)} 张"
             if changed:msg+=f" · 补充 {changed} 张"
@@ -627,7 +629,7 @@ class Reader(QObject):
             else:
                 ok=sum(bool(d.cloud_token and d.attempts) for d in rows)
                 cached=sum(bool(d.cloud_token and not d.attempts) for d in rows)
-                failed_cloud=sum(bool(d.attempts and not d.cloud_token) for d in rows)
+                failed_cloud=sum(bool((d.attempts or d.cache_hits) and not d.cloud_token) for d in rows)
                 msg=f"请求 {sum(d.attempts for d in rows)} 次 · 响应 {sum(d.responses for d in rows)} 次 · "+msg
                 msg+=f" · 云端通过 {ok} 张 · 未采纳 {failed_cloud} 张 · 缓存 {cached} 张 · 未调用 {len(rows)-ok-cached-failed_cloud} 张"
         self.note(msg)

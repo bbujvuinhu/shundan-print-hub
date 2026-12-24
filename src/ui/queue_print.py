@@ -7,11 +7,14 @@ from .. import print_plan, runtime, desk_queue, manifest
 from ..history_db import compute_file_sha256
 from ..mdparse import load_xps_pages_with_parts
 from .queue_side import add
+from ..models import original_caption
 
 
 def check_source(r,cache):
     if r.batch_state in ("submitting","unknown"):
         raise ValueError("提交中或回执未明，先核实")
+    if not r.tracking_no and r.batch_state in ("submitted","confirmed"):
+        raise ValueError("无号页已提交，请按原页核对，不能重复送打")
     if not r.is_printable:
         raise ValueError("缺少原件或页载荷")
     path=runtime.local(Path(r.source_path))
@@ -109,47 +112,66 @@ class Direct(QObject):
             self.w.lbl_status_left.setText(print_plan.CHANGED)
             self.w._update_counters_and_badges()
 
+    def busy(self):
+        home=getattr(self.w,"home",None)
+        return bool(self.locked or getattr(home,"print_job","") or getattr(home,"previewing",False))
+
+    def available(self, rows):
+        return bool(rows and self.snapshot is None and not self.busy()
+                    and self.w.cb_printer.currentText().strip())
+
+    def acquire(self):
+        if self.busy():
+            return False
+        self.locked=True
+        self.resume=not self.w.async_jobs.recognition_paused()
+        if self.resume:self.w.async_jobs.pause_recognition(True)
+        self.w._update_counters_and_badges()
+        return True
+
     def unlock(self):
         self.locked=False
         self.check=self.job=""
-        self.w.async_jobs.pause_recognition(False)
+        if getattr(self,"resume",False):self.w.async_jobs.pause_recognition(False)
         self.w._update_counters_and_badges()
 
     def selected(self):
         w=self.w
         w.flush_pending_search()
-        picked=[r for r in w.proxy_model.visible_records() if r.selected]
+        picked,hidden=w.proxy_model.selection()
         printer=w.cb_printer.currentText().strip()
-        return (w.shipping.print_order(picked),sum(bool(r.selected) for r in w.records)-len(picked),
+        return (w.shipping.print_order(picked),hidden,
                 printer,deepcopy(w._get_current_print_settings(printer)))
+
+    def freeze(self):
+        self.rows,self.hidden,self.printer,self.cfg=self.selected()
+        if not self.rows or not self.printer:
+            raise ValueError("请勾选面单并选择打印机")
+        self.version=self.revision
+        self.screen=[r.page_id for r in self.w.proxy_model.selection()[0]]
+        self.reordered=self.screen!=[r.page_id for r in self.rows]
+        self.rows=deepcopy(self.rows)
 
     def matches(self):
         rows,hidden,printer,cfg=self.selected()
         def key(items):
             return [(r.page_id,print_plan.identity(r),r.last_attempt_id,r.batch_state,getattr(r,"_trial","")) for r in items]
-        return (self.version==self.revision and (hidden,printer,cfg)==(self.hidden,self.printer,self.cfg) and key(rows)==key(self.rows)
+        return (self.version==self.revision and self.screen==[r.page_id for r in self.w.proxy_model.selection()[0]]
+                and (hidden,printer,cfg)==(self.hidden,self.printer,self.cfg) and key(rows)==key(self.rows)
                 and self.w.page_stack.currentWidget() is self.w.page_workbench and not self.w.on_home())
 
     def send(self,confirmed):
         w=self.w
-        if self.locked or monotonic()<self.until:
+        if not confirmed and (monotonic()<self.until or self.snapshot is not None):
             return
-        if getattr(getattr(w,"home",None),"print_job",""):
-            w.lbl_status_left.setText("等待已有任务回执")
-            return
-        self.locked=True
-        w.async_jobs.pause_recognition(True)
+        if not self.acquire():return
         try:
             if confirmed:
                 if not self.snapshot or not self.matches():
                     raise ValueError(print_plan.CHANGED)
                 self.submit()
                 return
-            selected,self.hidden,self.printer,self.cfg=self.selected()
-            if not selected or not self.printer:
-                raise ValueError("请勾选面单并选择打印机")
-            self.version=self.revision
-            self.rows=deepcopy(selected)
+            self.freeze()
             self.snapshot=None
             self.side.proceed.setEnabled(False)
             w.btn_direct.setEnabled(False)
@@ -168,7 +190,8 @@ class Direct(QObject):
             pages,self.issues=result
             self.ready=[r for r in self.rows if r.page_id in pages]
             self.snapshot=tuple(pages[r.page_id] for r in self.ready)
-            if self.issues or any(p.parent or getattr(r,"_trial","") for p,r in zip(self.snapshot,self.ready)):
+            if self.reordered or self.issues or any(not r.tracking_no or p.parent or p.related or getattr(r, "_trial", "")
+                                  for p, r in zip(self.snapshot, self.ready)):
                 self.inline(pages)
                 self.unlock()
             else:
@@ -185,20 +208,25 @@ class Direct(QObject):
             stamps=dict(c.execute("SELECT batch_id,created_at FROM print_batches")) if runtime.formal() else dict(manifest.recent(self.db))
         for r in self.rows:
             p=pages.get(r.page_id)
-            source=(p.parent[0] if p and p.parent else getattr(r,"_trial",""))
+            source = (p.parent[0] if p and p.parent else
+                      p.related[1] if p and p.related else getattr(r, "_trial", ""))
             reprint+=int(bool(p and source))
-            label="留队" if not p else "补打" if source else "重复" if p.risk[1] else "首打"
+            label="留队" if not p else "补打" if source else "无号原件" if not r.tracking_no else "重复" if p.risk[1] else "首打"
             ref=source or (p.related[1] if p and p.related else "")
             stamp=stamps.get(ref,"").replace("T"," ")
             summary=("原批 "+stamp[5:19] if stamp else "原批记录") if ref else "所选原件"
-            add(side.checks,[r.tracking_no or f"原件 {r.page_id[3:9]}-{r.page_index}",label,self.issues.get(r.page_id) or summary])
+            add(side.checks,[r.tracking_no or original_caption(r.page_id,r.page_index),label,self.issues.get(r.page_id) or summary])
             if ref:
                 side.checks.item(side.checks.rowCount()-1,2).setToolTip(ref)
         n=len(self.ready)
         detail=f"共打 {n} 张" + (f"，其中补打 {reprint} 张" if reprint else "")
         if self.issues: detail+=f" · 留队 {len(self.issues)} 张"
+        if self.reordered:detail="按锁定批次顺序，请核对下表 · "+detail
+        blank=sum(not r.tracking_no for r in self.ready)
+        if blank:detail+=f" · 含无号 {blank} 张，不计发货，提交后留待核"
         side.hint.setText(detail)
-        side.proceed.setText("确认打印" if reprint else "仅打可用原件")
+        side.proceed.setText(f"确认含补打 {reprint} 张" if reprint else "仅打可用原件")
+        if blank and not reprint:side.proceed.setText(f"确认含无号 {blank} 张")
         side.proceed.setEnabled(bool(n))
         self.w.lbl_status_left.setText("逐页来源和留队原因见右栏")
 
@@ -225,8 +253,9 @@ class Direct(QObject):
             plan=print_plan.approve("queue",pages,self.ready,self.printer,self.cfg,
                 authorized=True,excluded=excluded,hidden=self.hidden)
             w.lbl_status_left.setText(f"正在提交 {len(pages)} 张原件…")
-            self.job=w.async_jobs.submit_print(self.ready,self.printer,approval=plan,print_settings=self.cfg,
+            self.job=w._submit_print(self.ready,self.printer,approval=plan,print_settings=self.cfg,
                 log_path=w.log_path,history_db=self.db,verify_spooler=True)
+            self.rows=self.ready=[]
         else:
             run=desk_queue.simulate(self.db,pages,self.ready,self.cfg,self.hidden)
             for r in self.ready:
@@ -247,5 +276,6 @@ class Direct(QObject):
     def stop(self,error):
         self.side.proceed.setEnabled(False)
         self.snapshot=None
+        self.rows=self.ready=[]
         self.unlock()
         self.w.lbl_status_left.setText("已停止 · "+str(error)[:90])

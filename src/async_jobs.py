@@ -122,6 +122,8 @@ class _ManagedRunnable(QRunnable):
                         pass
         finally:
             self._manager._release_runnable(self.job_id, self)
+            if self._token.is_cancelled and self.kind == "ocr_backfill":
+                self._manager.ocr_backfill_finished.emit(self.job_id, {"cancelled":True})
 
 
 class AsyncJobManager(QObject):
@@ -151,8 +153,12 @@ class AsyncJobManager(QObject):
         super().__init__(parent)
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(max(2, int(max_threads)))
-        # One model, one producer. Queued documents retain identities, not
-        # multiple decoded pages waiting to write to the same serial pipe.
+        # A single ordered writer drives a bounded pool of separate OCR executables.
+        from .ocr_schedule import Pool
+        from collections import deque
+        self.scanner = Pool()
+        self.headers = deque()
+        self.failed_pages = set()
         self._ocr_pool = QThreadPool(self)
         self._ocr_pool.setMaxThreadCount(1)
 
@@ -225,7 +231,8 @@ class AsyncJobManager(QObject):
             if self._active_runnables.get(job_id) is runnable:
                 self._active_runnables.pop(job_id, None)
             self._tokens.pop(job_id, None)
-            self._ocr_jobs.pop(job_id, None)
+            if self._ocr_jobs.pop(job_id, None) is not None and self.headers:
+                self.headers = type(self.headers)(row for row in self.headers if row[0] != job_id)
             if not self._ocr_jobs:
                 self._ocr_resume.set()
 
@@ -257,6 +264,10 @@ class AsyncJobManager(QObject):
             for job_id in list(self._ocr_jobs):
                 self.cancel_job(job_id)
 
+    def pending_recognition(self):
+        with self._lock:
+            return set().union(*self._ocr_jobs.values())
+
     def recognition_depth(self) -> int:
         with self._lock:
             return sum(map(len, self._ocr_jobs.values()))
@@ -285,7 +296,8 @@ class AsyncJobManager(QObject):
 
     def shutdown(self, *, wait_ms: int = 5000, shutdown_preview: bool = False, shutdown_ocr: bool = True) -> None:
         self.cancel_all()
-        self.wait_for_done(wait_ms)
+        if self.wait_for_done(wait_ms):
+            self.scanner.close()
         if shutdown_preview and self._preview_worker is not None:
             self._preview_worker.shutdown()
         if shutdown_ocr and shutdown_preview:
@@ -325,10 +337,11 @@ class AsyncJobManager(QObject):
         def _work() -> dict[str, Any]:
             from .incoming import freeze, remember
             files = [a.path for a in arrivals] if arrivals else collect_input_files(path_snapshot)
-            retry, receipts = [], []
+            retry, receipts, receipt_pages = [], [], {}
             from . import vault
             protected_count = 0
             archived = 0
+            kept_history = 0
             total = len(files)
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -406,6 +419,7 @@ class AsyncJobManager(QObject):
                               (fpath.suffix in (".xps", ".oxps") and r.source_format=="RAW") for r in recs):
                             raise ValueError("面单不完整或格式不符")
                         receipts.append(receipt)
+                        receipt_pages[event.path] = [r.page_id for r in recs]
                 except vault.ProtectedOriginal:
                     if not protected_count:
                         errors.insert(0, vault.PROTECTED_IMPORT)
@@ -464,6 +478,15 @@ class AsyncJobManager(QObject):
                         parsed_records = [r for r in parsed_records if r.file_sha256 not in conflicts]
                         files_to_register = [f for f in files_to_register if f[0] not in conflicts]
                         loaded_files = [f[2] for f in files_to_register]
+                    if not arrivals and parsed_records:
+                        before = len(parsed_records)
+                        parsed_records = history_db.importable_pages(parsed_records)
+                        kept_history = before - len(parsed_records)
+                        if kept_history:
+                            admitted = {r.file_sha256 for r in parsed_records}
+                            skipped_files.extend(f[2] for f in files_to_register if f[0] not in admitted)
+                            files_to_register = [f for f in files_to_register if f[0] in admitted]
+                            loaded_files = [f[2] for f in files_to_register]
                     count, last = con.execute("SELECT count(*),max(sort_order) FROM pages WHERE is_active=1").fetchone()
                     if count != len(existing_snapshot):
                         existing = history_db.load_active_pages()
@@ -582,7 +605,9 @@ class AsyncJobManager(QObject):
                 "ad_summary": ad_summary,
                 "retry": retry,
                 "archived": archived,
+                "kept_history": kept_history,
                 "live": bool(arrivals),
+                "receipt_pages": receipt_pages,
                 "checkpoint": checkpoint,
                 "loaded_files": loaded_files,
                 "skipped_files": skipped_files,
@@ -644,6 +669,74 @@ class AsyncJobManager(QObject):
     # ------------------------------------------------------------------
     # 2b. 后台异步局部 ROI OCR 回填流水线（零阻塞主线程，按 page_id 原地无闪烁更新）
     # ------------------------------------------------------------------
+    def _read_headers(self):
+        """Prioritize every admitted group, then allow at least one wave of goods."""
+        with self._lock:
+            groups = list(self.headers)
+            self.headers.clear()
+
+        if not groups:
+            return
+
+        def stopped():
+            while not self._ocr_resume.wait(.1):
+                if all(group[1].is_cancelled for group in groups):
+                    return True
+            return False
+
+        def inputs():
+            for job, token, db, ids, rules in groups:
+                for pid in ids:
+                    if token.is_cancelled or stopped():
+                        break
+                    v = db.pending_document_page(pid)
+                    if not v or v.tracking_no:
+                        continue
+                    r = db.document_updated_record(pid, v.field_version)
+                    if (r and not r.manual_verified and not r.detail.get("pages")
+                            and r.print_status == "待打印" and r.product_issue == "待补识别"):
+                        yield job, token, db, rules, v, r
+
+        def header(item):
+            job, token, db, rules, v, r = item
+            if token.is_cancelled:
+                return
+            try:
+                data = read_file_shared(v.source_path)
+                if hashlib.sha256(data).hexdigest() != v.file_hash:
+                    return
+                part, xml = next((part, xml) for i,part,xml in load_xps_pages_with_parts(data)
+                                 if i == v.page_index)
+                glyphs, width, height = extract_page_glyphs_and_size(xml)
+                enrich_xps_page_with_roi_ocr(data, part, xml, r, glyphs=glyphs, page_width=width,
+                    page_height=height, file_sha256=v.file_hash, resources=ImageResources(data),
+                    enable_ocr=True, rules=rules, header_only=True)
+                if r.tracking_no:
+                    return item
+            except Exception:
+                # Leave the page pending. The complete pass still has all fallbacks.
+                return
+
+        # A wave can span multiple one-page jobs. Keep cancellation, rules and
+        # the write transaction tied to the originating page even across jobs.
+        for value in self.scanner.ordered(header, inputs(), stopped):
+            if not value:
+                continue
+            job, token, db, rules, v, r = value
+            if token.is_cancelled:
+                continue
+            try:
+                digest = compute_file_sha256(v.source_path)
+                state, revision = db.apply_document_tracking(v, digest, r.tracking_no, conflict=False,
+                                       cancelled=lambda:token.is_cancelled, header=r)
+                if state == "committed":
+                    current = db.document_updated_record(v.page_id, revision)
+                    if current:
+                        current._committed_field_version = revision
+                        self.ocr_backfill_page_ready.emit(job, v.page_id, current)
+            except (InterruptedError, OSError, ValueError):
+                continue
+
     def submit_ocr_backfill(
         self,
         records: Sequence[WaybillRecord],
@@ -652,6 +745,7 @@ class AsyncJobManager(QObject):
         existing_records: Sequence[WaybillRecord] = (),
         rules=None,
         gateway=None,
+        automatic=False,
         checkpoint=None,
         on_page_ready: Callable[[str, WaybillRecord], None] | None = None,
         on_done: Callable[[dict[str, Any]], None] | None = None,
@@ -667,6 +761,11 @@ class AsyncJobManager(QObject):
                        and r.print_status == "待打印" and not r.is_archived_reloaded
                        and r.batch_state == "pending"}
             self._ocr_jobs[job_id] = set(pending)
+            self.failed_pages.difference_update(pending)
+            if automatic and history_db:
+                unknown = [p for p,r in pending.items() if not r.tracking_no and r.source_format == "XPS"]
+                if unknown:
+                    self.headers.append((job_id, token, history_db, unknown, rules))
         # Existing rows are only used for matching the shipment numbers.
         # Retain all peers for pages whose number will be read by OCR.
         wanted = {r.tracking_no.strip() for r in pending.values()}
@@ -687,7 +786,21 @@ class AsyncJobManager(QObject):
                     busy_cpu = cpu_busy()
                 except Exception:
                     policy = None
+            if automatic:
+                # Start the first number without waiting for a whole document group.
+                # Subsequent groups yield to incoming work, bounded even on a continuous stream.
+                if not self.scanner.lanes and self.headers:
+                    self._read_headers()
+                deadline = time.monotonic() + .65
+                while not token.is_cancelled and time.monotonic() < deadline:
+                    if not self.scanner.buffered and time.monotonic()-self.scanner.last_input >= .22:
+                        break
+                    token._ev.wait(.04)
+                self._read_headers()
             db_pages = {v.page_id:v for v in history_db.pending_document_pages(list(pending))} if history_db else {}
+            if automatic and history_db:
+                # Include numbers that arrived after this group was enqueued.
+                existing_snapshot[:] = history_db.load_active_pages()
             by_tracking = {}
             for row in existing_snapshot:
                 by_tracking.setdefault(row.tracking_no.strip(), []).append(row)
@@ -698,8 +811,7 @@ class AsyncJobManager(QObject):
             unread = 0
 
             # 导入按文件产出连续页。复用同一原件的邻页，避免持有整批 XPS 和页面 XML。
-            @lru_cache(maxsize=1)
-            def read_source(source_path: str):
+            def load_source(source_path: str):
                 digest = ""
                 try:
                     data = read_file_shared(source_path)
@@ -709,64 +821,47 @@ class AsyncJobManager(QObject):
                     return data if digest else b"", digest, {}, None
                 return data, digest, {pn: (part, xml) for pn, part, xml in pages}, ImageResources(data)
 
+            read_source = load_source if automatic else lru_cache(maxsize=1)(load_source)
             from .adaptive import Store
             from .page_evidence import inspect, inspect_loaded
             from .image_xps import extract_page_images_with_names
             store = Store(history_db) if history_db and pending else None
-            order = iter(tuple(pending))
-            active_pid = ""
-            for idx in range(1,total+1):
-                if token.is_cancelled:
-                    break
-                while not token.is_cancelled and not self._ocr_resume.wait(0.1):
-                    pass
-                if token.is_cancelled:
-                    break
-                if checkpoint:
-                    checkpoint(idx-1,total,"局部识别")
-                with self._lock:
-                    pid = self._priority_page
-                    if pid not in pending:
-                        pid = next(p for p in order if p in pending)
-                    self._ocr_jobs[job_id].discard(active_pid)
-                    active_pid = pid
-                rec = deepcopy(pending.pop(pid))
-                self.job_progress.emit(job_id,idx,total,f"本地识别 {idx} / {total} · 识别设置可停止")
+            def prepare(pid):
+                rec = deepcopy(pending[pid])
                 version = db_pages.get(pid)
                 if history_db is not None:
                     if not version or not history_db.document_page_matches(version):
-                        skipped_count += 1
-                        continue
+                        return
                     # Fetch current DB fields, not the stale import copy. Orders may
                     # have been reconciled while waiting behind another document.
                     original = rec
                     rec = history_db.document_updated_record(pid,version.field_version)
                     if rec is None or rec.detail.get("pages") or rec.manual_verified or rec.product_source.startswith("AI 阅读") or (rec.erp_product and (rec.province or checkpoint)):
-                        skipped_count += 1
-                        continue
+                        return
                     rec.seq = original.seq
                     rec.raw_payload,rec.raw_init_header = original.raw_payload,original.raw_init_header
                     if rec.product_issue and any(t in rec.product_issue for t in ("冲突","分配","重复","归属")):
-                        skipped_count+=1
-                        continue
+                        return
+                return pid, rec, version
+
+            def decode(item):
+                if not item or token.is_cancelled:
+                    return
+                pid, rec, version = item
                 src_p = (rec.source_path or "").strip()
                 p_idx = int(rec.page_index or 0)
                 raw_bitmap = rec.source_format == "RAW" and rec.raw_lang == "TSPL"
                 if not src_p or p_idx <= 0 or ((rec.source_format or "XPS").upper() != "XPS" and not raw_bitmap):
-                    skipped_count += 1
-                    continue
+                    return
 
                 xps_bytes, digest, page_map, resources = read_source(src_p)
                 expected_digest = (rec.file_sha256 or rec.source_hash or "").strip().lower()
                 if digest and expected_digest and digest != expected_digest:
-                    skipped_count += 1
-                    changed_source_count += 1
-                    continue
+                    return "changed"
 
                 page_entry = page_map.get(p_idx)
                 if not raw_bitmap and (not xps_bytes or page_entry is None):
-                    skipped_count += 1
-                    continue
+                    return
 
                 direct = images = evidence = hit = rule_digest = None
                 glyphs = []
@@ -841,6 +936,59 @@ class AsyncJobManager(QObject):
                         rec.detail={}
                 if not rec.items and not rec.product_issue:
                     rec.product_issue = "商品没读清，需核原件或补入订单"
+                return pid, rec, version, changed, had_issue, evidence, rule_digest, digest, p_idx
+
+            decoding = set()
+            def inputs():
+                order = iter(tuple(pending))
+                for idx in range(1,total+1):
+                    if stopped():
+                        break
+                    if checkpoint:
+                        checkpoint(idx-1,total,"局部识别")
+                    with self._lock:
+                        pid = self._priority_page
+                        if automatic or pid not in pending:
+                            pid = next(p for p in order if p in pending)
+                    entry = prepare(pid)
+                    if entry:
+                        decoding.add(pid)
+                    pending.pop(pid)
+                    yield pid, entry
+
+            def stopped():
+                while not token.is_cancelled and not self._ocr_resume.wait(.1):
+                    pass
+                return token.is_cancelled
+
+            def process(pair):
+                pid, entry = pair
+                try:
+                    return pid, decode(entry)
+                except MemoryError:
+                    self.scanner.fault()
+                    return pid, None
+
+            # Manual inspections preserve their existing priority and callback contract.
+            results = (self.scanner.ordered(process, inputs(), stopped, before=self._read_headers)
+                       if automatic else map(process, inputs()))
+            active_pid = ""
+            for idx, (pid, result) in enumerate(results, 1):
+                if stopped():
+                    break
+                with self._lock:
+                    self._ocr_jobs[job_id].discard(active_pid)
+                    active_pid = pid
+                self.job_progress.emit(job_id,idx,total,f"本地识别 {idx} / {total} · 识别设置可停止")
+                if not result or result == "changed":
+                    if result == "changed" or (db_pages.get(pid) and history_db.document_page_matches(db_pages[pid]) and pid in decoding):
+                        self.failed_pages.add(pid)
+                    changed_source_count += int(result == "changed")
+                    skipped_count += 1
+                    continue
+                pid, rec, version, changed, had_issue, evidence, rule_digest, digest, p_idx = result
+                src_p = rec.source_path.strip()
+                expected_digest = (rec.file_sha256 or rec.source_hash or "").strip().lower()
                 if rec.goods_review:
                     unread += 1
                 issue_changed = rec.product_issue != had_issue
@@ -870,6 +1018,7 @@ class AsyncJobManager(QObject):
                     if history_db is not None:
                         try:
                             if compute_file_sha256(src_p) != expected_digest:
+                                self.failed_pages.add(pid)
                                 changed_source_count += 1
                                 skipped_count += 1
                                 continue
@@ -898,6 +1047,11 @@ class AsyncJobManager(QObject):
                                     # One final miss at most, after the page and field versions
                                     # have been checked. Preserve the existing disable/fallback policy.
                                     store.read(evidence,rec)
+                                if (automatic and not version.tracking_no and rec.tracking_no
+                                        and rec.history_row_id <= 0):
+                                    rec.history_row_id = history_db.record_received(
+                                        tracking_no=rec.tracking_no, carrier=rec.carrier, source_file=rec.source_file,
+                                        source_hash=digest, page_index=p_idx, page_id=pid, received_at=rec.received_at)
                                 # Selection is independent from the field revision.
                                 rec.selected = bool(existing_row["selected"]) and not rec.needs_review
                                 history_db.upsert_page(rec, sort_order=float(existing_row["sort_order"]), is_active=True)
@@ -905,6 +1059,7 @@ class AsyncJobManager(QObject):
                                 rec._linked=link_details(history_db,[rec])
                                 rec._committed_field_version = history_db.get_page(pid)["field_version"]
                         except Exception:
+                            self.failed_pages.add(pid)
                             write_failures += 1
                             skipped_count += 1
                             continue

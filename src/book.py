@@ -75,6 +75,12 @@ def _sources(c,trial):
                 issue="凭据不符"
                 p={"pid":pid}
             proof="人工确认" if a["status"]=="confirmed" else "分段已提交" if a["v"]=="render_failed" else "提交通过"
+            if a["v"] == "archived":
+                proof = "历史归档"
+            if not issue and not p.get("tracking","").strip():
+                issue="无号待核"
+            if issue:
+                proof = issue
             p["parent"]=a["parent"]
             yield _row(p,bid,stamps.get(bid,a["at"]),a["ordinal"],n,aid,issue,bool(a["reprint_flag"]),proof,notes)
         for old in legacy.values():
@@ -176,27 +182,64 @@ def _dispatch(c,rows,trial):
         if r["batch"] in disputed:r["issue"]="装包待核"
 
 
+def _effective_sources(c,trial):
+    rows=[]
+    known={}
+    attempts={}
+    for r in _sources(c,trial):
+        original=known.get(r["key"])
+        parent=attempts.get(r.get("parent"))
+        if r["repeat"] and parent and parent["pid"]==r["pid"] and parent["file"]==r["file"]:
+            original=parent
+        if r["repeat"] and not r["issue"] and not trial and r.get("related") and not parent:
+            r["issue"]="补打关联待核"
+        if r["repeat"] and not r["issue"] and parent and parent["pid"]!=r["pid"]:
+            # A copy from a different document must cite the verified first attempt
+            # in its frozen evidence, with the exact platform/shop/parcel identity.
+            if (parent is not original or not r.get("authorized") or
+                    r.get("related")!=["duplicate",parent["run"],parent["aid"]] or
+                    not all(r.get(k) for k in ("tracking","carrier","platform","shop"))):
+                r["issue"]="补打关联待核"
+        if not r["issue"] and original:
+            if (parent is original and (parent["pid"]==r["pid"] and parent["file"]==r["file"]
+                    or parent["pid"]!=r["pid"] and r["repeat"])):
+                original["receipts"].append((r["aid"],r["pid"],r["run"]))
+            attempts[r["aid"]]=original
+            original["history"].append((r["at"],r["run"],r["copies"],r["proof"]))
+            continue
+        if r["repeat"] and not r["issue"]:
+            from .book_recovery import effective_copy
+            if not trial and effective_copy(c,r["aid"]):
+                r.update(repeat=False,proof="首打核实未出纸 · 仅计已核验补打")
+            else:
+                r["issue"]="补打关联待核" if r.get("parent") else "重复未计"
+        if not r["issue"]:
+            r["receipts"]=[(r["aid"],r["pid"],r["run"])]
+            known[r["key"]]=r
+            attempts[r["aid"]]=r
+        rows.append(r)
+    if not trial and c.execute("SELECT 1 FROM sqlite_master WHERE name='book_detail'").fetchone():
+        by_id={r["aid"]:r for r in rows if not r["issue"]}
+        for idx,aid,payload,checksum in c.execute("SELECT id,aid,payload,checksum FROM book_detail ORDER BY id"):
+            r=by_id.get(aid)
+            if not r:continue
+            try:
+                body=json.loads(payload)
+                if (digest([aid,body])!=checksum or
+                        body[:5]!=[r["run"],r["pid"],r["seq"],r["file"],r["page"]]):
+                    raise ValueError()
+                r["goods"]=body[7]
+                r["addendum"]=idx
+                r["proof"]=r["proof"].split(" · ")[0]+" · "+body[5]
+            except (ValueError,TypeError,IndexError):
+                r["issue"]="补录凭据待核"
+    return rows,known
+
+
 def snapshot(db):
     trial=not runtime.formal()
     with db.batch_transaction(read_only=True) as c:
-        rows=[]
-        known={}
-        attempts={}
-        for r in _sources(c,trial):
-            original=known.get(r["key"])
-            parent=attempts.get(r.get("parent"))
-            if r["repeat"] and parent and parent["pid"]==r["pid"] and parent["file"]==r["file"]:
-                original=parent
-            if not r["issue"] and original:
-                attempts[r["aid"]]=original
-                original["history"].append((r["at"],r["run"],r["copies"],r["proof"]))
-                continue
-            if r["repeat"] and not r["issue"]:
-                r["issue"]="重复未计"
-            if not r["issue"]:
-                known[r["key"]]=r
-                attempts[r["aid"]]=r
-            rows.append(r)
+        rows,known=_effective_sources(c,trial)
         _dispatch(c,rows,trial)
         for event,key,kind,stamp in c.execute("SELECT id,parcel,kind,at FROM book_event WHERE trial=? ORDER BY id",(trial,)):
             r=known.get(key)
@@ -213,6 +256,87 @@ def snapshot(db):
             r["count"]=len(r["history"])+r.get("prior",0)
             r["trial"]=trial
         return rows
+
+
+def outstanding(db):
+    """Recover first prints with durable evidence, including 0.3.4 and 0.3.5."""
+    with db.batch_transaction(read_only=True) as c:
+        return [row[0] for row in c.execute("""SELECT DISTINCT a.batch_id FROM pages p
+            JOIN print_attempts a ON a.attempt_id=p.last_attempt_id AND a.page_id=p.page_id
+            JOIN print_evidence e ON e.attempt=a.attempt_id
+            JOIN print_batches b ON b.batch_id=a.batch_id
+            WHERE (p.is_active=1 OR NOT EXISTS (SELECT 1 FROM completed_tasks t WHERE t.page_id=p.page_id))
+            AND e.kind IN ('first','reprint','duplicate') AND e.code<>''
+            AND (a.status='confirmed' OR (a.status='submitted' AND b.verify_status IN
+                 ('verified','render_failed'))) ORDER BY b.rowid""")]
+
+
+def close_run(desk,bid):
+    """Return archived IDs, an empty set for a proven retained-only run, or None without a receipt."""
+    from .carriers import is_valid_tracking_no
+    runtime.require_formal()
+    db=desk.db
+    with db.batch_transaction() as c:
+        batch=db.get_print_batch(bid)
+        if not batch:return
+        ready=[]
+        retained=False
+        recover=set()
+        for a in batch["attempts"]:
+            if a["status"]!="confirmed" and not (a["status"]=="submitted" and
+                    (batch["verify_status"]=="verified" or (batch["verify_status"]=="render_failed"
+                     and a["spool_job_id"] and batch["status"] in ("partial_failed","unknown")))):
+                continue
+            row=c.execute("""SELECT p.*,e.facts,e.checksum FROM pages p JOIN print_evidence e
+                    ON e.attempt=p.last_attempt_id WHERE p.page_id=? AND p.last_batch_id=?
+                    AND p.last_attempt_id=?""",(a["page_id"],bid,a["attempt_id"])).fetchone()
+            if not row:continue
+            facts=json.loads(row["facts"])
+            gap=not row["is_active"] or facts.get("route")=="batch"
+            if gap and c.execute("SELECT 1 FROM completed_tasks WHERE page_id=?",(a["page_id"],)).fetchone():
+                continue
+            if facts.get("route") not in ("home","queue","sync","batch"):continue
+            if digest([a["attempt_id"],facts])!=row["checksum"]:
+                raise ValueError("提交凭据不完整")
+            r=db._row_to_waybill_record(row)
+            same=(facts["pid"],facts["tracking"],facts["file"],facts["page"])==(
+                r.page_id,r.tracking_no,r.file_sha256,r.page_index)
+            if (not is_valid_tracking_no(r.tracking_no) or r.is_archived_reloaded
+                    or r.is_duplicate and not a["reprint_flag"] or r.is_multi_piece and not r.piece_index):
+                # Acknowledged original, but not eligible for shipping or archival.
+                retained |= same and not gap
+                continue
+            if not same:
+                raise ValueError("原件与回执不一致")
+            if gap:
+                from . import print_plan,book_recovery
+                if print_plan.unresolved_page(c,r.page_id):continue
+                if not book_recovery.verified_gap(c,r,a["attempt_id"]):
+                    raise ValueError("旧批原件、补打或登记关联待核")
+                recover.add(r.page_id)
+            ready.append(r)
+        if not ready:return set() if retained else None
+        ids={r.page_id for r in ready}
+        desk.registered_print(bid,ids)
+        # The book is a projection of signed-off attempts. Verify the same rows the operator sees.
+        rows=snapshot(db)
+        booked={receipt for r in rows if not r["issue"] and r["printed"]
+                for receipt in r.get("receipts",())}
+        if any((r.last_attempt_id,r.page_id,bid) not in booked for r in ready):
+            raise ValueError("发货簿尚未核对完整")
+        early={r.last_attempt_id for r in ready if r.product_issue=="待补识别"}
+        if recover:
+            # The archive writer requires active=1. Restore only inside this transaction
+            # after verifying ownership, content and receipt. Roll back the entire repair on error.
+            c.executemany("UPDATE pages SET is_active=1,selected=0 WHERE page_id=? AND is_active=0",[(pid,) for pid in recover])
+            c.executemany("DELETE FROM queue_removed WHERE pid=?",[(pid,) for pid in recover])
+        saved=db.archive_pages_to_completed(ready,batch_id=bid,receipt_only=True)
+        if ids!={r["page_id"] for r in saved}:
+            raise ValueError("归档未完成")
+        if early:
+            from . import book_scan
+            book_scan.enqueue(c,[r for r in rows if r["aid"] in early and r["run"]==bid])
+        return ids
 
 
 def additions(c,now,day):
@@ -234,7 +358,7 @@ def additions(c,now,day):
     from .vault import row_type
     c.row_factory=row_type(c)
     try:
-        for r in _sources(c,trial):
+        for r in _effective_sources(c,trial)[0]:
             if r["issue"] or r["repeat"] or r["key"] not in bykey or r["pid"] in locked:continue
             stamp=bykey.pop(r["key"])
             if not r["goods"]:warnings.append("发货簿中有包裹缺少商品件数")
@@ -259,17 +383,17 @@ def select(rows,start="",end="",axis="at",search=""):
     return sorted(selected,key=lambda r:(r[axis],r["ordinal"],-r["seq"]),reverse=True)
 
 
-def counts(rows):
+def counts(rows,run=""):
     totals=Counter()
     for r in rows:
         if not r["issue"]:
-            totals["printed"]+=int(r["printed"])
+            totals["printed"]+=int(r["printed"] and (not run or r["run"]==run))
             totals["pending"]+=int(r["state"]=="待发")
             totals["sent"]+=int(bool(r["sent"]))
             totals["units"]+=r["qty"] if r["sent"] else 0
             totals["goods"]+=r["qty"]
         totals["excluded"]+=int(bool(r["issue"] or not r["qty"]))
-        totals["repeat"]+=r["count"]
+        totals["repeat"]+=sum(h[1]==run for h in r["history"]) if run else r["count"]
     return totals
 
 
@@ -283,6 +407,9 @@ def mark(desk,choice,reverse=False):
         table={r["aid"]:r for r in current}
         if any(table.get(r["aid"])!=r or r["trial"]!=trial for r in choice):
             raise ValueError("登记或回执已变化，请刷新再选")
+        from .print_plan import unresolved_page
+        if not trial and any(not r["issue"] and unresolved_page(c,r["pid"]) for r in choice):
+            raise ValueError("关联回执待核，请先核对是否出纸")
         selected={r["pid"] for r in choice}
         touched=set()
         done=0
@@ -340,7 +467,7 @@ def seed(db):
         c.execute("INSERT INTO book_event(trial,parcel,kind,at) VALUES(1,?,'已发',?)",(identity(first),now.isoformat(timespec="seconds")))
 
 
-def export(rows,target,scope,axis="at"):
+def export(rows,target,scope,axis="at",run=""):
     if not rows:raise ValueError("当前条件没有可导出的记录")
     valid=[r for r in rows if not r["issue"]]
     numbers=[r["tracking"] for r in valid if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*",r["tracking"])]
@@ -363,7 +490,7 @@ def export(rows,target,scope,axis="at"):
     stats=sheet("汇总",["查询范围","其中已打印包" if axis=="sent" else "首打包","待发包","已发包","已发件","可核件数","异常或缺件数行","关联补打次数"])
     stats.column_dimensions["A"].width=72
     stats.column_dimensions["B"].width=20
-    total=counts(rows)
+    total=counts(rows,run)
     append(stats,[scope]+[total[k] for k in ("printed","pending","sent","units","goods","excluded","repeat")])
     goods=sheet("商品汇总",["店铺","SKU","商品名","规格","状态","件数"])
     for k,n in group.items():append(goods,[*k,n])

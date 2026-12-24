@@ -14,17 +14,21 @@ py -3.11 -m venv .venv
 
 ## 2. 运行测试和构建
 
+v0.3.7 还需要一份轻量检测模型，可从校验过的 v0.3.7 完整版解包目录 `ocr_pack` 读取，或使用 `rapidocr-onnxruntime 1.2.9` 发行包内的 `ch_PP-OCRv3_det_infer.onnx`。只提取模型数据。大小为 2,432,880 字节，SHA-256 为 `3439588c030faea393a54515f51e983d8e155b19a2e8aba7891934c1cf0de526`。构建脚本会校验这两个值。先将模型文件放进上一步准备的 `ocr_pack`。下面的命令同时指定构建使用的模型，模型和运行时均不提交。
+
 ```powershell
+$env:SHUNDAN_OFFLINE_DETECTOR = (Resolve-Path -LiteralPath '.\ocr_pack\ch_PP-OCRv3_det_infer.onnx').Path
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:SHUNDAN_OFFLINE_DETECTOR).Hash -ne '3439588c030faea393a54515f51e983d8e155b19a2e8aba7891934c1cf0de526') { throw "轻量模型校验失败" }
 .\.venv\Scripts\python.exe -B tests\run_offline.py
 .\build_exe.ps1 -Python .\.venv\Scripts\python.exe
 ```
 
 测试按模块启动独立进程，使用临时数据和 Qt 离屏界面。网关测试只使用本机动态端口，设备与云端请求在测试中截获。`main.py` 是正式入口，不要把它作为隔离测试命令。
 
-只复核合单、三行读取、加密误导入防护和 GitHub 更新时，可以在上述环境中运行下面的命令。测试会生成合成 XPS、一次性测试签名和模拟 HTTP 响应，不连接发布服务。
+只复核工作台勾选、发货簿、合单、三行读取、加密误导入防护和 GitHub 更新时，可以在上述环境中运行下面的命令。测试会生成合成 XPS、一次性测试签名和模拟 HTTP 响应，不连接发布服务。
 
 ```powershell
-.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_paired_pages.py tests/test_public_updates.py
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_daily037.py tests/test_book036.py tests/test_paired_pages.py tests/test_public_updates.py
 ```
 
 完整回归中的 `test_live_restart` 需要两个独立进程。默认未指定重开目录时会跳过该用例。需要复测时，在仓库同级的 `qa` 目录下使用新的临时目录，两个进程共用该目录。请在隔离副本执行。

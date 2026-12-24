@@ -75,6 +75,7 @@ class LiveDesk(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground,True)
         self.setStyleSheet(STYLE)
         self.lines=[]
+        self.seen=set()
         self.checking=self.previewing=False
         self.projection=self.print_job=""
         self.print_snapshot=[]
@@ -107,6 +108,15 @@ class LiveDesk(QWidget):
         self.source=button("",lambda:host.switch_page(3),"source")
         top.addWidget(self.source)
         top.addStretch()
+        from PySide6.QtWidgets import QCheckBox
+        self.fast=QCheckBox("高效模式")
+        self.fast.setChecked(host.async_jobs.scanner.fast)
+        self.fast.setToolTip("优先收单，空闲后按本机负载增加识别进程。取消后恢复均衡模式。")
+        self.fast.toggled.connect(host.set_fast)
+        top.addWidget(self.fast)
+        self.scan_toggle=button("",host.book.toggle_scan)
+        self.scan_toggle.hide()
+        top.addWidget(self.scan_toggle)
         self.last_run=button("印后清单",self.result.show_run)
         self.last_run.setToolTip("查看最近 30 批。旧批没有商品快照，请查原打印记录。")
         top.addWidget(self.last_run)
@@ -149,12 +159,15 @@ class LiveDesk(QWidget):
         self.batch.currentIndexChanged.connect(lambda:self.render(False))
         controls.addWidget(self.batch)
         self.search=QLineEdit()
-        self.search.setFixedWidth(244)
+        self.search.setMinimumWidth(110)
+        self.search.setMaximumWidth(244)
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("查运单、店铺或商品　Ctrl+F")
         self.search.textChanged.connect(lambda:self.render(False))
-        controls.addWidget(self.search)
-        controls.addStretch()
+        controls.addWidget(self.search,1)
+        self.pick=button("全选当前",self.pick_range)
+        self.pick.setToolTip("只更改本页当前结果。新到面单不会跟选。")
+        controls.addWidget(self.pick)
         self.order=button("按商品排",self.sort)
         self.order.setToolTip("按商品与规格排序，同款保持先后。Ctrl+L")
         self.undo=button("撤销",self.restore)
@@ -258,6 +271,8 @@ class LiveDesk(QWidget):
         host.intake.changed.connect(self.status)
         self.render(False)
         self.status()
+        from .receiving import attach
+        attach(self)
 
     def keep_ai(self,text):
         # Clearing a submitted command must not dismiss its result when a background
@@ -291,7 +306,7 @@ class LiveDesk(QWidget):
 
     def menu(self):
         w=self.host
-        items=[("发货工作台与装箱表",self.dispatch),("识别授权与预算",w.open_recognition),("原排单与补打   Alt+1",lambda:w.switch_page(0)),
+        items=[("发货工作台与装箱表",self.dispatch),("识别设置与本机测速",w.open_recognition),("原排单与补打   Alt+1",lambda:w.switch_page(0)),
                ("发货簿与打印记录   Alt+2",lambda:w.switch_page(2)),
                ("文档助手   Alt+3",lambda:w.switch_page(4)),("热敏画板   Alt+4",lambda:w.switch_page(5)),
                ("排序与规则   Alt+5",lambda:w.switch_page(1)),("设备与设置   Alt+6",lambda:w.switch_page(3)),
@@ -380,7 +395,7 @@ class LiveDesk(QWidget):
         if feed.busy:
             note="原件尚未写完，正在重试…" if feed.waiting else "正在读取新单，当前顺序保留…"
         if feed.error:
-            note=feed.error
+            note=feed.error + (f"  ·  {feed.last}" if feed.last else "")
         if self.print_job:
             note=f"正在核验 {len(self.print_snapshot)} 张面单  ·  后到的面单留给下一轮。"
         self.hint.setStyleSheet("color:#A22C24;font-weight:600" if (feed.error or any(i in note for i in ("失败","异常","未明","过期"))) else "")
@@ -415,7 +430,10 @@ class LiveDesk(QWidget):
             self.timer.start(155 if burst else 35)
 
     def read(self):
-        if self.projection or not self.host.on_home():
+        if not self.host.on_home():
+            self.dirty=False
+            return
+        if self.projection:
             return
         self.dirty=False
         records=list(self.host.records)
@@ -474,10 +492,18 @@ class LiveDesk(QWidget):
             self.message(error if "预览后" in error else "打印任务异常，请先核对台账和出纸。"+error)
             self.schedule()
 
+    @staticmethod
+    def printable(row):
+        # Only merchandise is missing. Identity, ownership, source, duplicate and print
+        # checks already passed in live_queue.project. Keep the explicit confirmation.
+        return not row.issue or (runtime.formal() and row.alone and row.version[1]=="pending"
+                and row.tracking and not any(word in row.issue for word in
+                    ("冲突","不一致","分配","归属","待补识别","重复","打印","占用","锁定")))
+
     def render(self,animate):
         issues=[r for r in self.lines if r.issue]
         causes,printed,missing=self.counts
-        ready=[r for r in self.lines if not r.issue and not r.locked]
+        ready=[r for r in self.lines if self.printable(r) and not r.locked]
 
         from .check_queue import selected_rows
         held=selected_rows(self)
@@ -492,17 +518,22 @@ class LiveDesk(QWidget):
         if not issues:
             self.checking=False
         query=self.search.text().strip().casefold()
-        rows=issues if self.checking else [r for r in self.lines if not r.issue and (not r.locked if self.batch.currentData()=="*" else r.group==self.batch.currentData())]
+        rows=issues if self.checking else [r for r in self.lines if self.printable(r) and (not r.locked if self.batch.currentData()=="*" else r.group==self.batch.currentData())]
         if query:
             rows=[r for r in rows if query in " ".join((r.title,r.tracking,r.batch,r.issue,manifest.shop(r))).casefold()]
         if rows and rows[0].locked and not self.checking:
             rows.sort(key=lambda r:r.version[7])
-        self.ready.setText(f"当前范围  {len(rows)+len(held) if not self.checking else len(rows)} 页")
+        self.ready.setText(f"当前范围  {len({r.pid for r in rows+held}) if not self.checking else len(rows)} 页")
         self.strip.setVisible(bool(self.lines))
+        current={r.page_id for r in self.host.records}
+        self.queue.omitted.update(current-self.seen)
+        self.seen=current
+        self.queue.omitted.intersection_update(current)
+        self.queue.reviewing=self.checking
         if rows != self.queue.lines:
             self.queue.update_lines(rows,animate and not self.host._prefs["reduce_motion"])
         QTimer.singleShot(0,self.queue,self.queue.metrics)
-        self.title.setText("待核原件" if self.checking else "出纸顺序")
+        self.title.setText("待核原件" if self.checking else "本页勾选")
         self.batch.setToolTip("全部未锁批次可合并预览，锁序批次单独核对。")
         self.batch.setVisible(not self.checking and self.batch.count()>0)
         self.filter_bar.setVisible(bool(self.lines))
@@ -534,6 +565,29 @@ class LiveDesk(QWidget):
             self.empty_action.setText("清除筛选" if query else "查看待核")
         self.footer()
 
+    def inherit_scope(self):
+        # Queue checkboxes and exclusions are separate views. Never widen a filtered selection.
+        w=self.host
+        rows,_=w.proxy_model.selection()
+        allowed={r.page_id for r in rows}
+        self.seen={r.page_id for r in w.records}
+        self.queue.omitted=self.seen-allowed
+        self.queue.number()
+        self.queue.viewport().update()
+        self.footer()
+
+    def pick_range(self):
+        if self.checking or self.print_job or self.previewing or self.blocked:return
+        current={r.pid for r in self.queue.lines}
+        if not current:return
+        if current & self.queue.omitted:
+            self.queue.omitted.difference_update(current)
+        else:
+            self.queue.omitted.update(current)
+        self.queue.number()
+        self.queue.viewport().update()
+        self.footer()
+
     def selected(self):
         if self.checking:
             return []
@@ -544,6 +598,9 @@ class LiveDesk(QWidget):
         count=len(chosen)
         printer=self.host.cb_printer.currentText()
         copies=self.host._get_current_print_settings(printer).copies
+        self.pick.setVisible(bool(self.queue.lines) and not self.checking)
+        self.pick.setText("取消当前" if count and count==len(self.queue.lines) else "全选当前")
+        self.pick.setEnabled(not self.print_job and not self.blocked)
         self.cta.setEnabled(bool(chosen) and not self.print_job and not self.blocked)
         self.detail.setText("查看并处理" if self.checking else "看原件")
         if self.checking and self.queue.row()>=0:
@@ -553,9 +610,11 @@ class LiveDesk(QWidget):
             self.total.setText("待核面单不参与常规打印")
             self.cta.setText("请先核对")
         else:
-            qty=sum(r.quantity or 0 for r in chosen)
+            qty=sum(r.quantity or 0 for r in chosen if not r.issue)
+            pending=sum(bool(r.issue) for r in chosen)
+            goods=f"商品待补 {pending} 页" if pending else f"{qty} 件"
             paper=self.host._get_current_print_settings(printer).summary_text().split(" · ")[0]
-            self.total.setText(f"已选 {queue_metrics.numbers(chosen)} 单  /  {count} 页　 {qty} 件　 {copies} 份　 {paper}")
+            self.total.setText(f"已选 {queue_metrics.numbers(chosen)} 单  /  {count} 页　 {goods}　 {copies} 份　 {paper}")
             self.cta.setText(("预览打印" if runtime.formal() else "预览模拟打印")+f"   {count*copies} 张")
             if runtime.formal() and not printer:
                 self.cta.setText("选择打印机")
@@ -670,7 +729,8 @@ class LiveDesk(QWidget):
     def preview(self):
         w=self.host
         rows=self.selected()
-        if self.stack.currentWidget()!=self.workspace or self.blocked or self.print_job or self.previewing or not rows:
+        if (self.stack.currentWidget()!=self.workspace or self.blocked or self.print_job or self.previewing
+                or w.side.print_flow.locked or not rows):
             return
         printer=w.cb_printer.currentText().strip()
         if not printer:
@@ -691,12 +751,16 @@ class LiveDesk(QWidget):
             records.append(r)
         settings=deepcopy(w._get_current_print_settings(printer))
         from .check_queue import selected_rows
-        held=selected_rows(self)
+        held=[r for r in selected_rows(self) if not self.printable(r)]
         omitted=[r for r in self.queue.lines if r.pid in self.queue.omitted]
         records[0]._excluded=([manifest.page(r,0,queue_metrics.reason(r.issue)+" · 待核") for r in held]+
                               [manifest.page(r,0,"未勾选") for r in omitted])
         records[0]._outside=max(0,len(self.lines)-len(rows)-len(held)-len(omitted))
-        selection=(self.batch.currentData(),self.search.text(),frozenset(self.queue.omitted))
+        visible={r.pid for r in self.queue.lines}
+        def current():
+            return (self.batch.currentData(),self.search.text(),frozenset(self.queue.omitted & visible),
+                    [r.pid for r in self.selected() if r.pid in visible])
+        selection=current()
         review=w.shipping.print_review(records)
         from .. import print_plan
         if runtime.formal():
@@ -719,7 +783,7 @@ class LiveDesk(QWidget):
         confirmed=dialog.get_confirmed_records()
         authorized=dialog.chk_authorize_risk.isChecked()
         dialog.deleteLater()
-        if (selection!=(self.batch.currentData(),self.search.text(),frozenset(self.queue.omitted)) or
+        if (not w.on_home() or w.side.print_flow.locked or selection!=current() or
                 [r.page_id for r in confirmed]!=[r.pid for r in rows] or
                 review!=w.shipping.print_review(confirmed)):
             self.message("放行范围变化，未提交。")
@@ -748,7 +812,7 @@ class LiveDesk(QWidget):
         except ValueError as exc:
             return self.message(str(exc))
         self.print_snapshot=confirmed
-        self.print_job=w.async_jobs.submit_print(confirmed,printer,print_settings=settings,approval=plan,
+        self.print_job=w._submit_print(confirmed,printer,print_settings=settings,approval=plan,
                             log_path=w.log_path,history_db=w.history_db,verify_spooler=True)
         self.order.setEnabled(False)
         self.schedule()
@@ -768,7 +832,7 @@ class LiveDesk(QWidget):
                     old.selected=False
         self.print_snapshot=[]
         ok=res.get("ok") and (res.get("verification") or {}).get("ok")
-        if res.get("batch_id"):
+        if res.get("batch_id") and not ok and not res.get("partial_ok"):
             self.result.show_run(res["batch_id"])
         self.message("已提交，请核对出纸。尚未登记发货。" if ok else
                      "未能核验全部出纸，请在原排单核对批次，勿重复打印。")

@@ -76,7 +76,7 @@ def _wrap_scroll(inner: QWidget) -> QScrollArea:
     scroll = QScrollArea()
     scroll.setWidgetResizable(True)
     scroll.setFrameShape(QFrame.Shape.NoFrame)
-    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
     scroll.setWidget(inner)
     return scroll
 
@@ -527,7 +527,7 @@ class PrintLedgerPage(QWidget):
         # 顶栏
         top = QHBoxLayout()
         top.setSpacing(8)
-        title = QLabel("发货簿 · 打印归档")
+        title = QLabel("历史归档 · 已入簿与手动移入")
         title.setProperty("role", "workspace-title")
         self.lbl_summary = QLabel("共 0 个发货簿 · 0 张已打印归档面单")
         self.lbl_summary.setStyleSheet(
@@ -1598,11 +1598,13 @@ class SettingsPage(QWidget):
         pr_lay.setSpacing(10)
 
         pr_top = QHBoxLayout()
-        lbl_pr_t = QLabel("真实热敏打印机参数（按打印机独立持久化）")
+        lbl_pr_t = QLabel("热敏打印机")
+        lbl_pr_t.setToolTip("每台打印机单独保存参数")
         lbl_pr_t.setProperty("role", "section-title")
         lbl_pr_t.setStyleSheet("border: none;")
         self.cb_printer = QComboBox()
-        self.cb_printer.setMinimumWidth(240)
+        self.cb_printer.setMinimumWidth(150)
+        self.cb_printer.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.cb_printer.setFixedHeight(28)
         self.cb_printer.currentTextChanged.connect(self.printer_selection_changed.emit)
         btn_ref_pr = QPushButton("刷新列表")
@@ -1615,8 +1617,7 @@ class SettingsPage(QWidget):
             lambda: self.check_printer_status_requested.emit(self.cb_printer.currentText().strip())
         )
         pr_top.addWidget(lbl_pr_t)
-        pr_top.addStretch(1)
-        pr_top.addWidget(self.cb_printer)
+        pr_top.addWidget(self.cb_printer,1)
         pr_top.addWidget(self.btn_check_printer)
         pr_top.addWidget(btn_ref_pr)
         pr_lay.addLayout(pr_top)
@@ -2140,7 +2141,9 @@ class SettingsPage(QWidget):
 
         self.lbl_log_summary = QLabel("共 0 条记录")
         self.lbl_log_summary.setProperty("role", "secondary")
-        row1.addWidget(self.lbl_log_summary)
+        tc_lay.addLayout(row1)
+        row1=QHBoxLayout()
+        row1.addWidget(self.lbl_log_summary,1)
 
         self.btn_open_unknown = QPushButton("核对中断未知批次")
         self.btn_open_unknown.setProperty("variant", "danger-soft")
@@ -2281,11 +2284,11 @@ class SettingsPage(QWidget):
         if v_st == "archived":
             return "archived", f"{short_bid} · 已归档"
         if v_st == "verified":
-            return "verified", f"{short_bid} · 核验完成"
+            return "verified", f"{short_bid} · 队列已核"
         if b_st == BATCH_STATE_CONFIRMED:
             return "confirmed", f"{short_bid} · 已打印"
         if b_st == BATCH_STATE_SUBMITTED:
-            return "submitted", f"{short_bid} · 已打印"
+            return "submitted", f"{short_bid} · 已提交"
         return "pending", short_bid
 
     def refresh_operation_logs(self) -> None:

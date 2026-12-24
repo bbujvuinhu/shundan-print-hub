@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtWidgets import QDialog
 from tests.conftest import formal_session
-from tests.test_live091 import win, create, idle
+from tests.test_live091 import win, create, idle,pick_current
 from tests import compare014 as lab
 from src import manifest, print_plan, isolated_guard, runtime, upgrade
 from src.history_db import HistoryDB
@@ -37,12 +37,14 @@ def test_real_parent_mix(win,monkeypatch):
     assert d["calls"][0]["tracking"]==["YT0000000003067"]
     db=w.history_db
     bid=first["batches"][0]["batch_id"]
-    assert len(w.archive_batch_to_completed(bid,[w.records[1]],PR))==1
+    assert w.book.isVisible() and db.count_completed_tasks()==1 and len(w.records)==3
+    w.book.back.click()
     w._on_restore_completed_tasks_requested([db.list_completed_tasks()[0]["id"]])
     for r in w.records:
         r.selected=lab.tn(r)!="3075"
         if lab.tn(r)=="3073":
             r.add_review_reason("待核页")
+    w.table_model.selection_state_changed.emit()
     opt["skip_review"]=True
     now=submit(w,d,"legacy")
     d.update(before=first,after=now)
@@ -64,6 +66,7 @@ def test_real_parent_mix(win,monkeypatch):
 def test_cancel_first_requires_manual_result(win,monkeypatch,yes):
     w=win
     d,opt=lab.setup(w,monkeypatch,"withdraw-"+str(yes))
+    pick_current(w.home)
     lab.reprint_controls(w,d,opt,monkeypatch)
     current=submit(w,d)
     bid=current["batches"][0]["batch_id"]
@@ -93,6 +96,7 @@ def test_cancel_first_requires_manual_result(win,monkeypatch,yes):
 def test_generations_archive_and_concurrent_reversal(win,monkeypatch):
     w=win
     d,opt=lab.setup(w,monkeypatch,"generations")
+    pick_current(w.home)
     lab.reprint_controls(w,d,opt,monkeypatch)
     first=submit(w,d)
     bid=first["batches"][0]["batch_id"]
@@ -123,15 +127,22 @@ def test_generations_archive_and_concurrent_reversal(win,monkeypatch):
 def test_definite_failure_retry_and_partial_boundary(win,monkeypatch):
     w=win
     d,opt=lab.setup(w,monkeypatch,"retry",(7,"raw",5))
+    pick_current(w.home)
     lab.reprint_controls(w,d,opt,monkeypatch)
     opt["action"]=lambda k:dict(ok=False,error="拒绝") if k=="RAW" else lab.ok
     first=submit(w,d)
     assert [x["kind"] for x in d["calls"]]==["XPS","RAW"]
     assert first["picking"][0]["units"]==8
     assert not w.open_reprint_batch_dialog(first["batches"][0]["batch_id"])
-    opt["action"]=None
+    assert w.book.isVisible() and w.history_db.count_completed_tasks()==4
+    w.book.back.click()
+    # Each deliberately retried segment receives a distinct spooler receipt.
+    ids = iter((49, 50))
+    opt["action"] = lambda k: dict(ok=True, job_id=next(ids))
     for r in w.records:
         r.selected=r.batch_state=="failed"
+    w.table_model.selection_state_changed.emit()
+    assert w.btn_print.isEnabled()
     after=submit(w,d,"legacy")
     d.update(first=first,after=after)
     lab.save("retry",d)
@@ -143,6 +154,7 @@ def test_definite_failure_retry_and_partial_boundary(win,monkeypatch):
 def test_more_than_300_and_manual_not_sent(win,monkeypatch):
     w=win
     d,opt=lab.setup(w,monkeypatch,"over300")
+    pick_current(w.home)
     opt["verify"]=dict(ok=False,state="timeout")
     bid=submit(w,d)["batches"][0]["batch_id"]
     db=w.history_db
@@ -194,6 +206,7 @@ def test_frozen_scope(win,monkeypatch,change):
 def test_legacy_replay(win,monkeypatch,change):
     w=win
     d,opt=lab.setup(w,monkeypatch,"prior-"+change)
+    pick_current(w.home)
     lab.reprint_controls(w,d,opt,monkeypatch)
     db=w.history_db
     bid=submit(w,d)["batches"][0]["batch_id"]
@@ -218,6 +231,7 @@ def test_legacy_replay(win,monkeypatch,change):
 def test_upgrade_current_and_no_stale_snapshot(win,monkeypatch,tmp_path):
     w=win
     d,opt=lab.setup(w,monkeypatch,"rollback")
+    pick_current(w.home)
     src=w.base_dir
     db=w.history_db
     pid=w.records[0].page_id
@@ -242,6 +256,7 @@ def test_upgrade_current_and_no_stale_snapshot(win,monkeypatch,tmp_path):
 def test_reprint_widgets(win,monkeypatch):
     w=win
     d,opt=lab.setup(w,monkeypatch,"reprint-video")
+    pick_current(w.home)
     lab.reprint_controls(w,d,opt,monkeypatch)
     first=submit(w,d)
     folder=lab.ART/lab.RUN
@@ -261,6 +276,8 @@ def test_reprint_widgets(win,monkeypatch):
         x.btn_confirm.click()
     monkeypatch.setattr(MisprintRecoveryDialog,"exec",lambda x:opt["modal"](x,choose))
     monkeypatch.setattr(ReprintConfirmDialog,"exec",lambda x:opt["modal"](x,typed))
+    assert w.book.isVisible() and not w.records
+    w.book.back.click()
     lab.misprint(w,d)
     assert len(d["calls"])==2 and d["calls"][0]["sha256"]==d["calls"][1]["sha256"]
     assert len(manifest.recent(w.history_db))==1
@@ -357,6 +374,7 @@ def test_reexport(win,monkeypatch,case):
         for i in (1,2):
             deliver(w,3,[("3078","3199"),("批次：早班",f"子母件 {i}/2")])
         settle(w)
+        pick_current(w.home)
         assert len(w.home.selected())==2
         now=submit(w,d)
         assert len(d["calls"])==1 and len(d["calls"][0]["tracking"])==2
@@ -365,11 +383,13 @@ def test_reexport(win,monkeypatch,case):
     else:
         deliver(w,5)
         settle(w)
+        pick_current(w.home)
         original=w.records[0]
         assert original.shop_name and original.shop_platform
         first=submit(w,d)
         bid=first["batches"][0]["batch_id"]
-        assert len(w.archive_batch_to_completed(bid,w.records[:],PR))==1
+        assert not w.records and w.book.isVisible() and db.count_completed_tasks()==1
+        w.book.back.click()
         change={"same":("A01","Z01"),"another-shop":("栖川店","雪松店"),
                 "same-tail":("YT0000000003078","YT0000001003078")}[case]
         deliver(w,5,[change])
@@ -378,6 +398,8 @@ def test_reexport(win,monkeypatch,case):
         new=w.records[0]
         assert new.page_id!=original.page_id and new.file_sha256!=original.file_sha256
         new.selected=True
+        w.table_model.selection_state_changed.emit()
+        assert w.btn_print.isEnabled()
         now=submit(w,d,"legacy")
         d.update(first=first,old=[original.page_id,original.tracking_no,original.shop_name],
                  new=[new.page_id,new.tracking_no,new.shop_name])
@@ -389,6 +411,8 @@ def test_reexport(win,monkeypatch,case):
                 link=c.execute("SELECT kind,parent FROM print_evidence ORDER BY rowid DESC LIMIT 1").fetchone()
                 assert tuple(link)==("duplicate",first["attempts"][0]["attempt_id"])
             assert now["attempts"][-1]["reprint_flag"]==1 and len(now["picking"])==1
+            assert not w.records and not w.book.unfinished and db.count_completed_tasks()==2
+            assert len(w.book.rows)==1 and w.book.rows[0]["count"]==1
         elif case=="another-shop":
             assert new.tracking_no==original.tracking_no and new.shop_name!=original.shop_name
             assert len(d["calls"])==1 and len(now["attempts"])==1

@@ -165,7 +165,9 @@ COLUMNS = {'completed_reprint': 'batch task',
 
 OPTIONAL = {
     "detail_link":"child owner position", "detail_scan":"pid digest",
-    "book_stamp":"run at",
+    "book_stamp":"run at", "book_detail":"id aid payload checksum",
+    "book_scan":"aid run pid hash page version state automatic",
+    "book_scan_control":"id paused",
     "book_event":"id trial parcel kind at",
     "goods_note":"id run pid seq name spec qty stamp",
     "queue_removed":"pid op version pos", "desk_trial":"pid run first_run",
@@ -313,7 +315,7 @@ def compare(before, after):
     for name, digest in before["表摘要"].items():
         if after["表摘要"].get(name) != digest:
             changes.append(f"表 {name} 的记录或排序已变化")
-    for name in ("print_manifest","run_source","print_evidence","book_event","book_stamp"):
+    for name in ("print_manifest","run_source","print_evidence","book_event","book_stamp","book_detail","book_scan","book_scan_control"):
         if (name not in before["表摘要"] and name in after["表摘要"]
                 and after["表摘要"][name]!=hashlib.sha256(b"").hexdigest()):
             changes.append(f"新增打印证据 {name}，禁止回退")

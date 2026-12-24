@@ -13,6 +13,7 @@ def install(con):
         previous TEXT NOT NULL,facts TEXT NOT NULL,checksum TEXT NOT NULL,
         history_id INTEGER NOT NULL DEFAULT 0,ledger_id INTEGER NOT NULL DEFAULT 0,
         channel TEXT NOT NULL DEFAULT '',payload TEXT NOT NULL DEFAULT '',code TEXT NOT NULL DEFAULT '')""")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_evidence_parent ON print_evidence(parent)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_print_code ON print_evidence(code)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_evidence_request ON print_evidence(request)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_unresolved ON print_attempts(status,batch_id)")
@@ -72,7 +73,7 @@ def project(con, aid, now, *, restore=False):
 
 
 def status_text(state, repeat=False):
-    return {"submitting":"正在提交","submitted":"已打印(补打)" if repeat else "已打印",
+    return {"submitting":"正在提交","submitted":"已提交(补打)" if repeat else "已提交",
             "confirmed":"已确认出纸","unknown":"出纸结果未知，待人工核对",
             "failed":"未提交，请重新预览"}.get(state,"待打印")
 
@@ -147,7 +148,7 @@ def update(db, bid, items, now, error="", records=(), printer="", channel="", pa
             aid = old["attempt_id"]
             before = old["status"]
             if before != "submitting" and not (before=="submitted" and st=="unknown" and con.execute(
-                    "SELECT 1 FROM print_batches WHERE batch_id=? AND verify_status='' AND status='submitted'",
+                    "SELECT 1 FROM print_batches WHERE batch_id=? AND verify_status='' AND status IN ('submitted','unknown','partial_failed')",
                     (bid,)).fetchone()):
                 continue
             con.execute("""UPDATE print_attempts SET status=?,spool_job_id=?,error_message=?,updated_at=?
@@ -223,11 +224,19 @@ def reconcile(db, bid, resolution, ids, now):
         return dict(db.get_print_batch(bid),resolution=resolution,reconciled_page_ids=done)
 
 
+def shipped_run(db,bid):
+    from . import book,runtime
+    return runtime.formal() and any(r["sent"] and (r["run"]==bid or any(h[1]==bid for h in r["history"]))
+                                    for r in book.snapshot(db))
+
+
 def revert(db, bid, cancelled, now):
     with db.batch_transaction() as con:
         batch = db.get_print_batch(bid)
         if not batch:
             raise KeyError(bid)
+        if shipped_run(db,bid):
+            return dict(ok=False,blocked=True,error="批次已有发货登记，核对后请先撤销对应登记")
         already = batch["status"]=="reverted"
         count = pending = 0
         if not already:

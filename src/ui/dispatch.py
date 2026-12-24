@@ -205,9 +205,15 @@ class DispatchWindow(DeskActions,ReviewActions,QDialog):
         self.host=host
         self.desk=host.shipping
         self.remote=None
-        self.setWindowTitle(f"顺单 v{__version__} · 发货工作台 · " + ("正式" if runtime.formal() else "安全试用"))
-        self.resize(max(900,min(1360,self.screen().availableGeometry().width()-32)), max(540,min(850,self.screen().availableGeometry().height()-58)))
-        self.setMinimumSize(870,530)
+        self.setWindowTitle(f"顺单 v{__version__} · 装箱分单 · " + ("正式" if runtime.formal() else "安全试用"))
+        area=self.screen().availableGeometry()
+        width=min(1360,max(720,area.width()-32))
+        height=min(850,max(382,area.height()-58))
+        if host.isVisible():
+            width=min(width,max(720,host.width()))
+            height=min(height,max(382,host.height()-16))
+        self.setMinimumSize(710,375)
+        self.resize(width,height)
         self.setStyleSheet("""
         QDialog { background:#f3f6f8; color:#173549; }
         QLabel, QComboBox, QLineEdit, QPushButton {font-family:"Microsoft YaHei UI";font-size:14px;}
@@ -243,7 +249,17 @@ class DispatchWindow(DeskActions,ReviewActions,QDialog):
         self.logs=[]
         self.tabs=QTabWidget()
         root=QVBoxLayout(self)
-        root.setContentsMargins(16,12,16,10)
+        if height<540 or width<900:
+            self.setStyleSheet(self.styleSheet()+"""
+                QDialog QPushButton {padding:1px 5px;font-size:13px}
+                QTabBar::tab {padding:5px 10px}
+                QHeaderView::section {padding:4px}
+                QLabel[role='numbers'] {padding:4px;font-size:13px}
+            """)
+            root.setContentsMargins(8,6,8,6)
+            root.setSpacing(4)
+        else:
+            root.setContentsMargins(16,12,16,10)
         head=row(root)
         self.back_home=self.action(head,"返回发货台",lambda:self.tabs.setCurrentIndex(0))
         self.headline=label("顺单   /   发货台","dispatch-title")
@@ -557,6 +573,9 @@ class DispatchWindow(DeskActions,ReviewActions,QDialog):
         model=self.host.table_model
         if len(changed)>30 and not model.mutations_paused:
             replacements={r.page_id:r for r in changed}
+            for rec in changed:
+                old=model.get_record(rec.page_id)
+                rec.selected=bool(old and old.selected and not rec.needs_review and rec.batch_state=="pending")
             model.set_records([replacements.get(r.page_id,r) for r in self.host.records])
         else:
             for rec in changed:

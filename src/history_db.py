@@ -573,7 +573,11 @@ class HistoryDB:
         existing = self.get_source_file_by_hash(file_hash)
         with self._lock:
             if self._conn.execute("""SELECT 1 FROM detail_link l JOIN pages p ON p.page_id=l.child
-                                     WHERE p.file_hash=? LIMIT 1""",(file_hash,)).fetchone():
+                                     WHERE p.file_hash=? AND NOT EXISTS(
+                                     SELECT 1 FROM pages s WHERE s.file_hash=p.file_hash
+                                     AND s.is_active=0 AND s.batch_state='pending' AND s.last_attempt_id=''
+                                     AND NOT EXISTS(SELECT 1 FROM detail_link z WHERE z.child=s.page_id))
+                                     LIMIT 1""",(file_hash,)).fetchone():
                 return SourceFileLoadDecision(file_hash=file_hash,action="skip_active",already_printed=False)
         in_session = active_session_hashes is not None and file_hash in active_session_hashes
         if existing is None:
@@ -996,7 +1000,7 @@ class HistoryDB:
 
     def apply_document_tracking(
         self, page: DocumentPageVersion, observed_hash: str, value: str, *, conflict: bool,
-        cancelled: Callable[[], bool],
+        cancelled: Callable[[], bool], header=None,
     ) -> tuple[str, str]:
         """Compare and merge only an eligible page. Return the committed field version."""
         if observed_hash != page.file_hash or cancelled():
@@ -1024,6 +1028,17 @@ class HistoryDB:
                     )
                 """, (page.page_id, value)).fetchall()
                 record.tracking_no = value
+                if header is not None:
+                    if (header.page_id != page.page_id or header.tracking_no != value or
+                            record.detail.get("pages") or overrides):
+                        return "stale", ""
+                    from .models import UNCONFIRMED_CARRIERS
+                    if record.carrier in UNCONFIRMED_CARRIERS:
+                        record.carrier = header.carrier
+                    for key in ("province", "city", "three_seg_code"):
+                        if not getattr(record, key):
+                            setattr(record, key, getattr(header, key))
+                    record.parse_method = header.parse_method
                 _recompute_duplicate_and_review(record, history_db=self,
                                                 existing_records=[self._row_to_waybill_record(peer) for peer in matching],
                                                 preserve_selection=True)
@@ -1031,6 +1046,7 @@ class HistoryDB:
                     record.history_row_id = self.record_received(
                         tracking_no=value, carrier=record.carrier, source_file=record.source_file,
                         source_hash=page.file_hash, page_index=page.page_index, page_id=page.page_id,
+                        received_at=record.received_at,
                     )
             else:
                 return "unchanged", ""
@@ -1043,6 +1059,10 @@ class HistoryDB:
             for key in ("tracking_no", "review_reasons", "needs_review", "is_duplicate", "duplicate_count",
                         "duplicate_info", "duplicate_kind", "history_row_id"):
                 before[key] = snapshot[key]
+            if header is not None and not conflict:
+                for key in ("carrier", "province", "city", "three_seg_code", "parse_method"):
+                    if key in snapshot:
+                        before[key] = snapshot[key]
             conn.execute("UPDATE pages SET parsed_snapshot_json=?, selected=?, updated_at=? WHERE page_id=?",
                          (json.dumps(before, ensure_ascii=False), int(record.selected), _now_str(), page.page_id))
             version = conn.execute("SELECT field_version FROM pages WHERE page_id=?", (page.page_id,)).fetchone()[0]
@@ -1605,6 +1625,37 @@ class HistoryDB:
             )
             return int(cur.lastrowid or 0)
 
+    def importable_pages(self, records):
+        """Match the receipt and archive fences before writing history, including mixed files."""
+        if not records:
+            return []
+        distinct = {}
+        for rec in records:
+            distinct.setdefault(ensure_record_page_id(rec), rec)
+        ids = list(distinct)
+        with self.batch_transaction(read_only=True) as conn:
+            for start in range(0, len(ids), 350):
+                part = ids[start:start+350]
+                marks = ",".join("?" for _ in part)
+                for (pid,) in conn.execute(f"SELECT child FROM detail_link WHERE child IN ({marks})",part):
+                    distinct.pop(pid, None)
+                for (pid,) in conn.execute(f"SELECT page_id FROM completed_tasks WHERE page_id IN ({marks})",part):
+                    distinct.pop(pid, None)
+                for pid,active,state,attempt,hashed,page in conn.execute(
+                    f"""SELECT page_id,is_active,batch_state,last_attempt_id,file_hash,page_index
+                        FROM pages WHERE page_id IN ({marks})""",part):
+                    rec = distinct.get(pid)
+                    if not rec:
+                        continue
+                    if (active or attempt or state!="pending" or
+                            (hashed,page)!=(rec.file_sha256,rec.page_index)):
+                        distinct.pop(pid, None)
+                    elif rec.is_archived_reloaded and not conn.execute(
+                            "SELECT 1 FROM print_attempts WHERE page_id=? LIMIT 1",(pid,)).fetchone():
+                        # Unprinted sibling cleared by the operator in a partially printed source.
+                        rec.is_archived_reloaded = False
+        return list(distinct.values())
+
     def record_received_batch(self, records: Sequence[WaybillRecord], *, received_at: str | None = None) -> int:
         """单事务批量写入收单历史与 pages 快照（500 单仅 1 次 SQLite 事务）。"""
         ts = received_at or _now_str()
@@ -2128,6 +2179,7 @@ class HistoryDB:
         printer_name: str = "",
         completed_at: str | None = None,
         log_event: bool = True,
+        receipt_only: bool = False,
     ) -> list[dict[str, Any]]:
         """将已打印面单归档至「完成任务」（completed_tasks），从待打工作台移出并写入操作日志。"""
         recs = list(records)
@@ -2148,7 +2200,9 @@ class HistoryDB:
                            JOIN print_batches b ON b.batch_id=a.batch_id
                            WHERE a.batch_id=? AND p.page_id=? AND a.page_id=p.page_id
                              AND (a.status='confirmed' OR (a.status='submitted' AND b.verify_status IN
-                             ('verified','verified_by_submit','archived')))""", (eff_bid, pid)
+                             ('verified','verified_by_submit','archived') OR
+                             (? AND a.status='submitted' AND b.verify_status='render_failed'
+                                AND a.spool_job_id<>'')))""", (eff_bid,pid,receipt_only)
                     ).fetchone()
                     if page is None or (rec.last_attempt_id and rec.last_attempt_id != page["last_attempt_id"]):
                         raise ValueError("本页未核验或已有新任务，不能归档")
@@ -2184,6 +2238,8 @@ class HistoryDB:
                 if existing_ct is not None:
                     print_cnt = max(print_cnt, int(existing_ct["print_count"] or 1))
 
+                if receipt_only and rec.product_issue=="待补识别":
+                    rec.product_issue="已提交，商品明细待补"
                 prod_summary, safe_items = _format_completed_product_summary(rec)
                 safe_remark = redact_free_text(rec.order_remark or "").strip()
                 # 严格零 PII 快照（绝不保存收件人、电话、详址）
@@ -2194,7 +2250,7 @@ class HistoryDB:
                 safe_snap["product_info"] = prod_summary
                 safe_snap["items"] = safe_items
                 safe_snap["order_remark"] = safe_remark
-                safe_snap["print_status"] = "已打印"
+                safe_snap["print_status"] = rec.print_status if receipt_only else "已打印"
 
                 row_payload = {
                     "page_id": pid,
@@ -2279,38 +2335,30 @@ class HistoryDB:
                     ),
                 )
 
-                # 将 pages 中对应页移出待打工作台（is_active=0，保留已确认态）
-                rec.batch_state = BATCH_STATE_CONFIRMED
-                rec.print_status = "已打印"
+                # 归档只改变工作台可见性，保留原有回执。
+                if not rec.last_attempt_id:
+                    rec.batch_state = BATCH_STATE_CONFIRMED
+                    rec.print_status = "已打印"
                 rec.selected = False
-                self.upsert_page(rec, sort_order=orig_sort, is_active=False)
+                if receipt_only:
+                    # Retire the transient OCR state without changing overrides, goods or receipts.
+                    snapshot=json.loads(page["parsed_snapshot_json"])
+                    if snapshot.get("product_issue")=="待补识别":
+                        snapshot["product_issue"]="已提交，商品明细待补"
+                    if not rec.last_attempt_id or not conn.execute(
+                            """UPDATE pages SET is_active=0,selected=0,updated_at=?,parsed_snapshot_json=?
+                               WHERE page_id=? AND last_attempt_id=? AND last_batch_id=? AND is_active=1
+                               AND batch_state IN ('submitted','confirmed')""",
+                            (ts,json.dumps(snapshot,ensure_ascii=False),pid,rec.last_attempt_id,eff_bid)).rowcount:
+                        raise ValueError("打印回执已变化，保留工作台记录")
+                else:
+                    self.upsert_page(rec, sort_order=orig_sort, is_active=False)
                 if conn.execute("SELECT 1 FROM pages WHERE page_id=? AND is_active=1", (pid,)).fetchone():
                     raise ValueError("当前任务已变化，未归档。请刷新工作台")
 
                 saved = conn.execute("SELECT * FROM completed_tasks WHERE page_id = ?", (pid,)).fetchone()
                 if saved is not None:
                     archived_rows.append(dict(saved))
-
-            if bid:
-                conn.execute(
-                    """
-                    UPDATE print_batches
-                    SET status = CASE WHEN status = 'submitted' THEN 'confirmed' ELSE status END,
-                        verify_status = 'archived',
-                        updated_at = ?
-                    WHERE batch_id = ?
-                    """,
-                    (ts, bid),
-                )
-                conn.execute(
-                    """
-                    UPDATE print_attempts
-                    SET status = CASE WHEN status = 'submitted' THEN 'confirmed' ELSE status END,
-                        updated_at = ?
-                    WHERE batch_id = ?
-                    """,
-                    (ts, bid),
-                )
 
             if log_event:
                 self.add_operation_log(
@@ -2655,7 +2703,8 @@ class HistoryDB:
                     rec = self.completed_task_to_waybill_record(task, seq=idx)
                 rec.is_duplicate = True
                 rec.print_status = "已打印，请授权补打"
-                rec.batch_state = "confirmed"
+                if not rec.last_attempt_id:
+                    rec.batch_state = "confirmed"
                 rec.selected = False
                 orig_sort = float(task.get("orig_sort_order") or idx)
                 self.upsert_page(rec, sort_order=orig_sort, is_active=True)

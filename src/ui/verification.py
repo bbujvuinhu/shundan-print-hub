@@ -103,6 +103,11 @@ class WorkSplit(QSplitter):
         for pane in (self.w.side, self.w.detail_drawer):
             pane.large.setText("还原" if self.expanded else "大图")
         self.w.side.adapt()
+        # Hiding a QSplitter child changes the actual viewport after this event.
+        if not hasattr(self,"layout_timer"):
+            self.layout_timer=QTimer(self,singleShot=True,interval=0)
+            self.layout_timer.timeout.connect(self.w.side.adapt)
+        self.layout_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

@@ -6,7 +6,7 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock
 import pytest
-from tests.test_live091 import win,deliver,idle,confirmation,output,parse_file,create,wait,until
+from tests.test_live091 import win,deliver,idle,confirmation,output,parse_file,create,wait,until,pick_current
 from src import adaptive,review_edit,isolated_guard
 from src.dispatch import map_rows,suggest
 from src.goods_review import eligible
@@ -208,6 +208,7 @@ def test_legacy_is_ignored_in_sort_preview_and_device_data(win,monkeypatch,tmp_p
     h=w.home
     h.schedule()
     idle(w)
+    pick_current(h)
     assert len(h.selected())==4,[i.issue for i in h.lines]
     h.sort()
     idle(w)

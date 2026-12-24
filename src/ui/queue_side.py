@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QLineEdit, QSizePolicy, QStackedWidget,QCheckBox)
 from .. import desk_queue as queue, runtime, manifest, review_edit
 from ..history_db import compute_file_sha256
-from ..models import ProductItem
+from ..models import ProductItem,original_caption
 from .verification import build_tools
 
 
@@ -228,9 +228,7 @@ class Side(QFrame):
         if not self.w.detail_drawer.isHidden():
             self.w.set_drawer_visible(False,user_action=False)
         if widget is not self.image:
-            self.job = self.pid = ""
-            self.request = None
-            self.view.clear_page()
+            self.release_original()
             self.w.split.expanded = False
         self.setMinimumWidth(306 if widget is self.image else 364)
         self.back.setVisible(back)
@@ -259,6 +257,24 @@ class Side(QFrame):
             del self.saved_columns,w.table_view.expanded_widths
         w.fit_queue_controls(left)
 
+    def release_original(self):
+        # Invalidate late renders, then discard both copies and any edit controls.
+        self.pid=self.job=""
+        self.request=self.source=self.main_source=None
+        self.entry=self.entry_version=self.ver=self.history=self.amendment=None
+        self.pages=[]
+        self.values=[]
+        self.can_fix=False
+        self.view.clear_page()
+        self.edit_box.hide()
+        self.items.clear()
+        self.origin.clear()
+        for box in self.inputs:
+            box.setText("")
+        self.message.clear()
+        self.title.clear()
+        self.title.setToolTip("")
+
     def dismiss(self):
         if self.isHidden():
             return
@@ -269,13 +285,11 @@ class Side(QFrame):
         if self.print_flow.snapshot is not None:
             self.print_flow.invalidate()
         self.w.split.place()
-        self.job=self.pid=""
-        self.request=None
-        self.view.clear_page()
+        self.release_original()
         self.w.table_view.setFocus()
         self.w.table_view.horizontalScrollBar().setValue(getattr(self,"saved_x",0))
 
-    def original(self,pid,back=False,ledger=False):
+    def original(self,pid,back=False,ledger=False,entry=None):
         self.read_y=0
         if hasattr(self.w,"reader"):self.w.reader.box.hide()
         r=self.w.table_model.get_record(pid)
@@ -294,7 +308,7 @@ class Side(QFrame):
         self.edit_box.hide()
         self.view.clear_page()
         self.message.setText("正在读取原件…")
-        name=r.tracking_no or f"原件 {pid[3:9]} · 第 {r.page_index} 页"
+        name=r.tracking_no or original_caption(pid,r.page_index)
         if back:
             if not self.w.table_view.select_page_id(pid,scroll=True):
                 self.w.table_view.clearSelection()
@@ -304,9 +318,18 @@ class Side(QFrame):
                 name="历史 · "+name
         self.open(self.image,name,back)
         self.history=self.report if back and self.report["run"] else None
+        self.entry=None
+        if entry and archived:
+            from ..book_local import source
+            try:
+                _,self.entry_version=source(self.db,entry)
+                self.entry=entry
+            except ValueError:
+                pass
         self.amendment=queue.live_notes(self.db,self.history).get(pid) if self.history else None
-        self.fix.setText("印后更正" if self.history else "改商品")
-        self.fix.setVisible((not r.is_duplicate and not r.is_multi_piece and not r.erp_product)
+        self.fix.setText(("印后更正" if self.entry["goods"] else "补录商品") if self.entry
+                         else "印后更正" if self.history else "改商品")
+        self.fix.setVisible(bool(self.entry) or (not (self.history and r.manual_verified) and not r.is_duplicate and not r.is_multi_piece and not r.erp_product)
             and ((not archived and not self.history and not r.needs_review and not getattr(r,"_trial","")
                   and bool(self.db.pending_document_page(pid))) or (self.history is not None and
                   any(p["pid"]==pid and p.get("seq") and p.get("reason")!="补打不新增备货"
@@ -438,7 +461,7 @@ class Side(QFrame):
             self.done(jid,kind,b"")
 
     def edit(self):
-        if self.pid!=self.source.page_id:return
+        if not self.pid or self.pid!=self.source.page_id:return
         if self.w.reader.box.isVisible() and not self.w.reader.focus_page(self.pid):
             self.edit_box.hide()
             self.message.setText("当前筛选外，请切回原件所在范围后修改")
@@ -448,11 +471,17 @@ class Side(QFrame):
             return
         self.ver=self.db.pending_document_page(self.pid)
         self.values=self.source.items or [ProductItem()]
+        if self.entry:
+            book=self.w.book
+            if book.scan_stop and book.manual and self.entry["aid"] in book.scan_pages:
+                book.scan_stop.set()
+            self.values=[ProductItem(name=x["name"],sku=x.get("sku",""),
+                         specification=x.get("spec",""),quantity=x["qty"]) for x in self.entry["goods"]] or [ProductItem()]
         if self.amendment:
             n=self.amendment
             self.values=[ProductItem(name=n["name"],specification=n["spec"],quantity=n["qty"])]
         self.items.clear()
-        self.items.addItems([x.name or "待补" for x in self.values])
+        self.items.addItems([" ".join(filter(None,(x.name or "待补",x.sku,x.specification))) for x in self.values])
         self.items.setVisible(len(self.values)>1)
         self.fill(0)
         self.edit_box.show()
@@ -466,8 +495,20 @@ class Side(QFrame):
             box.setText(s)
 
     def commit(self):
+        if not self.pid:return
         try:
             from ..page_evidence import inspect
+            if self.entry:
+                from .. import book_local
+                book_local.correct(self.db,self.entry,self.entry_version,self.items.currentIndex(),
+                                   tuple(x.text().strip() for x in self.inputs))
+                self.edit_box.hide()
+                run=self.entry["run"]
+                self.w.switch_page(2)
+                self.w.book.focus_run(run)
+                self.w.lbl_status_left.setText("已保存印后明细，印时记录不变")
+                self.dismiss()
+                return
             if self.history:
                 fields=tuple(x.text().strip() for x in self.inputs)
                 queue.annotate(self.db,self.history,self.source,fields,self.amendment)

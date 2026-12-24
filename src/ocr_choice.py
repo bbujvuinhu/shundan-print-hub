@@ -32,7 +32,7 @@ BASE="随包 PP-OCRv4"
 ALT="轻量检测 v3 + 识别 v4"
 MiB=1024**2
 _gate=threading.Lock()
-_last="尚未优选。仅下载固定 PyPI 模型包并读取检测模型，全程只用内置合成图。"
+_last="尚未优选。仅使用通过校验的模型及内置合成图。"
 
 class Unavailable(Exception):
     pass
@@ -71,6 +71,14 @@ def model(folder,cancel):
         data=cache.read_bytes()
         if checked(data,MODEL):
             return data,"缓存校验通过"
+    from .ocr_engine import find_ocr_pack_worker
+    src,_=find_ocr_pack_worker()
+    if src and (src/NAME).is_file() and (src/NAME).stat().st_size==MODEL_SIZE:
+        data=(src/NAME).read_bytes()
+        if checked(data,MODEL):
+            return data,"随包轻量模型校验通过"
+    if getattr(sys,"frozen",False):
+        raise Unavailable("随包轻量模型缺失或损坏，请恢复完整程序")
     try:
         data=fetch(cancel)
     except OSError:

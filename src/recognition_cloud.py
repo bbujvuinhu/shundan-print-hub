@@ -32,6 +32,10 @@ class CloudError(DocumentCloudError):
     pass
 
 
+class ProcessedCrop(CloudError):
+    """A billed image was seen today but no verifiable cached answer is available."""
+
+
 class EvidenceError(CloudError):
     """The response cannot be used as merchandise evidence, even on HTTP 200."""
 
@@ -119,7 +123,8 @@ class Meter:
                 raise CloudError("同一请求结果未知，已锁住重发。请查账，改用本地核对")
             if c.execute("SELECT 1 FROM usage WHERE stamp=? AND state='done' AND day=?",(stamp,day)).fetchone():
                 target="指令" if kind in ("sort","sort_pro","design") else "裁片"
-                raise CloudError(f"今天已处理相同{target}，已阻止重复扣费，请本机核对")
+                error = ProcessedCrop if target=="裁片" else CloudError
+                raise error(f"今天已处理相同{target}，已阻止重复扣费，请本机核对")
             n,cost = c.execute("""SELECT coalesce(sum((kind='ocr')=(?='ocr')),0),coalesce(sum(cost),0)
                              FROM usage WHERE day=? AND state!='refused'""",(kind,day)).fetchone()
             limit = p.pages if kind=="ocr" else p.calls

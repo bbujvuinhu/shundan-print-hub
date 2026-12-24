@@ -52,6 +52,20 @@ def identity(r):
             hashlib.sha256(r.raw_init_header or b"").hexdigest())
 
 
+def unresolved_page(con, pid):
+    # Reject any unresolved attempt in the same chain, including older reprints.
+    return con.execute("""WITH RECURSIVE chain(aid) AS (
+            SELECT attempt_id FROM print_attempts WHERE page_id=?
+            UNION SELECT e.parent FROM print_evidence e JOIN chain c ON e.attempt=c.aid WHERE e.parent<>''
+            UNION SELECT e.attempt FROM print_evidence e JOIN chain c ON e.parent=c.aid
+        ) SELECT 1 FROM chain JOIN print_attempts a ON a.attempt_id=chain.aid
+            JOIN print_batches b ON a.batch_id=b.batch_id WHERE (a.status IN ('unknown','submitting') OR
+                (a.status='submitted' AND coalesce(b.verify_status,'') NOT IN
+                    ('verified','verified_by_submit','archived') AND NOT
+                    (b.verify_status='render_failed' AND coalesce(a.spool_job_id,'')<>''
+                     AND b.status IN ('partial_failed','unknown')))) LIMIT 1""",(pid,)).fetchone() is not None
+
+
 def _parent(con, pid, run, r):
     row = con.execute("""SELECT a.attempt_id,a.status,a.seq_in_batch,b.locked_page_ids_json,
         b.pre_print_snapshot_json,b.status,e.facts,e.checksum FROM print_attempts a
@@ -61,7 +75,7 @@ def _parent(con, pid, run, r):
     if len(row) != 1:
         raise ValueError("未找到唯一原批和原页记录，不能补打")
     aid, status, seq, ids, snapshot, state, facts, check = row[0]
-    if (status not in ("confirmed", "submitted", "unknown") or state in ("submitting", "reverted")
+    if (status not in ("confirmed", "submitted") or state in ("submitting", "reverted")
             or json.loads(ids)[seq-1] != pid):
         raise ValueError("原批有未送出或已撤回的页，请逐页核对，不能整批重打")
     if facts:
@@ -86,8 +100,9 @@ def _related(con, rec, line):
     tn = rec.tracking_no.strip().upper()
     if not tn:
         return ()
-    for row in con.execute("""SELECT a.batch_id,a.attempt_id,a.status,e.facts,e.checksum
+    for row in con.execute("""SELECT a.batch_id,a.attempt_id,a.status,e.facts,e.checksum,b.verify_status
             FROM print_evidence e JOIN print_attempts a ON e.attempt=a.attempt_id
+            JOIN print_batches b ON b.batch_id=a.batch_id
             WHERE e.code=? AND a.page_id<>? AND e.kind='first'
             AND a.status IN ('confirmed','submitted','unknown','submitting') ORDER BY a.rowid DESC""",
             (tn,rec.page_id)):
@@ -106,7 +121,9 @@ def _related(con, rec, line):
             continue
         exact=(all(scope) and scope==old and (rec.parcel_ref,rec.piece_index,rec.piece_total)==
                (facts["parcel"],facts["piece"],facts["total"]))
-        return ("duplicate" if exact and row[2] in ("confirmed","submitted") else "uncertain",row[0],row[1])
+        verified = (row[2] == "confirmed" or (row[2] == "submitted" and row[5] == "verified"))
+        if unresolved_page(con,facts["pid"]):verified=False
+        return ("duplicate" if exact and verified else "uncertain", row[0], row[1])
     return ()
 
 
@@ -166,6 +183,8 @@ def capture(db, records, route, *, parents=None, tasks=None):
             prior = tuple(con.execute("""SELECT a.batch_id,a.attempt_id,a.status,b.verify_status FROM print_attempts a
                     JOIN print_batches b ON b.batch_id=a.batch_id WHERE a.page_id=?
                     AND a.status NOT IN ('failed','reverted') ORDER BY a.rowid DESC LIMIT 1""",(pid,)).fetchone() or ())
+            if unresolved_page(con,pid):
+                raise ValueError("原页还有未明回执，请先核实是否出纸，不能重复提交")
             duplicate = r.is_duplicate or r.duplicate_kind != "none" or r.is_archived_reloaded
             parent_id = parents.get(pid) or (prior[0] if prior and duplicate else "")
             parent = _parent(con, pid, parent_id, r) if parent_id else ()
@@ -201,6 +220,8 @@ def approve(route, reviewed, records, printer, cfg, *, authorized=False, exclude
     if route not in ("home", "queue", "sync", "batch", "ledger"):
         raise ValueError("缺少打印入口")
     for p,r in zip(pages, records):
+        if p.risk[1] and not p.parent and not p.related:
+            raise ValueError("复收页不可直接出单。请核对是否已有首打，从原批申请补打。")
         if p.related and p.conflict:
             raise ValueError(f"完整单号已有记录，请核对店铺与包裹，查原批 {p.related[1]} 后从原件补打")
         if identity(r) != p.identity or p.conflict:
@@ -216,7 +237,9 @@ def approve(route, reviewed, records, printer, cfg, *, authorized=False, exclude
                 raise ValueError("本页已有任务，请核实出纸或从原批明确补打")
             if not p.parent and not p.line:
                 raise ValueError("面单已归档或不在可打印范围")
-        if p.prior and (p.prior[2] == "submitting" or (p.prior[2]=="submitted" and not p.prior[3])):
+        if p.parent and p.parent[2] not in ("submitted","confirmed"):
+            raise ValueError("原批回执待核，禁止重送")
+        if p.prior and (p.prior[2] in ("unknown","submitting") or (p.prior[2]=="submitted" and not p.prior[3])):
             raise ValueError("正在提交，请等待回执")
     return Approval(uuid.uuid4().hex, route, pages, printer, dump(asdict(cfg)), dump(list(excluded)),
                     int(hidden), bool(authorized))
@@ -265,6 +288,8 @@ def reserve(db, records, printer, cfg, plan, channel, key):
                 FROM pages WHERE page_id=?""", (p.pid,)).fetchone()
             if (row and tuple(row) != p.version[:6]) or (not row and not p.parent):
                 raise ValueError(CHANGED)
+            if unresolved_page(con,p.pid):
+                raise ValueError("原页或关联补打回执待核")
             if kind=="first" and con.execute("""SELECT 1 FROM waybill_history WHERE page_id=?
                     AND print_count>0""",(p.pid,)).fetchone():
                 raise ValueError("已有打印历史，请核实原批")
@@ -279,7 +304,7 @@ def reserve(db, records, printer, cfg, plan, channel, key):
                 carrier=r.carrier,related=p.related,
                 layout=p.layout, lock=p.lock, risk=p.risk, authorized=plan.risk_authorized,
                 route=plan.route, printer=printer, settings=json.loads(plan.settings), task=p.task,
-                goods=manifest.page(p.line,seq) if p.line else None,
+                goods=manifest.page(p.line,seq,p.line.issue) if p.line else None,
                 hidden=plan.hidden, excluded=json.loads(plan.excluded) if seq==1 else [])
             con.execute("""INSERT INTO print_evidence(attempt,request,kind,parent,previous,facts,checksum,code)
                            VALUES(?,?,?,?,?,?,?,?)""",(aid,plan.request,kind,p.parent[1] if p.parent else (p.related[2] if p.related else ""),

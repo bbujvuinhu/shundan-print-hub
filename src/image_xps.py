@@ -474,8 +474,11 @@ def page_needs_ocr_backfill(
 def product_lines(lines, record, *, exact=True):
     from .mdparse import printed_count, clean_detail_lines
     lines = clean_detail_lines(lines)
+    from .product_evidence import count_marker
     if exact and (caption:=printed_count(lines,record)):
         return [caption], ""
+    if any(count_marker(line) for line in lines):
+        return [], ""
     parsed_items, parsed_rem = parse_product_items(
         lines, tracking_no=record.tracking_no, three_seg_code=record.three_seg_code,
         recipient=record.recipient, address=record.address, privacy_phone=record.privacy_phone)
@@ -505,6 +508,7 @@ def enrich_xps_page_with_roi_ocr(
     rules: Sequence[CarrierRule] | None = None,
     resources: ImageResources | None = None,
     image_parts: list[tuple[str,bytes]] | None = None,
+    header_only: bool = False,
 ) -> bool:
     """对存在缺失字段（商品 / 省市 / 运单号 / 快递）且含视觉候选的 XPS 页面执行局部 ROI OCR 补全。
 
@@ -530,7 +534,7 @@ def enrich_xps_page_with_roi_ocr(
 
     can_barcode = bool(hints.image_boxes) and (need_tracking or need_carrier)
     need_product = not record.erp_product and (hints.has_any_ocr_candidate_for_product or (need_product and bool(_upper_strips(hints))))
-    can_product_ocr = enable_ocr and need_product
+    can_product_ocr = enable_ocr and need_product and not header_only
     can_region_ocr = enable_ocr and (need_region or need_tracking or need_carrier) and hints.has_any_ocr_candidate_for_region
 
     if not (can_barcode or can_product_ocr or can_region_ocr):
@@ -590,7 +594,7 @@ def enrich_xps_page_with_roi_ocr(
     # The file hash covers embedded image bytes. Include actual crop geometry,
     # engine revision, page, native field context and parser policy as well.
     revision = mgr.cache_identity()
-    policy = hashlib.sha256(repr(("roi12.1",layout,hints.image_boxes,revision,rules,
+    policy = hashlib.sha256(repr(("roi12.2",layout,hints.image_boxes,revision,rules,
                                   record.tracking_no,record.three_seg_code,record.shop_platform,
                                   record.shop_name,record.recipient,record.privacy_phone,record.address,
                                   need_region,need_tracking,need_carrier)).encode()).hexdigest()
@@ -604,7 +608,7 @@ def enrich_xps_page_with_roi_ocr(
 
     # Step B: 上联大头笔/省市头区 ROI（严格零 PII，仅提安全省/市 + 可选缺快递/单号/三段码，原文即焚！）
     if (need_region or need_tracking or need_carrier) and hints.has_any_ocr_candidate_for_region:
-        cache_key = (sha_key, page_idx, "region"+policy) if sha_key else None
+        cache_key = (sha_key, page_idx, ("header" if header_only else "region")+policy) if sha_key else None
         cached_reg = mgr.cache_get(cache_key) if cache_key else None
         if isinstance(cached_reg, dict):
             if need_region and (cached_reg.get("province") or cached_reg.get("city")):
@@ -640,7 +644,16 @@ def enrich_xps_page_with_roi_ocr(
                     ocr_used = True
                 if not res.ok or not res.items:
                     continue
-                ocr_lines = _ocr_items_to_lines(res.items)
+                # A provisional number is never taken from a weak or ambiguous OCR crop.
+                if header_only:
+                    strong = [item for item in res.items if item.score >= .94]
+                    numbers = {identify_carrier_and_tracking(item.text, rules=rules)[1] for item in strong}
+                    numbers.discard("")
+                    if len(numbers) != 1:
+                        continue
+                    ocr_lines = _ocr_items_to_lines(strong)
+                else:
+                    ocr_lines = _ocr_items_to_lines(res.items)
                 try:
                     if not (safe_prov and safe_city):
                         p_ext, c_ext = extract_safe_province_city_from_texts(ocr_lines)
@@ -664,6 +677,8 @@ def enrich_xps_page_with_roi_ocr(
                     res.items.clear()
 
                 # 若已补齐省市且不再缺单号/快递，立即提前结束（省去第二块 ROI OCR！）
+                if header_only and found_tn:
+                    break
                 if (safe_prov or safe_city) and not (need_tracking and not found_tn) and not (need_carrier and not found_carrier):
                     break
 
@@ -770,6 +785,17 @@ def enrich_xps_page_with_roi_ocr(
             sized = block(lines,(record.recipient,record.address,record.privacy_phone,record.tracking_no))
             precise=bool(len(crops)==1 and res.items and len(res.items)==1 and res.items[0].score>=.98
                          and lines==[res.items[0].text] and full is None)
+            from .product_evidence import count_marker
+            if (full is not None and len(named_images)==len(hints.image_boxes)==1
+                    and hints.full_page_image_sources and not glyphs and not separate
+                    and not fallback and not failures and len(lines)==1 and count_marker(lines[0])
+                    and len(res.items)==1 and res.items[0].text.strip()==lines[0]):
+                # Convert the OCR box back to page coordinates. No upper-strip fallback,
+                # clipped line, footer, ambiguous multi-box output or low-confidence count.
+                b=res.items[0]
+                _,top,_,_=layout.custom_product_roi.to_pixel_box(full.width,full.height)
+                precise=(.98<=b.score<=1 and 0<b.y<b.y+b.height<crop.height
+                         and .54*full.height<=top+b.y<top+b.y+b.height<=.84*full.height)
             parsed_items, parsed_rem = product_lines(lines, record,exact=precise)
             if sized and (sized.reason or len(crops)!=1 or not res.items or any(i.score<.95 for i in res.items)):
                 parsed_items=[]
@@ -798,24 +824,33 @@ def enrich_xps_page_with_roi_ocr(
         # Verify all common rows before filling any gaps. Keep the original set
         # intact if a later crop disagrees, even when earlier rows looked safe.
         existing = {(i.name, i.specification): i for i in record.items}
+        from .product_evidence import count_marker,eq,in_list
+        if len(parsed_items)==1 and count_marker(parsed_items[0].text):
+            incoming=parsed_items[0]
+            if ((record.items and (len(record.items)!=1 or (incoming.name,incoming.specification) not in existing))
+                    or (record.sku and incoming.sku and not in_list(incoming.sku,record.sku))
+                    or (record.product_info and not record.items)):
+                record.product_issue="计件商品归属冲突，保留原值"
+                parsed_items=[]
         if parsed_items and (len(existing)!=len(record.items)
                 or len({(i.name,i.specification) for i in parsed_items})!=len(parsed_items)
                 or any((prior:=existing.get((it.name,it.specification))) and
                        ((prior.quantity and it.quantity and prior.quantity!=it.quantity)
-                        or (prior.sku and it.sku and prior.sku!=it.sku)) for it in parsed_items)):
-            record.product_issue="商品数量或编码冲突，已保留原值"
+                        or (prior.unit and it.unit and prior.unit!=it.unit)
+                        or (prior.sku and it.sku and not eq("sku",prior.sku,it.sku))) for it in parsed_items)):
+            record.product_issue="商品数量、单位或编码冲突，已保留原值"
             parsed_items=[]
         more = []
         for item in parsed_items:
             known = existing.get((item.name, item.specification))
             if known:
                 if (known.quantity is None and item.quantity and not record.product_issue
-                        and (not known.sku or not item.sku or known.sku == item.sku)):
+                        and (not known.sku or not item.sku or eq("sku",known.sku,item.sku))):
                     known.quantity, known.unit, known.text = item.quantity, item.unit, item.text
                     record.product_info = "; ".join(i.text or i.name for i in record.items)
                     record.product_source = "文字与局部识别"
                     ocr_used = changed = True
-                elif (known.quantity and item.quantity and known.quantity != item.quantity) or (known.sku and item.sku and known.sku != item.sku):
+                elif (known.quantity and item.quantity and known.quantity != item.quantity) or (known.sku and item.sku and not eq("sku",known.sku,item.sku)):
                     record.product_issue = "商品数量或编码冲突"
             else:
                 more.append(item)

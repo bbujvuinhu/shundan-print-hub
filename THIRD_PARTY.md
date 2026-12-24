@@ -9,7 +9,7 @@
 | openpyxl、et_xmlfile | [openpyxl](https://openpyxl.readthedocs.io/)、[et_xmlfile](https://pypi.org/project/et-xmlfile/) |
 | Pillow、zxing-cpp | [Pillow](https://github.com/python-pillow/Pillow)、[ZXing-C++](https://github.com/zxing-cpp/zxing-cpp) |
 | SQLCipher、sqlcipher3-wheels、PyCryptodome | [SQLCipher](https://github.com/sqlcipher/sqlcipher)、[Python 封装](https://pypi.org/project/sqlcipher3-wheels/)、[PyCryptodome](https://github.com/Legrandin/pycryptodome) |
-| 离线 OCR | [首版增强包](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.1)，使用 [RapidOCR](https://github.com/RapidAI/RapidOCR)、[PP-OCRv4](https://github.com/PaddlePaddle/PaddleOCR)、[ONNX Runtime](https://github.com/microsoft/onnxruntime)、OpenCV、NumPy 等。工作进程入口见 src/ocr_worker_entry.py，程序使用 CPU 配置 |
+| 离线 OCR | [首版增强包](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.1)，另含经过 SHA-256 核对的 [PP-OCRv3 检测模型](https://pypi.org/project/rapidocr-onnxruntime/1.2.9/) 供本地比较，使用 [RapidOCR](https://github.com/RapidAI/RapidOCR)、[PP-OCRv4](https://github.com/PaddlePaddle/PaddleOCR)、[ONNX Runtime](https://github.com/microsoft/onnxruntime)、OpenCV、NumPy 等。工作进程入口见 src/ocr_worker_entry.py，程序使用 CPU 配置 |
 | 示例字体 | [Google Fonts 上的 Noto Sans SC](https://github.com/google/fonts/tree/a85815a42757630ce188fdad368c2dfc444d4773/ofl/notosanssc) 的子集 ShunDan Sample，示例 XPS 内嵌，见 [SIL OFL 1.1](assets/drill/OFL.txt) |
 | PyInstaller | [PyInstaller](https://github.com/pyinstaller/pyinstaller) 及其引导程序例外条款 |
 

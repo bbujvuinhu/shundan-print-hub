@@ -1,6 +1,6 @@
 """Read UI and database symptoms on identical synthetic inputs in an isolated test root."""
 import json
-from tests.test_live091 import win, deliver, idle
+from tests.test_live091 import win, deliver, idle,pick_current
 from tests.test_read012 import settle,select
 from src import __version__, isolated_guard
 from src.ui.dialogs import BatchPrintConfirmDialog
@@ -39,6 +39,7 @@ def test_observe(win):
     x.respond("尾号 0005 改成 3 件")
     assert not x.save.isEnabled() and x.list.currentRow()<0
     x.finish()
+    pick_current(h)
     items=[deepcopy(win.table_model.get_record(r.pid)) for r in h.selected()]
     for r,line in zip(items,h.selected()):r._preview_line=line
     dlg=BatchPrintConfirmDialog(items,"QR-368BT",PrinterPrintSettings(),shipping_review={items[0].page_id},live="混合授权测试",parent=win)

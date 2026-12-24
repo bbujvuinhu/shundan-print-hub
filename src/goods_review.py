@@ -35,6 +35,10 @@ CAPTION = re.compile(
 
 
 def match_line(text):
+    if isinstance(text,str):
+        text=text.replace("　"," ")
+        from .product_evidence import count_literal
+        if "计" in text and not count_literal(text):return None
     if not isinstance(text,str) or not text.isprintable() or len(text)>60:
         return None
     value = text.replace(" ","")
@@ -248,18 +252,29 @@ def prepare(db, page_id, gateway, depth):
 
 
 def validate(line, local, structured=None):
+    from .product_evidence import eq
+    from .recognition_cloud import EvidenceError
     src,m=match_line(local),match_line(line)
     if not src or not m or not m["qty"].isdigit():
         raise CloudError("商品或件数没有逐字证据")
-    if any(src[k]!=m[k] for k in ("name","spec","marker")) or (
-            src["qty"].isdigit() and src["qty"]!=m["qty"]):
-        raise CloudError("本地与云端读数冲突，保留原值")
-    expected=dict(line=line,name=m["name"],spec=m["spec"],qty=int(m["qty"]))
-    if structured is not None and (type(structured) is not dict or structured!=expected
-                                   or type(structured.get("qty")) is not int):
-        raise CloudError("Flash 字段与 OCR 逐字证据不符")
-    return ProductItem(name=expected["name"],specification=expected["spec"] or "",
-                       quantity=expected["qty"],unit="件",text=line)
+    if structured is not None:
+        if (type(structured) is not dict or set(structured)!={"line","name","spec","qty"} or
+                type(structured["qty"]) is not int):
+            raise EvidenceError("回包缺项或字段类型无效")
+        ans=match_line(structured["line"])
+        if not ans or not ans["qty"].isdigit():
+            raise EvidenceError("回包行缺可核对证据")
+        if ans["name"]!=structured["name"]:raise CloudError("回包内部商品冲突，保留原值")
+        if not eq("specification",ans["spec"] or "",structured["spec"]):
+            raise CloudError("回包内部规格冲突，保留原值")
+        if int(ans["qty"])!=structured["qty"]:raise CloudError("回包内部数量冲突，保留原值")
+    else:ans=m
+    for x,y in ((src,m),(m,ans)):
+        if x["name"]!=y["name"]:raise CloudError("商品冲突，保留原值")
+        if not eq("specification",x["spec"],y["spec"]):raise CloudError("规格冲突，保留原值")
+        if x["qty"].isdigit() and x["qty"]!=y["qty"]:raise CloudError("数量冲突，保留原值")
+    return ProductItem(name=src["name"],specification=src["spec"] or "",
+                       quantity=int(m["qty"]),unit="件",text=local if src["qty"].isdigit() else line)
 
 
 def resolve(db, gateway, item, grant, cancel):
@@ -297,8 +312,13 @@ def commit(db,item,product,cancel=None):
             raise CloudError("已取消")
         if rec.items:
             old=rec.items[0]
-            if old.name!=product.name or (old.specification and old.specification!=product.specification):
+            from .product_evidence import eq
+            if (old.name!=product.name or (old.specification and not eq("specification",old.specification,product.specification))
+                    or (old.unit and old.unit!=product.unit)):
                 raise CloudError("与现有商品冲突，已保留")
+            if old.specification:
+                from dataclasses import replace
+                product=replace(product,specification=old.specification)
         rec.items=[product]
         rec.product_info=product.text
         rec.product_source="DeepSeek · 人工核对"

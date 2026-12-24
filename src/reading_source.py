@@ -30,6 +30,8 @@ LINE = re.compile(
 
 
 def caption(text):
+    from .product_evidence import count_marker,count_literal
+    if count_marker(text) and not count_literal(text):return None
     text="".join(text.split())
     if (COMMENTARY.search(text) or ADDRESS.search(text) or FORBID.search(text)
             or AD.search(text) or PRIVATE.search(text) or SECRET.search(text)):
@@ -46,7 +48,8 @@ def caption(text):
     if not m["n"] and (re.search(r"[0-9]|件$|计$|购$",name) or len(name)<2):
         return None
     return ProductItem(name=name,specification=m["spec"] or "",sku=m["sku"] or "",
-                       quantity=int(m["n"]) if m["n"] else None,text=text)
+                       quantity=int(m["n"]) if m["n"] else None,text=text,
+                       unit="件" if m["n"] and re.search(r"[0-9]件(?:】|SKU|$)",text,re.I) else "")
 
 
 @dataclass(frozen=True)

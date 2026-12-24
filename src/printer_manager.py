@@ -544,6 +544,7 @@ class VirtualPrinterStatus:
     listener_alive: bool | None = None
     listener_error: str = ""
     state: str = ""  # tcp_ready | legacy_nul | listener_error | needs_repair | not_installed
+    queue_offline: bool | None = None  # None 表示未取得系统队列属性
 
     def __post_init__(self) -> None:
         if not self.mode:
@@ -748,6 +749,7 @@ def get_virtual_printer_status(
         tcp_port_ok=tcp_port_ok,
         listener_alive=listener_alive,
         listener_error=listener_error,
+        queue_offline=None if live_attrs is None else bool(live_attrs & PRINTER_ATTRIBUTE_WORK_OFFLINE),
         state=state,
     )
 
@@ -1147,7 +1149,7 @@ def verify_spool_jobs_completion(
     2. 若跟踪的作业出现 ERROR/OFFLINE/BLOCKED_DEVQ/PAUSED，判定 spooler_error；
     3. 若跟踪的作业出现 DELETED/DELETING，判定 job_cancelled；
     4. 若所有跟踪作业均已出队或到达 PRINTED/COMPLETE，判定 verified（核验完成）；
-    5. 若超时后作业仍在正常 SPOOLING/PRINTING 且打印机无故障，判定 verified_printing（正常出纸中）。
+    5. 若超时后作业仍在正常 SPOOLING/PRINTING 且打印机无故障，判定 verified_printing（仍在队列，需要人工核实）。
     """
     t0 = time.monotonic()
     pname = (printer_name or "").strip()
@@ -1183,7 +1185,7 @@ def verify_spool_jobs_completion(
         return SpoolVerificationResult(
             ok=True,
             state="verified_by_submit",
-            detail="渲染完成且 Win32 打印提交成功（无队列异常）",
+            detail="仅收到提交结果，缺少作业号",
             spool_job_ids=(),
             elapsed_ms=(time.monotonic() - t0) * 1000.0,
         )
@@ -1200,7 +1202,7 @@ def verify_spool_jobs_completion(
             return SpoolVerificationResult(
                 ok=True,
                 state="verified_by_submit",
-                detail="渲染与打印提交成功（队列已接收作业）",
+                detail="仅收到提交结果，无法读取队列",
                 spool_job_ids=tuple(tracked),
                 elapsed_ms=(time.monotonic() - t0) * 1000.0,
             )
@@ -1262,7 +1264,7 @@ def verify_spool_jobs_completion(
             return SpoolVerificationResult(
                 ok=True,
                 state="verified",
-                detail=f"渲染与打印核验完成（作业 {', '.join(f'#{j}' for j in sorted(tracked_set))} 已正常出队出纸）",
+                detail=f"渲染与打印核验完成（作业 {', '.join(f'#{j}' for j in sorted(tracked_set))} 已结束或不在队列，请核对实际出纸）",
                 spool_job_ids=tuple(tracked),
                 elapsed_ms=(time.monotonic() - t0) * 1000.0,
             )
@@ -1272,7 +1274,7 @@ def verify_spool_jobs_completion(
             return SpoolVerificationResult(
                 ok=True,
                 state="verified_printing",
-                detail=f"渲染与提交核验通过，设备无故障（作业 {active_ids} 正在连续出纸中）",
+                detail=f"渲染与提交核验通过，设备无故障（作业 {active_ids} 仍在队列，出纸待核）",
                 spool_job_ids=tuple(tracked),
                 elapsed_ms=(time.monotonic() - t0) * 1000.0,
             )
@@ -1560,6 +1562,8 @@ class LocalTcpPrintReceiver:
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._wake_thread: threading.Thread | None = None
+        self._client_slots = threading.Condition(self._lock)
+        self._client_limit = 8  # 未接入的连接留在内核队列，避免大量同时解包
         self._client_threads: set[threading.Thread] = set()
         self._client_sockets: set[socket.socket] = set()
         self._active_transfers: int = 0
@@ -1659,12 +1663,15 @@ class LocalTcpPrintReceiver:
             self.inbox_dir,
         )
 
-        self._accept_thread = threading.Thread(
-            target=self._accept_loop,
-            name=f"TcpPrintReceiver-{actual_port}",
-            daemon=True,
-        )
-        self._accept_thread.start()
+        try:
+            self._accept_thread = threading.Thread(
+                target=self._accept_loop, args=(sock,),
+                name=f"TcpPrintReceiver-{actual_port}", daemon=True,
+            )
+            self._accept_thread.start()
+        except (RuntimeError, OSError) as exc:
+            self._listener_failed(sock, exc)
+            return False, self.listen_error
 
         if self._auto_wake_queue:
             self._wake_thread = threading.Thread(
@@ -1685,6 +1692,7 @@ class LocalTcpPrintReceiver:
             self.is_listening = False
             active_socks = list(self._client_sockets)
             active_threads = list(self._client_threads)
+            self._client_slots.notify_all()
 
         if srv is not None:
             try:
@@ -1758,42 +1766,76 @@ class LocalTcpPrintReceiver:
             except Exception:  # noqa: BLE001
                 self._logger.exception("tcp_periodic_wake_exception")
 
-    def _accept_loop(self) -> None:
+    def _listener_failed(self, srv: socket.socket, exc: Exception) -> None:
+        # 只处理本次绑定，旧线程退出不能关闭新监听。
+        with self._lock:
+            if self._server_sock is not srv or self._stop_event.is_set():
+                return
+            self._server_sock = None
+            self.is_listening = False
+            code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or type(exc).__name__
+            self.listen_error = f"收单监听已停止（{code}），请核对系统队列和设备与设置"
+        try:
+            srv.close()
+        except OSError:
+            pass
+        self._logger.error("tcp_listener_stopped code=%s", code)
+        if self._on_status_error:
+            self._on_status_error(self.listen_error)
+
+    def _accept_loop(self, srv: socket.socket) -> None:
+        try:
+            self._serve(srv)
+        except Exception as exc:
+            self._listener_failed(srv, exc)
+
+    def _serve(self, srv: socket.socket) -> None:
         import select
+        failures = 0
         while not self._stop_event.is_set():
-            with self._lock:
-                srv = self._server_sock
-            if srv is None:
-                break
+            with self._client_slots:
+                self._client_slots.wait_for(lambda: (
+                    self._stop_event.is_set() or self._server_sock is not srv
+                    or len(self._client_sockets) < self._client_limit))
+                if self._stop_event.is_set() or self._server_sock is not srv:
+                    return
+            if not select.select([srv], [], [], .25)[0]:
+                continue
             try:
-                if not select.select([srv], [], [], .25)[0]:
-                    continue
                 with self._lock:
-                    if self._stop_event.is_set():
-                        break
+                    if self._stop_event.is_set() or self._server_sock is not srv:
+                        return
                     conn, addr = srv.accept()
                     self._client_sockets.add(conn)
             except socket.timeout:
                 continue
             except OSError as exc:
-                if not self._stop_event.is_set():
-                    self.is_listening = False
-                    self.listen_error = str(exc)
-                    if self._on_status_error:
-                        self._on_status_error("收单连接已中断，请检查设备与设置")
-                break
+                code = getattr(exc, "winerror", None) or exc.errno
+                # 对端在接入前撤回、暂时无连接、系统调用中断都不代表监听失效。
+                if code not in (10054, 10035, 10004) and (
+                        code not in (10024, 10055) or failures >= 5):
+                    raise
+                failures = min(failures + 1, 5)
+                self._logger.warning("tcp_accept_retry code=%s attempt=%s", code, failures)
+                self._stop_event.wait(.05 * 2**(failures - 1))
+                continue
 
+            failures = 0
             with self._lock:
                 self._conn_counter += 1
                 cid = self._conn_counter
-                t = threading.Thread(
-                    target=self._handle_client,
-                    args=(conn, addr, cid),
-                    name=f"TcpPrintConn-{cid}",
-                    daemon=True,
-                )
-                self._client_threads.add(t)
-                t.start()
+                t = None
+                try:
+                    t = threading.Thread(target=self._handle_client, args=(conn, addr, cid),
+                                         name=f"TcpPrintConn-{cid}", daemon=True)
+                    self._client_threads.add(t)
+                    t.start()
+                    continue
+                except (RuntimeError, OSError):
+                    self._client_threads.discard(t)
+            # 当前连接已经交给应用。仅本次在接收线程同步落盘，不能丢弃或重复提交。
+            self._logger.warning("tcp_thread_start_failed id=%s fallback=serial", cid)
+            self._handle_client(conn, addr, cid)
 
     def _handle_client(self, conn: socket.socket, addr: tuple[str, int], conn_id: int) -> None:
         t0 = time.monotonic()
@@ -1841,6 +1883,7 @@ class LocalTcpPrintReceiver:
                 self._active_transfers = max(0, self._active_transfers - 1)
                 self._client_sockets.discard(conn)
                 self._client_threads.discard(cur_t)
+                self._client_slots.notify()
 
         duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
         raw = b"".join(chunks)

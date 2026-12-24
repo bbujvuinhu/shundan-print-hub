@@ -104,6 +104,7 @@ class Sheet:
     duplicate:str=""
     merchant:str=""
     separate_detail:bool=False
+    totals:list=field(default_factory=list)
 
     def add(self,s,rect,confidence,source,role=None):
         s=" ".join(str(s).split())
@@ -199,6 +200,8 @@ class Sheet:
                     self.add(b.text,rect(im.width-b.x-b.width,im.height-b.y-b.height,b.width,b.height),b.score,"本机旋转 OCR")
                     return
         from .mdparse import has_detail_notice
+        from .product_evidence import totals
+        self.totals.extend(totals(b.text for b in boxes))
         self.separate_detail |= has_detail_notice(b.text if b.score >= .90 else "?" for b in boxes)
         self.sized([(b.text,rect(b.x,b.y,b.width,b.height)[1],b.score) for b in boxes],rec,source)
         pair=None if symbols else caption_pair(boxes,source,y,h)
@@ -231,6 +234,11 @@ class Sheet:
 
     def finish(self,rec):
         self.words.sort(key=lambda a:(a.box[1],a.box[0]))
+        if self.crop and self.totals:
+            single=match_line(self.visible)
+            if (not single or not single["qty"].isdigit() or len(self.goods())!=1 or
+                    any(value!=int(single["qty"]) for value in self.totals)):
+                self.crop=b""
         anchors=sorted({(a.role,round(a.box[1]/100)) for a in self.words if a.role in ("寄件","批次","运单","条码","收件")})
         self.anchors=anchors
         self.merchant=merchant(rec)
@@ -280,6 +288,8 @@ def raw_sheet(rec):
 def native(rec,glyphs,w,h):
     page=Sheet(round(w),round(h),"XPS")
     from .mdparse import _group_visual_lines, has_detail_notice
+    from .product_evidence import totals
+    page.totals.extend(totals(" ".join(g.text for _,g in row) for _,row in _group_visual_lines(list(enumerate(glyphs)))))
     page.separate_detail = has_detail_notice(g.text for g in glyphs)
     if any("(" in g.text or "（" in g.text for g in glyphs):
         rows=_group_visual_lines(list(enumerate(glyphs)),y_tolerance=4)
@@ -332,6 +342,14 @@ def extract(rec,xml,part,data,resources=None,*,raster=True,images=None):
 
 _cache = OrderedDict()
 _flights = {}
+
+
+def release_pages(pages):
+    with LOCK:
+        for k in list(_cache):
+            if k[1:3] in pages:
+                del _cache[k]
+    get_default_ocr_manager().release_pages(pages)
 
 
 def _key(rec):
