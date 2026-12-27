@@ -1,8 +1,12 @@
-# 顺单聚合打印台 · v0.3.8
+# 顺单聚合打印台 · v0.3.8 网关修订版
 
 **[下载 v0.3.8 Windows x64 完整版](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.3.8/shundan-0.3.8-x64.exe)**　·　[本次更新](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.3.8)　·　[校验文件](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.3.8/SHA256SUMS.txt)　·　[所有版本](https://github.com/bbujvuinhu/shundan-print-hub/releases)
 
 接收面单，按自己的顺序排好，勾选后按原件打印，再到发货簿核对待发和已发。首次使用只需 `shundan-0.3.8-x64.exe`，已包含离线 OCR。请先按[下载与校验说明](docs/release.md)核对文件。
+
+**已用过或在旧程序里检查过原版 v0.3.8？** 请[手动下载网关修订版](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.3.8/shundan-0.3.8-x64.exe)。版本号保持不变，旧版可能提示「同一版本的内容已变化」或没有新版。先备份作业目录，核实未决回执，等传输和打印结束，从托盘退出旧程序。在原机同一账户直接打开新 EXE，以后也用这个文件启动。「更多 → 检查更新」的当前版本旁应显示「网关修订版」。
+
+**[收单自动重连与心跳](docs/gateway.md)**　原端口被占用或监听中断时，顺单会自动重试。左下角显示「TCP 收单中」和最近一次心跳时间。接收恢复无需反复点安装。
 
 **[新单自动补齐与个性化 XPS](docs/automatic-xps.md)**　「更多 → 识别设置」可在本次会话内为新单启用按需云端识别。多张疑难单合并发送脱敏商品行，已学会的同店版式优先在本机重读，平时无需逐单回答。自动识别不会送打或登记已发。
 
