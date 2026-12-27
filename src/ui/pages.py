@@ -2509,7 +2509,16 @@ class SettingsPage(QWidget):
             f"{host}:{port} 本地 TCP 拦截通道（RAW · 当前端口 {port_label}）"
         )
 
-        if not status.installed or status.state == "not_installed":
+        if status.state == "listener_error":
+            self._set_vp_badge("监听异常", COLORS["crimson"], COLORS["crimson_bg"], COLORS["crimson_border"])
+            self.lbl_vp_detail.setText(status.detail)
+        elif status.state == "queue_error":
+            self._set_vp_badge("队列异常", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
+            self.lbl_vp_detail.setText(status.detail)
+        elif status.state == "checking":
+            self._set_vp_badge("正在验证", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
+            self.lbl_vp_detail.setText(status.detail)
+        elif not status.installed or status.state == "not_installed":
             self._set_vp_badge("未部署", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
             self.lbl_vp_detail.setText("未检测到本程序虚拟打印机，请点击「一键安装 / 修复虚拟打印机」完成部署。")
         elif status.state == "tcp_ready":
@@ -2521,9 +2530,6 @@ class SettingsPage(QWidget):
                 status.detail
                 or f"当前为旧版 NUL 通道，建议点击「一键安装 / 修复虚拟打印机」平滑升级至 {host}:{port} 本地 TCP 拦截通道。"
             )
-        elif status.state == "listener_error":
-            self._set_vp_badge("监听异常 / 冲突", COLORS["crimson"], COLORS["crimson_bg"], COLORS["crimson_border"])
-            self.lbl_vp_detail.setText(status.detail or f"本地 TCP 端口 {host}:{port} 监听异常或被占用。")
         else:
             self._set_vp_badge("配置待修复", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
             self.lbl_vp_detail.setText(status.detail)

@@ -67,7 +67,7 @@ class UpdateDialog(QDialog):
         self.status.setMinimumWidth(422)
         self.status.setStyleSheet("font-weight:600;font-size:17px;color:#162B42")
         box.addWidget(self.status)
-        self.version = QLabel(f"当前版本  v{__version__}    ·    Windows x64")
+        self.version = QLabel(f"当前版本  v{__version__}    ·    网关修订版    ·    Windows x64")
         self.version.setProperty("role", "secondary")
         box.addWidget(self.version)
         self.notes = QPlainTextEdit()
@@ -118,7 +118,7 @@ class UpdateDialog(QDialog):
     def clear(self):
         self.phase = "check"
         self.release = None
-        self.version.setText(f"当前版本  v{__version__}    ·    Windows x64")
+        self.version.setText(f"当前版本  v{__version__}    ·    网关修订版    ·    Windows x64")
         self.action.setText("检查更新")
         self.notes.hide()
         self.bar.hide()

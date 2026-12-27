@@ -358,8 +358,9 @@ class LiveDesk(QWidget):
     def status(self):
         feed=self.host.intake
         info,active=source_status(self.host)
-        self.source.setText("●   "+info)
-        self.source.setToolTip("设备与设置  ·  "+str(self.host.base_dir))
+        beat = self.host.gateway.heartbeat if active else ""
+        self.source.setText("●   " + ("收单中 · " + beat if beat else info))
+        self.source.setToolTip(info + "  ·  设备与设置  ·  " + str(self.host.base_dir))
         self.source.setStyleSheet("QPushButton#source{color:#08745e;background:#dcf5ed}" if active else "")
         self.replay.hide()
         self.replay.setEnabled(not (feed.drilling or feed.busy))

@@ -260,3 +260,47 @@ def test_direct_upgrade_keeps_signed_update_path(previous, http, tmp_path, monke
     client.activate(release)
     assert client.next_release().version == future
     assert len(calls) == 3 and not replies
+
+
+def test_manual_gateway_revision_checks_only_its_own_signed_exe(tmp_path, http, monkeypatch):
+    # Simulate the two official manifests with an ephemeral test key.
+    replies, _ = http
+    old = signed("0.3.8", sha256="e"*64, notes="初版")
+    new = signed("0.3.8", notes="网关修订")
+    monkeypatch.setattr(updates, "__version__", "0.3.8")
+    monkeypatch.setattr(updates, "PUBLIC", PUBLIC)
+    monkeypatch.setattr(updates, "_PREVIOUS_038_MANIFEST", hashlib.sha256(old).hexdigest(), raising=False)
+    client = updates.Client(tmp_path, PUBLIC)
+    client.started()
+    prev = client.state()
+    prev.update(seen=old.decode(), active=old.decode(), prior="0.3.7")
+    client._commit(prev)
+    keep = client.state_path.read_bytes()
+    origin = tmp_path / "direct.exe"
+    monkeypatch.setenv("SHUNDAN_ORIGIN", str(origin))
+
+    def rejected(doc):
+        replies.append(Reply(doc))
+        with pytest.raises(updates.Failure):
+            client.check()
+        assert client.state_path.read_bytes() == keep
+
+    rejected(new)
+    origin.write_bytes(b"x"*len(DATA))
+    rejected(new)
+    origin.write_bytes(DATA)
+    rejected(new.replace(b"0.3.8", b"0.3.9"))
+    rejected(signed("0.3.7"))
+    release = updates.verify(new, PUBLIC)
+    with pytest.raises(updates.Failure):
+        client.download(release)
+    with pytest.raises(updates.Failure):
+        client.activate(release)
+    replies.append(Reply(new))
+    assert client.check().raw == new
+    assert client.state() == dict(prev, seen=new.decode(), source="")
+    assert client.next_release() is None and client.cached() is None
+    keep = client.state_path.read_bytes()
+    rejected(old)
+    rejected(signed("0.3.8", notes="其他同号清单"))
+    assert not replies

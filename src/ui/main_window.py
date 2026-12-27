@@ -192,7 +192,8 @@ def _play_alert_beep(enabled: bool = True) -> None:
 class _HarvesterBridge(QObject):
     job_arrived = Signal(str, str, str)  # (inbox_path, original_doc_name, capture_channel)
     retention_alert = Signal(str)  # 旧版 KeepPrintedJobs 兼容告警
-    tcp_alert = Signal(str)  # 本地 TCP 监听异常/端口冲突/非 XPS 字节流告警
+    tcp_alert = Signal(str)  # 非 XPS 字节流告警
+    listener_error = Signal(str)
     receipt_waiting = Signal()  # 已封存的并发收件在等前序连接
     external_activate = Signal(list)  # 二次双击单实例唤醒主窗口（附带可选导入文件列表）
 
@@ -388,6 +389,7 @@ class MainWindow(QMainWindow):
         self._harvester_bridge.job_arrived.connect(self._on_harvested_job)
         self._harvester_bridge.retention_alert.connect(self._on_harvester_retention_alert)
         self._harvester_bridge.tcp_alert.connect(self._on_tcp_receiver_alert)
+        self._harvester_bridge.listener_error.connect(self._on_listener_error)
         self._harvester_bridge.receipt_waiting.connect(self.intake.changed)
         self._harvester_bridge.external_activate.connect(self._on_external_instance_activate)
 
@@ -407,24 +409,22 @@ class MainWindow(QMainWindow):
                 log_dir=self.dirs["logs"],
                 on_job_received=lambda p, d: self._harvester_bridge.job_arrived.emit(str(p), d, f"TCP {receiver_port} 自动收单"),
                 on_non_xps_alert=self._harvester_bridge.tcp_alert.emit,
-                on_status_error=self._harvester_bridge.tcp_alert.emit,
+                on_status_error=self._harvester_bridge.listener_error.emit,
                 auto_wake_queue=False,
             )
             self._tcp_receiver.on_backlog_changed = self._harvester_bridge.receipt_waiting.emit
 
         self._harvester_stop = threading.Event()
         self._harvester_thread: threading.Thread | None = None
-        if enable_harvester:
-            ok, reason = self._start_tcp_receiver()
-            if not ok:
-                self.lbl_status_left.setText(reason)
+        from .gateway import GatewayMonitor
+        self.gateway = GatewayMonitor(self, enable_harvester, auto_check_devices)
+        self.gateway.start()
         self.refresh_mode_status()
         self.mode_timer = QTimer(self)
         self.mode_timer.timeout.connect(self.refresh_mode_status)
-        if runtime.formal() and auto_check_devices:
-            self.mode_timer.timeout.connect(self.refresh_virtual_printer_status_async)
         self.mode_timer.start(10000)
         if runtime.formal():
+            self.page_settings.btn_install_vp.setEnabled(False)
             self.page_settings.btn_uninstall_vp.hide()
             self.page_settings.btn_install_vp.setToolTip("仅在未配置时点击。若缺少兼容驱动，按部署向导核查系统打印组件。")
             self.page_settings.lbl_storage_mode.setText("本账户专用 · Windows 用户保护 · 加密存储")
@@ -1310,7 +1310,7 @@ class MainWindow(QMainWindow):
         tray = QSystemTrayIcon(self)
         if not self._app_icon.isNull():
             tray.setIcon(self._app_icon)
-        tray.setToolTip("顺单聚合打印台 — 后台收单运行中")
+        tray.setToolTip("顺单聚合打印台 · 正在检测接收通道")
 
         menu = QMenu(self)
         act_open = QAction("打开主界面", menu)
@@ -1392,7 +1392,7 @@ class MainWindow(QMainWindow):
             self.hide()
             self.tray_icon.showMessage(
                 "顺单聚合打印台仍在后台运行",
-                "已最小化到系统托盘，继续自动接收虚拟打印机面单。右键托盘图标可彻底退出。",
+                f"{self.lbl_hb_title.text()}。右键托盘图标可查看状态或彻底退出。",
                 QSystemTrayIcon.MessageIcon.Information,
                 2500,
             )
@@ -1448,6 +1448,7 @@ class MainWindow(QMainWindow):
                 self.showNormal()
                 self.toast.warning("有新作业，退出已暂停，请处理后再试。")
                 return
+        self.gateway.close()
         if getattr(self, "_updates", None):
             self._updates.cancel.set()
         for pasted in self.page_assistant.pasted:
@@ -1715,6 +1716,14 @@ class MainWindow(QMainWindow):
         self.lbl_status_left.setText(message or f"处理中 {cur}/{total}")
 
     def _on_async_failed(self, _job_id: str, kind: str, error_msg: str) -> None:
+        if self.gateway.closed:
+            return
+        if self.gateway.install == _job_id and _job_id:
+            self._on_async_printer_task_finished(_job_id, "install_virtual", (False, error_msg))
+            return
+        if self.gateway.request and self.gateway.request[0] == _job_id:
+            self.gateway.finished(_job_id, None)
+            return
         if _job_id==getattr(self,"_detail_job",None):
             self._detail_job=""
             self.toast.warning("旧队列详单未能全部核对，保留原件，请重开检查")
@@ -1727,8 +1736,6 @@ class MainWindow(QMainWindow):
             if hasattr(self,"home"): self.home.schedule()
         self.lbl_status_left.setText(f"后台任务异常 ({kind}): {error_msg}")
         self.toast.error(f"操作失败：{error_msg}")
-        if kind == "printer_task" and self._active_wizard is not None:
-            self._active_wizard.notify_install_result(False, error_msg)
 
     # ------------------------------------------------------------------
     # 启动崩溃恢复与队列还原
@@ -1858,18 +1865,16 @@ class MainWindow(QMainWindow):
     def _resolve_virtual_status(self) -> VirtualPrinterStatus:
         runtime.require_formal()
         fn = _compat_symbol("get_virtual_printer_status", get_virtual_printer_status)
-        alive = self._tcp_receiver.is_listening if self._tcp_receiver is not None else None
+        alive = bool(self._tcp_receiver and self._tcp_receiver.check_channel())
         err = self._tcp_receiver.listen_error if self._tcp_receiver is not None else ""
-        try:
-            return fn(
-                VIRTUAL_PRINTER_NAME,
-                expected_port=self.gateway_settings.tcp_port,
-                expected_host=self.gateway_settings.tcp_host,
-                listener_alive=alive,
-                listener_error=err,
-            )
-        except TypeError:
-            return fn(VIRTUAL_PRINTER_NAME)
+        return fn(
+            VIRTUAL_PRINTER_NAME,
+            expected_port=self.gateway_settings.tcp_port,
+            expected_host=self.gateway_settings.tcp_host,
+            listener_alive=alive,
+            listener_error=err,
+            inspect_queue=True,
+        )
 
     def _resolve_list_printers(self) -> list[str]:
         runtime.require_formal()
@@ -1880,7 +1885,7 @@ class MainWindow(QMainWindow):
         if not runtime.formal():
             self.lbl_status_left.setText("安全试用 · 已拦截业务操作，可预览或导出")
             return
-        return self.async_jobs.submit_printer_task("virtual_status", task_fn=self._resolve_virtual_status)
+        return self.gateway.refresh()
 
     def refresh_target_printers_async(self) -> str:
         if not runtime.formal():
@@ -1913,17 +1918,36 @@ class MainWindow(QMainWindow):
             self._syncing_printers = False
 
     def _apply_virtual_status(self, status: VirtualPrinterStatus) -> None:
+        status = self.gateway.review(status)
         self._last_virtual_status = status
         self.refresh_mode_status()
         self.page_settings.set_virtual_status(status)
-        self.page_settings.btn_install_vp.setEnabled(status.state != "tcp_ready" and bool(self._tcp_receiver and self._tcp_receiver.is_listening))
+        self.page_settings.btn_install_vp.setEnabled(
+            self.gateway.current and not self.gateway.install and status.can_configure)
         if self._active_wizard is not None:
             self._active_wizard.apply_status(status)
 
         host = status.tcp_host or self.gateway_settings.tcp_host
         port = status.tcp_port or self.gateway_settings.tcp_port
 
-        if not status.installed or status.state == "not_installed":
+        if status.state == "listener_error":
+            self.lbl_hb_dot.setStyleSheet("color: #FF9CA8; font-size: 10px; border: none;")
+            retrying = self.gateway.retry_at is not None
+            self.lbl_hb_title.setText("TCP 端口监听异常" if self.gateway.enabled else "此窗口未启用收单")
+            self.lbl_hb_sub.setText("等待传输完成后重连" if retrying and self._tcp_receiver.has_active_transfer
+                                     else "正在自动重连" if retrying else f"{host}:{port} 未就绪")
+            tray_txt = f"状态：{self.lbl_hb_sub.text()}"
+        elif status.state == "queue_error":
+            self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
+            self.lbl_hb_title.setText("打印队列异常")
+            self.lbl_hb_sub.setText(status.detail.split("，")[0])
+            tray_txt = f"状态：{status.detail}"
+        elif status.state == "checking":
+            self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
+            self.lbl_hb_title.setText("正在验证收单")
+            self.lbl_hb_sub.setText(f"{host}:{port} 待确认")
+            tray_txt = "状态：正在验证本机接收和打印队列"
+        elif not status.installed or status.state == "not_installed":
             self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
             self.lbl_hb_title.setText("虚拟网关未部署")
             self.lbl_hb_sub.setText("点击打开部署向导")
@@ -1931,18 +1955,15 @@ class MainWindow(QMainWindow):
         elif status.state == "tcp_ready":
             self.lbl_hb_dot.setStyleSheet("color: #70DFBA; font-size: 10px; border: none;")
             self.lbl_hb_title.setText("TCP 网关 · 收单中")
-            self.lbl_hb_sub.setText(f"{host}:{port} 本地拦截就绪")
-            tray_txt = f"状态：本地 TCP 拦截通道就绪（{host}:{port} · 已收 {self._received_job_count} 批）"
+            beat = self.gateway.heartbeat
+            self.lbl_hb_sub.setText(f"{host}:{port}\n{beat}")
+            tray_txt = f"状态：TCP {port} 收单中 · {beat} · 已收 {self._received_job_count} 批"
+            self.page_settings.lbl_vp_detail.setText(f"{beat} · {status.detail}")
         elif status.state == "legacy_nul":
             self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
             self.lbl_hb_title.setText("旧版 NUL · 建议升级")
             self.lbl_hb_sub.setText(f"点击一键升级至 TCP {port}")
             tray_txt = f"状态：旧版 NUL 通道（建议一键升级至 TCP {host}:{port}）"
-        elif status.state == "listener_error":
-            self.lbl_hb_dot.setStyleSheet("color: #FF9CA8; font-size: 10px; border: none;")
-            self.lbl_hb_title.setText("TCP 端口监听异常")
-            self.lbl_hb_sub.setText(f"{host}:{port} 被占用或未启动")
-            tray_txt = f"状态：本地 TCP 端口 {host}:{port} 监听异常"
         else:
             self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
             self.lbl_hb_title.setText("网关配置待修复")
@@ -1951,35 +1972,48 @@ class MainWindow(QMainWindow):
 
         if self._tray_status_action is not None:
             self._tray_status_action.setText(tray_txt)
+        if self.tray_icon is not None:
+            self.tray_icon.setToolTip("顺单聚合打印台 · " + tray_txt.removeprefix("状态："))
 
         # 若状态栏仍停留在安装/修复/卸载/检测中的过渡态文案，则随最新虚拟打印机状态同步恢复
         cur_status = (self.lbl_status_left.text() or "").strip()
-        if cur_status.startswith(("正在后台安装/修复", "正在后台卸载", "正在检测")):
-            if status.state == "tcp_ready":
+        if (cur_status == getattr(self, "_gateway_footer", None)
+                or cur_status.startswith(("已执行配置", "正在检测收单通道", "收单暂停 · "))):
+            if status.state == "checking":
+                self._set_ready_status_text("正在检测收单通道…")
+            elif status.state == "queue_error":
+                self._set_ready_status_text(status.detail)
+            elif status.state == "listener_error":
+                self._set_ready_status_text(f"端口监听异常 · {status.detail}")
+            elif status.state == "tcp_ready":
                 self._set_ready_status_text(f"就绪 · 本地 TCP 拦截通道（{host}:{port}）在线收单")
             elif status.state == "legacy_nul":
                 self._set_ready_status_text(f"就绪 · 旧版 NUL 通道（建议点击一键修复升级至 TCP {host}:{port}）")
             elif not status.installed or status.state == "not_installed":
                 self._set_ready_status_text("就绪 · 虚拟打印机未部署（可点击左下角卡片一键部署）")
-            elif status.state == "listener_error":
-                self._set_ready_status_text(f"端口监听异常 · {status.detail}")
             else:
                 self._set_ready_status_text(f"虚拟打印网关需修复 · {status.detail}")
+            self._gateway_footer = self.lbl_status_left.text()
 
     def _set_ready_status_text(self, detail: str = "") -> None:
         self.lbl_status_left.setText(detail or "就绪 · 本地原件只读保护已启用")
 
     def _on_async_printer_task_finished(self, _job_id: str, action: str, result: Any) -> None:
-        if action == "virtual_status" and isinstance(result, VirtualPrinterStatus):
-            self._apply_virtual_status(result)
+        if self.gateway.closed:
+            return
+        if action == "virtual_status":
+            self.gateway.finished(_job_id, result if isinstance(result, VirtualPrinterStatus) else None)
         elif action == "list_printers" and isinstance(result, list):
             self._apply_printer_list(result)
         elif action == "install_virtual":
+            if _job_id != self.gateway.install:
+                return
+            self.gateway.install = ""
             ok, msg = result if isinstance(result, tuple) else (False, str(result))
             self.history_db.add_operation_log(
                 "maintenance",
                 status="ok" if ok else "failed",
-                summary=f"虚拟打印机安装/修复{'成功' if ok else '未完成'}：{msg}",
+                summary=f"虚拟打印机配置{'已执行，需复核接收' if ok else '未完成'}：{msg}",
             )
             if ok:
                 self._set_ready_status_text("已执行配置，正在复核队列和监听状态…")
@@ -2072,30 +2106,41 @@ class MainWindow(QMainWindow):
         return dlg
 
     def install_virtual_printer_async(self) -> str:
-        if not runtime.formal():
-            self.lbl_status_left.setText("安全试用 · 已拦截业务操作，可预览或导出")
-            return
-        if self._last_virtual_status and self._last_virtual_status.state == "tcp_ready":
-            self.toast.info("聚合单打印助手已就绪，无需重新安装")
+        if not runtime.formal() or self.gateway.closed or self.gateway.install:
+            return ""
+        status = self._last_virtual_status
+        if not self.gateway.current or not status or not status.can_configure:
+            if self.gateway.current and status and status.is_tcp_ready:
+                self.toast.info("聚合单打印助手已就绪，无需重新安装")
+            else:
+                self.toast.warning("接收通道尚未就绪，未请求管理员授权。请查看收单状态。")
+                self.refresh_virtual_printer_status_async()
+            return ""
+        if self._tcp_receiver.has_active_transfer:
+            self.toast.warning("有正在传输的作业，请等收单完成后再配置。")
             return ""
         fn = _compat_symbol("install_or_repair_virtual_printer", install_or_repair_virtual_printer)
-        if not self._tcp_receiver or not self._tcp_receiver.is_listening:
-            self.toast.warning("本程序未独占本机接收端口，请核查旧版和端口后再试")
-            return ""
+        self.page_settings.btn_install_vp.setEnabled(False)
         self.lbl_status_left.setText("正在后台安装/修复虚拟打印机…")
+        generation = self._tcp_receiver.listen_generation
 
         def _run_install():
-            try:
-                return fn(
-                    self.dirs["spool"],
-                    VIRTUAL_PRINTER_NAME,
-                    tcp_host=self.gateway_settings.tcp_host,
-                    tcp_port=self.gateway_settings.tcp_port,
-                )
-            except TypeError:
-                return fn(self.dirs["spool"], VIRTUAL_PRINTER_NAME)
+            # Check again after waiting for a worker. A previous queue check
+            # cannot authorize setup on a different or interrupted listener.
+            current = self._resolve_virtual_status()
+            if self.gateway.closed or self._tcp_receiver.listen_generation != generation or (
+                    not self._tcp_receiver.channel_verified or self._tcp_receiver.has_active_transfer):
+                return False, "接收状态变化，未请求授权。"
+            if current.is_tcp_ready:
+                return True, "队列已就绪，无需重新安装。"
+            if not current.can_configure:
+                return False, "队列状态已变化，未执行安装。"
+            return fn(self.dirs["spool"], VIRTUAL_PRINTER_NAME,
+                      tcp_host=self.gateway_settings.tcp_host, tcp_port=self.gateway_settings.tcp_port)
 
-        return self.async_jobs.submit_printer_task("install_virtual", task_fn=_run_install)
+        self.gateway.request = None  # discard a delayed pre-install result
+        self.gateway.install = self.async_jobs.submit_printer_task("install_virtual", task_fn=_run_install)
+        return self.gateway.install
 
     def _on_uninstall_virtual_clicked(self) -> None:
         if not runtime.formal():
@@ -2214,11 +2259,16 @@ class MainWindow(QMainWindow):
         if not runtime.formal():
             self.lbl_status_left.setText("安全试用 · 已拦截业务操作，可预览或导出")
             return
-        if self._tcp_receiver:
+        if self._tcp_receiver and self._tcp_receiver.is_listening:
             # 在同一把接收锁内核对活跃及待接连接，并阻止新接入。
             if not self._tcp_receiver.prepare_update_shutdown():
                 self.toast.warning("有传输中或待接收的作业，未重启。请先暂停上游发送并等待接收完成。")
                 return
+        if not self.gateway.enabled or self.gateway.closed:
+            return
+        if self._tcp_receiver and self._tcp_receiver.has_active_transfer:
+            self.toast.warning("正在接收中的作业还未完成，将在完成后自动恢复。")
+            return
         self._stop_tcp_receiver(close_logger=False)
         self._stop_harvester_thread()
         if hasattr(self._harvester, "reset"):
@@ -2226,18 +2276,21 @@ class MainWindow(QMainWindow):
                 self._harvester.reset()
             except Exception:
                 pass
-        ok, reason = self._start_tcp_receiver()
-        self.refresh_mode_status()
-        if not ok:
-            self.toast.warning(reason)
-            return
-        if ok:
-            self._start_harvester_thread()
-            self.refresh_virtual_printer_status_async()
-        if not silent:
-            self.toast.info("本地 TCP 拦截接收器与后台监控已重启")
+        self.gateway.reconnect()
+        if self._tcp_receiver.is_listening:
+            if self._harvester is not None:
+                self._start_harvester_thread()
+            if not silent:
+                self.toast.info("已重启接收服务，正在验证收单。")
+
+    def _on_listener_error(self, message: str) -> None:
+        if (self.gateway.enabled and not self.gateway.closed and not self.gateway.starting
+                and not self._tcp_receiver.is_listening and self.gateway.retry_at is None):
+            self.gateway.disconnected(message)
 
     def _on_tcp_receiver_alert(self, message: str) -> None:
+        if self.gateway.closed:
+            return
         if "加密隔离" in message:
             self.intake.batch.isolated += 1
         self.intake.error = message

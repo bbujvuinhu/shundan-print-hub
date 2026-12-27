@@ -291,9 +291,15 @@ def source_status(host):
     receiver = host._tcp_receiver
     status = host._last_virtual_status
     if not receiver or not receiver.is_listening or receiver.listen_error:
+        if getattr(getattr(host, "gateway", None), "retry_at", None) is not None:
+            return "正式  ·  收单暂停，正在自动重连", False
         return "正式  ·  收单暂停，请检查设备", False
-    if not status:
+    monitor = getattr(host, "gateway", None)
+    if not status or status.state == "checking" or (
+            monitor and monitor.enabled and status.state == "tcp_ready" and not monitor.current):
         return "正式  ·  正在核对接收通道", False
+    if status.state == "queue_error":
+        return "正在监听 · " + status.detail.split("，")[0], False
     if not status.installed:
         return "正式  ·  虚拟打印机待配置", False
     if status.state == "legacy_nul" and host._harvester_thread and host._harvester_thread.is_alive():

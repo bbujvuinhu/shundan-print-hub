@@ -572,20 +572,27 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
         self.app = _get_qapp()
         self._tmp = tempfile.TemporaryDirectory()
         self.base_dir = Path(self._tmp.name) / "appdata"
+        # Match the isolated listener. A queue targeting a different port
+        # must no longer be treated as ready or trigger a fresh installation.
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            self.port = reservation.getsockname()[1]
         self.ready_status = VirtualPrinterStatus(
             installed=True,
             driver_ok=True,
             keep_printed_jobs=False,
-            port_name=make_tcp_port_name(19000),
+            port_name=make_tcp_port_name(self.port),
             spool_dir=None,
             detail="本地 TCP 拦截通道就绪（127.0.0.1:19000 · 端口 ShunDan_TCP_19000）",
             mode="tcp",
             tcp_host="127.0.0.1",
-            tcp_port=19000,
+            tcp_port=self.port,
             tcp_port_ok=True,
             listener_alive=True,
             state="tcp_ready",
         )
+        self.missing = VirtualPrinterStatus(False, False, False, "", None, "未部署",
+                                            tcp_port=self.port, listener_alive=True, state="not_installed")
         self._patches = [
             mock.patch.object(compat_main_window, "get_virtual_printer_status", return_value=self.ready_status),
             mock.patch.object(compat_main_window, "list_printers", return_value=["Thermal_76x130"]),
@@ -605,14 +612,14 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
             enable_tray=False,
             enable_harvester=True,
             auto_check_devices=True,
-            tcp_port=0,
+            tcp_port=self.port,
         )
         bound_port = win._tcp_receiver.bound_port
         try:
             self.assertTrue(win._tcp_receiver.is_listening)
             self.assertGreater(bound_port, 0)
             _wait_async(win, self.app)
-            self.assertIn("127.0.0.1:19000", win.lbl_hb_sub.text())
+            self.assertIn(f"127.0.0.1:{self.port}", win.lbl_hb_sub.text())
             self.assertIn("TCP", win.lbl_hb_title.text())
 
             # 通过本地 TCP 推入一份标准 XPS -> Qt 跨线程信号自动异步导入表格
@@ -649,23 +656,28 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
                 enable_tray=False,
                 enable_harvester=True,
                 auto_check_devices=True,
-                tcp_port=0,
+                tcp_port=self.port,
             )
             try:
                 _wait_async(win, self.app)
                 with mock.patch.object(win, "refresh_virtual_printer_status_async", wraps=win.refresh_virtual_printer_status_async) as refresh:
                     # An already-ready queue must never trigger another installation.
                     self.assertEqual(win.install_virtual_printer_async(), "")
-                    win._last_virtual_status = None
-                    win.install_virtual_printer_async()
-                    self.assertIn("正在后台安装/修复", win.lbl_status_left.text())
-                    _wait_async(win, self.app)
-                    self.assertNotIn("正在后台安装/修复", win.lbl_status_left.text())
-                    refresh.assert_called()
-                    _wait_async(win, self.app)
+                    with mock.patch.object(compat_main_window, "get_virtual_printer_status",
+                                           side_effect=[self.missing, self.missing, self.ready_status]):
+                        win.refresh_virtual_printer_status_async()
+                        _wait_async(win, self.app)
+                        refresh.reset_mock()
+                        self.assertTrue(win.install_virtual_printer_async())
+                        self.assertIn("正在后台安装/修复", win.lbl_status_left.text())
+                        _wait_async(win, self.app)
+                        self.assertNotIn("正在后台安装/修复", win.lbl_status_left.text())
+                        refresh.assert_called()
+                        _wait_async(win, self.app)  # queue & listener check launched by completion
+                    self.assertNotIn("正在复核", win.lbl_status_left.text())
                     self.assertTrue(win._tcp_receiver.is_listening)
                     self.assertEqual(win._last_virtual_status.state, "tcp_ready")
-                    self.assertIn("127.0.0.1:19000", win.lbl_hb_sub.text())
+                    self.assertIn(f"127.0.0.1:{self.port}", win.lbl_hb_sub.text())
             finally:
                 win.force_quit()
                 self.app.processEvents()
@@ -675,7 +687,7 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
             base_dir=self.base_dir,
             enable_tray=False,
             enable_harvester=True,
-            tcp_port=0,
+            tcp_port=self.port,
             auto_check_devices=True,
         )
         try:
@@ -727,8 +739,14 @@ class TestMainWindowTcpIntegrationAndStatusBar(unittest.TestCase):
                 "install_or_repair_virtual_printer",
                 return_value=(False, "已取消管理员授权"),
             ):
-                win.install_virtual_printer_async()
+                # A listener fault alone must not request Windows consent.
+                self.assertEqual(win.install_virtual_printer_async(), "")
                 _wait_async(win, self.app)
+                with mock.patch.object(compat_main_window, "get_virtual_printer_status", return_value=self.missing):
+                    win.refresh_virtual_printer_status_async()
+                    _wait_async(win, self.app)
+                    self.assertTrue(win.install_virtual_printer_async())
+                    _wait_async(win, self.app)
                 self.assertNotIn("正在后台安装/修复", win.lbl_status_left.text())
                 self.assertIn("已取消管理员授权", win.lbl_status_left.text())
 

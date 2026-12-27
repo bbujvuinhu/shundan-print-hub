@@ -1331,7 +1331,7 @@ def main() -> int:
 
         spool_holder = {"dir": cap_base / "spool"}
 
-        def _fake_virtual_status(_printer_name: str = "") -> VirtualPrinterStatus:
+        def _fake_virtual_status(_printer_name: str = "", **_options) -> VirtualPrinterStatus:
             return _mock_virtual_status(installed=True, spool_dir=spool_holder["dir"])
 
         patches = [

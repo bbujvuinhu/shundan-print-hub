@@ -794,7 +794,7 @@ class DeploymentWizardDialog(QDialog):
         expected_spool_dir: Path,
         initial_status: VirtualPrinterStatus | None = None,
         *,
-        on_install_clicked: Callable[[], None] | None = None,
+        on_install_clicked: Callable[[], str | None] | None = None,
         tcp_host: str = DEFAULT_TCP_HOST,
         tcp_port: int = DEFAULT_TCP_PORT,
         parent: QWidget | None = None,
@@ -808,6 +808,8 @@ class DeploymentWizardDialog(QDialog):
         self._tcp_host = tcp_host
         self._tcp_port = int(tcp_port)
         self._on_install_cb = on_install_clicked
+        self._deploying = False
+        self._install_error = ""
         self._status = initial_status
 
         root = QVBoxLayout(self)
@@ -1023,25 +1025,55 @@ class DeploymentWizardDialog(QDialog):
             f"border: 1px solid {border}; border-radius: 11px; padding: 0px 9px;"
         )
 
+    def _refresh_deployment(self) -> None:
+        status = self._status
+        ready = bool(status and status.is_tcp_ready and status.listener_alive is True)
+        allowed = bool(status and status.can_configure)
+        self.btn_run_install.setEnabled(allowed and not self._deploying)
+        if self._deploying:
+            message = "正在配置虚拟打印机…"
+        elif status is None:
+            message = "正在检测接收端口和虚拟打印机，尚未开始安装。"
+        elif not status.listener_alive:
+            message = status.listener_error or "本机接收服务未就绪，暂不安装。"
+        elif not ready and not allowed:
+            message = status.detail or "等待本机接收状态确认。"
+        else:
+            message = self._install_error
+        self.lbl_install_feedback.setText(message)
+        if self.stack.currentIndex() == 0:
+            self.btn_next.setText("已就绪，进入工作台" if ready else "前往部署 →")
+
     def apply_status(self, status: VirtualPrinterStatus) -> None:
         self._status = status
         ready = status.is_tcp_ready and status.listener_alive is True
-        if self.stack.currentIndex()==1:
-            self.btn_run_install.setEnabled(not ready and bool(status.listener_alive))
-            self.btn_next.setEnabled(ready)
-            if ready:
-                self.set_step(2)
-            elif not status.listener_alive:
-                self.lbl_install_feedback.setText("尚未独占接收端口，请先检查旧版本。")
-        if self.stack.currentIndex()==0 and ready:
-            self.btn_next.setText("已就绪，进入工作台")
+        if ready:
+            self._install_error = ""
+        page = self.stack.currentIndex()
+        if page == 1 and ready and not self._deploying:
+            self.set_step(2)
+        elif page == 2 and not ready:
+            self.set_step(1)
+        self._refresh_deployment()
         host = status.tcp_host or self._tcp_host
         port = status.tcp_port or self._tcp_port
         self.lbl_check_spool.setText(
             f"{host}:{port} 本地 TCP 拦截通道（RAW · 端口 {make_tcp_port_name(port)}）"
         )
 
-        if not status.installed or status.state == "not_installed":
+        if status.state == "queue_error":
+            self.lbl_check_queue.setText(status.detail)
+            self._set_queue_badge("队列异常", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
+            self.lbl_mismatch_alert.hide()
+        elif status.state in ("checking", "listener_error"):
+            self.lbl_check_queue.setText(status.detail or "等待接收端口验证。")
+            if status.state == "listener_error":
+                self._set_queue_badge("监听异常", COLORS["crimson"], COLORS["crimson_bg"], COLORS["crimson_border"])
+            else:
+                self._set_queue_badge("正在验证", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
+            self.lbl_mismatch_alert.setText("请先确认本机接收状态，无需反复安装。")
+            self.lbl_mismatch_alert.show()
+        elif not status.installed or status.state == "not_installed":
             self.lbl_check_queue.setText(status.detail or "尚未创建虚拟打印队列，可在下一步一键部署")
             self._set_queue_badge("未安装", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
             self.lbl_mismatch_alert.hide()
@@ -1054,40 +1086,30 @@ class DeploymentWizardDialog(QDialog):
                 f"检测到旧版 NUL 虚拟队列：进入下一步一键平滑升级至 {host}:{port} 本地 TCP 拦截通道，彻底免疫外部程序清空保留作业并支持离线保单。"
             )
             self.lbl_mismatch_alert.show()
-        elif status.state == "listener_error":
-            self.lbl_check_queue.setText(status.detail or f"本地监听 {host}:{port} 异常或被占用")
-            self._set_queue_badge("监听异常", COLORS["crimson"], COLORS["crimson_bg"], COLORS["crimson_border"])
-            self.lbl_mismatch_alert.setText(
-                f"本地 TCP 拦截通道 {host}:{port} 监听异常，请先核对旧程序占用情况，再重新打开。"
-            )
-            self.lbl_mismatch_alert.show()
-        elif status.state == "tcp_ready":
+        elif ready:
             self.lbl_check_queue.setText(status.detail or f"本地 TCP 拦截通道（{host}:{port}）运行正常")
             self._set_queue_badge("在线 · TCP 就绪", COLORS["emerald"], COLORS["emerald_bg"], COLORS["emerald_border"])
             self.lbl_mismatch_alert.hide()
         else:
             self.lbl_check_queue.setText(status.detail)
             self._set_queue_badge("待修复", COLORS["amber"], COLORS["amber_bg"], COLORS["amber_border"])
-            self.lbl_mismatch_alert.setText("虚拟打印机配置不完整，建议进入下一步执行一键修复。")
+            self.lbl_mismatch_alert.setText("可在下一步修复虚拟打印机。" if status.can_configure
+                                            else "请先检查打印队列和服务，暂不安装。")
             self.lbl_mismatch_alert.show()
 
     def notify_install_result(self, ok: bool, message: str) -> None:
-        self.btn_run_install.setEnabled(True)
+        self._deploying = False
+        self._install_error = "" if ok else f"部署未完成：{message}"
+        self._refresh_deployment()
         if ok:
-            self.lbl_install_feedback.setStyleSheet(f"color: {COLORS['emerald']}; font-weight: 600;")
-            self.lbl_install_feedback.setText("已执行配置，正在核对队列与本机接收状态…")
-        else:
-            self.lbl_install_feedback.setStyleSheet(f"color: {COLORS['crimson']}; font-weight: 600;")
-            self.lbl_install_feedback.setText(f"部署未完成：{message}")
+            self._status = None
+            self.btn_run_install.setEnabled(False)
+            self.lbl_install_feedback.setText("配置已执行，正在核对队列与本机接收状态…")
 
     def set_step(self, idx: int) -> None:
         idx = max(0, min(2, idx))
         self.stack.setCurrentIndex(idx)
         self.btn_next.setEnabled(idx != 1)
-        if idx==1 and self._status:
-            self.btn_run_install.setEnabled(bool(self._status.listener_alive))
-            if not self._status.listener_alive:
-                self.lbl_install_feedback.setText("尚未独占接收端口，请先检查旧版本。")
         for i, lbl in enumerate(self._step_labels):
             if i == idx:
                 lbl.setStyleSheet(
@@ -1111,6 +1133,7 @@ class DeploymentWizardDialog(QDialog):
             self.btn_next.setText("下一步")
         else:
             self.btn_next.setText("进入工作台")
+        self._refresh_deployment()
 
     def _go_prev(self) -> None:
         self.set_step(self.stack.currentIndex() - 1)
@@ -1125,12 +1148,16 @@ class DeploymentWizardDialog(QDialog):
             self.accept()
 
     def _on_install_pressed(self) -> None:
-        self.btn_run_install.setEnabled(False)
-        self.lbl_install_feedback.setStyleSheet(f"color: {COLORS['primary']};")
-        self.lbl_install_feedback.setText("正在后台执行虚拟打印机安装/修复，请在弹出的授权窗口点击允许…")
+        if not self.btn_run_install.isEnabled():
+            return
+        self._deploying = True
+        self._install_error = ""
+        self._refresh_deployment()
         self.install_requested.emit()
         if self._on_install_cb is not None:
-            self._on_install_cb()
+            job = self._on_install_cb()
+            if job == "":
+                self.notify_install_result(False, "本次未启动安装，请查看当前接收状态。")
 
 
 # ---------------------------------------------------------------------------

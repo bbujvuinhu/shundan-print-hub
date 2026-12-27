@@ -23,6 +23,8 @@ from Cryptodome.Signature import eddsa
 from . import __version__, runtime, vault
 from .update_pin import PUBLIC, DEFAULT_SOURCE, REPOSITORY_ID
 
+# Only the original signed v0.3.8 manifest may be superseded on a manual launch.
+_PREVIOUS_038_MANIFEST = "17e647f00b130b02601a32488ee2cd0ebb08ac37370dbe4cd3bc420d1657b453"
 MAX_MANIFEST = 16384
 MAX_EXE = 512 << 20
 IDLE_TIMEOUT = 7
@@ -284,7 +286,24 @@ class Client:
     def _known(self, state, name):
         return verify(state[name].encode(), self.key) if state.get(name) else None
 
-    def _allowed(self, release, state, *, current_ok=False):
+    def _manual_gateway_revision(self, known, release, cancel):
+        # The outer launcher supplies its own path. Verify the entire running
+        # package against the new signature. Never download/activate an equal
+        # version or change the user's selected/rollback executables here.
+        origin = os.environ.get("SHUNDAN_ORIGIN")
+        if not (origin and self.key == PUBLIC and __version__ == known.version == release.version == "0.3.8"
+                and hashlib.sha256(known.raw).hexdigest() == _PREVIOUS_038_MANIFEST
+                and known.doc["sha256"] != release.doc["sha256"]):
+            return False
+        try:
+            with _read_locked(Path(origin)) as stream:
+                return _matches(stream, release, cancel)
+        except Cancelled:
+            raise
+        except (Failure, OSError, ValueError):
+            return False
+
+    def _allowed(self, release, state, *, current_ok=False, cancel=None):
         release = verify(release.raw, self.key)
         known = self._known(state, "seen")
         here = parts(__version__)
@@ -293,7 +312,8 @@ class Client:
                 or known and version < parts(known.version)):
             raise Failure("服务器版本低于已知版本，已拒绝降级。请核对更新源。")
         if known and version == parts(known.version) and known.doc != release.doc:
-            raise Failure("同一版本的内容已变化，已拒绝替换。")
+            if not current_ok or not self._manual_gateway_revision(known, release, cancel):
+                raise Failure("同一版本的内容已变化，已拒绝替换。")
         return release
 
     def check(self, base=DEFAULT_SOURCE, cancel=None):
@@ -304,7 +324,7 @@ class Client:
                 raw = b"".join(_read(response, MAX_MANIFEST, cancel, 20))
                 tagged = response.release_tag_url
             state = self.state()
-            release = self._allowed(verify(raw, self.key), state, current_ok=True)
+            release = self._allowed(verify(raw, self.key), state, current_ok=True, cancel=cancel)
             if tagged and tagged != f"{_RELEASE_ROOT}download/v{release.version}/stable.json":
                 raise Failure("GitHub 正式版标签与签名清单版本不一致，请稍后重试。")
             _cancelled(cancel)

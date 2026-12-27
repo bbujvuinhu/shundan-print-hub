@@ -543,7 +543,7 @@ class VirtualPrinterStatus:
     tcp_port_ok: bool = False
     listener_alive: bool | None = None
     listener_error: str = ""
-    state: str = ""  # tcp_ready | legacy_nul | listener_error | needs_repair | not_installed
+    state: str = ""  # checking | tcp_ready | legacy_nul | listener_error | queue_error | needs_repair | not_installed
     queue_offline: bool | None = None  # None 表示未取得系统队列属性
 
     def __post_init__(self) -> None:
@@ -566,7 +566,7 @@ class VirtualPrinterStatus:
                 if self.listener_error or self.listener_alive is False:
                     self.state = "listener_error"
                 elif self.driver_ok and self.tcp_port_ok:
-                    self.state = "tcp_ready"
+                    self.state = "tcp_ready" if self.listener_alive is True else "checking"
                 else:
                     self.state = "needs_repair"
             elif self.mode == "legacy_nul":
@@ -576,7 +576,16 @@ class VirtualPrinterStatus:
 
     @property
     def is_tcp_ready(self) -> bool:
-        return self.installed and self.driver_ok and self.state == "tcp_ready"
+        return (self.installed and self.driver_ok and self.state == "tcp_ready"
+                and self.tcp_port_ok and not self.queue_offline and not self.listener_error
+                and self.listener_alive is True)
+
+    @property
+    def can_configure(self) -> bool:
+        # An offline/paused/unknown queue or a missing listener needs no UAC.
+        return bool(self.listener_alive is True and not self.listener_error
+                    and (self.state in ("not_installed", "legacy_nul")
+                         or self.state == "needs_repair" and self.queue_offline is False))
 
 
 def get_system_default_spool_dir() -> Path:
@@ -607,6 +616,31 @@ def get_configured_spool_dir(printer_name: str = VIRTUAL_PRINTER_NAME) -> Path:
     return default_spool
 
 
+def _queue_issue(queue: PhysicalPrinterStatus, port: str, driver: str) -> str:
+    """Read only the virtual queue. Never restart, resume or remove a job."""
+    if not queue.reachable:
+        return "无法确认系统队列，请检查 Windows 打印服务。"
+    if "PAUSED" in queue.fault_codes:
+        return "虚拟队列已暂停，请在 Windows 中恢复打印。"
+    if {"WORK_OFFLINE", "OFFLINE", "SERVER_OFFLINE"}.intersection(queue.fault_codes):
+        return "虚拟队列脱机，请检查 Windows 打印服务和队列。"
+    if not queue.ok:
+        return "虚拟队列异常，请检查 Windows 打印队列。"
+    if (queue.port_name.casefold() != port.casefold()
+            or queue.driver_name.casefold() != driver.casefold()):
+        return "队列与已保存的驱动或端口不一致，等待重新检测。"
+    if queue.queued_jobs:
+        try:
+            jobs = list_queue_jobs(queue.printer_name)
+        except OSError:
+            return "无法核实积压作业，稍后自动复查。"
+        blocked = JOB_STATUS_PAUSED | JOB_STATUS_ERROR | JOB_STATUS_OFFLINE | JOB_STATUS_BLOCKED_DEVQ
+        done = JOB_STATUS_COMPLETE | JOB_STATUS_PRINTED | JOB_STATUS_DELETED | JOB_STATUS_DELETING
+        if any(job.status & blocked and not job.status & done for job in jobs):
+            return "虚拟队列有阻塞作业，请检查队列状态，避免重复发送。"
+    return ""
+
+
 def get_virtual_printer_status(
     printer_name: str = VIRTUAL_PRINTER_NAME,
     *,
@@ -614,10 +648,13 @@ def get_virtual_printer_status(
     expected_host: str = VIRTUAL_TCP_HOST,
     listener_alive: bool | None = None,
     listener_error: str = "",
+    inspect_queue: bool = False,
 ) -> VirtualPrinterStatus:
     """检查虚拟打印机「聚合单打印助手」的安装与配置状态。
 
-    准确区分 5 种状态：
+    工作台同时读取系统队列状态。检测失败、队列暂停或脱机时不请求安装。
+    - queue_error: 系统队列状态异常或暂不可读；
+    - checking: 尚未确认本机接收状态；
     - tcp_ready: Standard TCP/IP Port (127.0.0.1:<port> RAW) + MXDC 驱动正常且本地监听存活；
     - listener_error: 队列已绑定 TCP 端口，但本地 TCP 拦截监听异常或端口被占用；
     - legacy_nul: 旧版 NUL 通道（建议一键升级至 TCP 19000）；
@@ -639,7 +676,12 @@ def get_virtual_printer_status(
                 spool_dir = Path(winreg.ExpandEnvironmentStrings(sdir.strip())) if sdir and sdir.strip() else None
             except OSError:
                 spool_dir = None
-    except OSError:
+    except OSError as exc:
+        if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) not in (None, 2, 3):
+            return VirtualPrinterStatus(False, False, False, "", None,
+                                        "无法读取虚拟打印机配置，请检查 Windows 打印服务和权限。",
+                                        tcp_host=exp_host, tcp_port=exp_port, listener_alive=listener_alive,
+                                        state="queue_error")
         return VirtualPrinterStatus(
             installed=False,
             driver_ok=False,
@@ -657,14 +699,19 @@ def get_virtual_printer_status(
         )
 
     port_str = str(port or "").strip()
-    live_attrs = get_printer_attributes(printer_name)
+    # Level 5 attributes alone cannot distinguish a paused queue from a
+    # functioning one. The foreground application requests a live level 2 read.
+    queue = inspect_physical_printer_status(printer_name) if inspect_queue else None
+    live_attrs = (queue.attributes if queue.reachable else None) if queue else get_printer_attributes(printer_name)
     effective_attrs = live_attrs if live_attrs is not None else int(attrs)
     driver_ok = str(driver).lower() == VIRTUAL_DRIVER_NAME.lower()
     keep_ok = bool(effective_attrs & PRINTER_ATTRIBUTE_KEEPPRINTEDJOBS)
 
+    queue_issue = _queue_issue(queue, port_str, str(driver)) if queue else ""
+
     # 1. 旧版 NUL 通道判定
     if _is_nul_port_name(port_str):
-        detail = f"旧版 NUL 通道（建议点击「一键安装 / 修复」升级至本地 TCP {exp_host}:{exp_port}）"
+        detail = queue_issue or f"旧版 NUL 通道（建议点击「一键安装 / 修复」升级至本地 TCP {exp_host}:{exp_port}）"
         return VirtualPrinterStatus(
             installed=True,
             driver_ok=driver_ok,
@@ -678,7 +725,7 @@ def get_virtual_printer_status(
             tcp_port_ok=False,
             listener_alive=listener_alive,
             listener_error=listener_error,
-            state="legacy_nul",
+            state="queue_error" if queue_issue else "legacy_nul",
         )
 
     # 2. Standard TCP/IP Port 校验
@@ -720,7 +767,10 @@ def get_virtual_printer_status(
 
     mode = "tcp" if (tcp_cfg is not None or port_str.upper().startswith(TCP_PORT_NAME_PREFIX.upper())) else "other"
 
-    if not driver_ok or not tcp_port_ok or drift_issues:
+    if queue_issue:
+        detail = queue_issue
+        state = "queue_error"
+    elif not driver_ok or not tcp_port_ok or drift_issues:
         issues: list[str] = []
         if not driver_ok:
             issues.append(f"驱动异常({driver})")
@@ -732,6 +782,9 @@ def get_virtual_printer_status(
         err_note = listener_error or f"本地监听 {exp_host}:{exp_port} 未启动或端口被占用"
         detail = f"端口监听异常（{exp_host}:{exp_port}）：{err_note}"
         state = "listener_error"
+    elif listener_alive is not True:
+        detail = "正在验证本机接收端口。"
+        state = "checking"
     else:
         detail = f"本地 TCP 拦截通道就绪（{exp_host}:{exp_port} · 端口 {port_str}）"
         state = "tcp_ready"
@@ -1574,6 +1627,73 @@ class LocalTcpPrintReceiver:
         self.is_listening: bool = False
         self.bound_port: int = self.tcp_port
         self.listen_error: str = ""
+        self.listen_generation = 0
+        self._confirmed = 0.0
+        self._probe: tuple[socket.socket, threading.Event] | None = None
+
+    def _listening_locked(self) -> bool:
+        return bool(self.is_listening and not self._stop_event.is_set()
+                    and self._server_sock is not None and self._server_sock.fileno() >= 0
+                    and self._accept_thread and self._accept_thread.is_alive())
+
+    @property
+    def channel_verified(self) -> bool:
+        """Only a connection accepted by this listener can establish readiness."""
+        with self._lock:
+            return bool(self._listening_locked() and self._confirmed
+                        and time.monotonic() - self._confirmed < 15)
+
+    def _clear_probe_locked(self) -> None:
+        if self._probe:
+            peer, event = self._probe
+            self._probe = None
+            peer.close()
+            event.set()
+
+    def check_channel(self) -> bool:
+        """Check from a worker. No print data, queue access, or receipt numbers.
+
+        Keep the ephemeral client bound until our accept loop identifies it,
+        even on a slow check. No magic payload that could match a real job.
+        """
+        with self._lock:
+            if not self._listening_locked() or self.tcp_host != "127.0.0.1":
+                return False
+            if self._client_sockets and time.monotonic() - self._confirmed < 5:
+                return True
+            generation = self.listen_generation
+            if self._probe is None:
+                try:
+                    peer = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    try:
+                        peer.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                        peer.bind(("127.0.0.1", 0))
+                        peer.setblocking(False)
+                        try:
+                            peer.connect((self.tcp_host, self.bound_port))
+                        except BlockingIOError:
+                            pass  # Asynchronous connect. Only accept() confirms it.
+                    except Exception:
+                        peer.close()
+                        raise
+                except OSError:
+                    self._confirmed = 0.0
+                    return False
+                self._probe = (peer, threading.Event())
+            peer, event = self._probe
+        completed = event.wait(1.5)
+        with self._lock:
+            if generation != self.listen_generation or not self._listening_locked():
+                return False
+            if not completed and self._probe and self._probe[0] is peer:
+                # An overloaded listener can accept later. Never turn a late probe
+                # into a business connection by forgetting its endpoint early.
+                if peer.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    self._clear_probe_locked()
+                if not self._client_sockets:
+                    self._confirmed = 0.0
+                return False
+            return bool(self._confirmed)
 
     @property
     def has_active_transfer(self) -> bool:
@@ -1652,6 +1772,8 @@ class LocalTcpPrintReceiver:
 
         with self._lock:
             self._server_sock = sock
+            self.listen_generation += 1
+            self._confirmed = 0.0
             self.bound_port = actual_port
             self.is_listening = True
             self.listen_error = ""
@@ -1690,6 +1812,7 @@ class LocalTcpPrintReceiver:
             srv = self._server_sock
             self._server_sock = None
             self.is_listening = False
+            self._clear_probe_locked()
             active_socks = list(self._client_sockets)
             active_threads = list(self._client_threads)
             self._client_slots.notify_all()
@@ -1773,6 +1896,7 @@ class LocalTcpPrintReceiver:
                 return
             self._server_sock = None
             self.is_listening = False
+            self._clear_probe_locked()
             code = getattr(exc, "winerror", None) or getattr(exc, "errno", None) or type(exc).__name__
             self.listen_error = f"收单监听已停止（{code}），请核对系统队列和设备与设置"
         try:
@@ -1788,6 +1912,9 @@ class LocalTcpPrintReceiver:
             self._serve(srv)
         except Exception as exc:
             self._listener_failed(srv, exc)
+        finally:
+            # An unexpected return must not leave an orphaned, apparently live socket.
+            self._listener_failed(srv, RuntimeError("accept loop ended"))
 
     def _serve(self, srv: socket.socket) -> None:
         import select
@@ -1809,6 +1936,12 @@ class LocalTcpPrintReceiver:
                     if self._stop_event.is_set() or self._server_sock is not srv:
                         return
                     conn, addr = srv.accept()
+                    self._confirmed = time.monotonic()
+                    if self._probe and addr == self._probe[0].getsockname():
+                        conn.close()
+                        self._clear_probe_locked()
+                        failures = 0
+                        continue
                     self._client_sockets.add(conn)
             except socket.timeout:
                 continue
