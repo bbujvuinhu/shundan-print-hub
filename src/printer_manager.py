@@ -634,9 +634,10 @@ def _queue_issue(queue: PhysicalPrinterStatus, port: str, driver: str) -> str:
             jobs = list_queue_jobs(queue.printer_name)
         except OSError:
             return "无法核实积压作业，稍后自动复查。"
-        blocked = JOB_STATUS_PAUSED | JOB_STATUS_ERROR | JOB_STATUS_OFFLINE | JOB_STATUS_BLOCKED_DEVQ
+        if len(jobs) < queue.queued_jobs:
+            return "队列作业尚未全部核实，稍后自动复查。"
         done = JOB_STATUS_COMPLETE | JOB_STATUS_PRINTED | JOB_STATUS_DELETED | JOB_STATUS_DELETING
-        if any(job.status & blocked and not job.status & done for job in jobs):
+        if any(job.status & STALLED_JOB_STATUS_MASK and not job.status & done for job in jobs):
             return "虚拟队列有阻塞作业，请检查队列状态，避免重复发送。"
     return ""
 
@@ -666,8 +667,10 @@ def get_virtual_printer_status(
     exp_port_name = make_tcp_port_name(exp_port)
 
     reg_key_path = rf"SYSTEM\CurrentControlSet\Control\Print\Printers\{printer_name}"
+    found = False
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, reg_key_path) as key:
+            found = True
             driver, _ = winreg.QueryValueEx(key, "Printer Driver")
             port, _ = winreg.QueryValueEx(key, "Port")
             attrs, _ = winreg.QueryValueEx(key, "Attributes")
@@ -677,7 +680,7 @@ def get_virtual_printer_status(
             except OSError:
                 spool_dir = None
     except OSError as exc:
-        if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) not in (None, 2, 3):
+        if found or not isinstance(exc, FileNotFoundError):
             return VirtualPrinterStatus(False, False, False, "", None,
                                         "无法读取虚拟打印机配置，请检查 Windows 打印服务和权限。",
                                         tcp_host=exp_host, tcp_port=exp_port, listener_alive=listener_alive,
@@ -708,6 +711,10 @@ def get_virtual_printer_status(
     keep_ok = bool(effective_attrs & PRINTER_ATTRIBUTE_KEEPPRINTEDJOBS)
 
     queue_issue = _queue_issue(queue, port_str, str(driver)) if queue else ""
+    if queue and not queue_issue and not driver_ok:
+        queue_issue = "同名队列使用其他驱动，请先核对虚拟打印机。"
+    if queue and not queue_issue and queue.queued_jobs and _is_nul_port_name(port_str):
+        queue_issue = "旧版队列还有作业，等队列清空后再升级。"
 
     # 1. 旧版 NUL 通道判定
     if _is_nul_port_name(port_str):
@@ -767,6 +774,8 @@ def get_virtual_printer_status(
 
     mode = "tcp" if (tcp_cfg is not None or port_str.upper().startswith(TCP_PORT_NAME_PREFIX.upper())) else "other"
 
+    if queue and not queue_issue and queue.queued_jobs and (not tcp_port_ok or drift_issues):
+        queue_issue = "虚拟队列还有作业，等队列清空后再修复。"
     if queue_issue:
         detail = queue_issue
         state = "queue_error"
@@ -1629,7 +1638,7 @@ class LocalTcpPrintReceiver:
         self.listen_error: str = ""
         self.listen_generation = 0
         self._confirmed = 0.0
-        self._probe: tuple[socket.socket, threading.Event] | None = None
+        self._probe: tuple[socket.socket, threading.Event, tuple[str, int]] | None = None
 
     def _listening_locked(self) -> bool:
         return bool(self.is_listening and not self._stop_event.is_set()
@@ -1645,7 +1654,7 @@ class LocalTcpPrintReceiver:
 
     def _clear_probe_locked(self) -> None:
         if self._probe:
-            peer, event = self._probe
+            peer, event, _ = self._probe
             self._probe = None
             peer.close()
             event.set()
@@ -1668,6 +1677,7 @@ class LocalTcpPrintReceiver:
                     try:
                         peer.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                         peer.bind(("127.0.0.1", 0))
+                        endpoint = peer.getsockname()
                         peer.setblocking(False)
                         try:
                             peer.connect((self.tcp_host, self.bound_port))
@@ -1679,8 +1689,8 @@ class LocalTcpPrintReceiver:
                 except OSError:
                     self._confirmed = 0.0
                     return False
-                self._probe = (peer, threading.Event())
-            peer, event = self._probe
+                self._probe = (peer, threading.Event(), endpoint)
+            peer, event, _ = self._probe
         completed = event.wait(1.5)
         with self._lock:
             if generation != self.listen_generation or not self._listening_locked():
@@ -1937,7 +1947,7 @@ class LocalTcpPrintReceiver:
                         return
                     conn, addr = srv.accept()
                     self._confirmed = time.monotonic()
-                    if self._probe and addr == self._probe[0].getsockname():
+                    if self._probe and addr == self._probe[2]:
                         conn.close()
                         self._clear_probe_locked()
                         failures = 0

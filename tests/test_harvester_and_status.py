@@ -89,8 +89,13 @@ def _make_minimal_xps_bytes(tracking_no: str = "YT1000000000249") -> bytes:
 
 def _wait_async(win: MainWindow, app: QApplication, timeout_ms: int = 8000) -> None:
     win.async_jobs.wait_for_done(timeout_ms)
+    end = time.monotonic() + timeout_ms / 1000
     for _ in range(5):
         app.processEvents()
+    while win.gateway.request and time.monotonic() < end:
+        app.processEvents()
+        time.sleep(.005)
+    assert not win.gateway.request
 
 
 def _send_tcp_payload(port: int, payload: bytes) -> None:
@@ -403,8 +408,13 @@ class TestOfflineWakeAndStatusAndScripts(unittest.TestCase):
             self.assertIn("旧版 NUL", st_nul.detail)
             self.assertIn("19000", st_nul.detail)
 
-        # 4. 未安装
-        with mock.patch.object(pm.winreg, "OpenKey", side_effect=OSError("not found")):
+        # 4. 只有键不存在才能判为未安装。查询失败不应触发安装。
+        for error in (OSError("query failed"), PermissionError("denied")):
+            with mock.patch.object(pm.winreg, "OpenKey", side_effect=error):
+                unknown = check_virtual_printer_status(expected_port=19000, listener_alive=True)
+                self.assertEqual(unknown.state, "queue_error")
+                self.assertFalse(unknown.can_configure)
+        with mock.patch.object(pm.winreg, "OpenKey", side_effect=FileNotFoundError("not found")):
             st_none = check_virtual_printer_status(expected_port=19000, listener_alive=True)
             self.assertFalse(st_none.installed)
             self.assertEqual(st_none.state, "not_installed")

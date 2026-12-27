@@ -2,19 +2,25 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import threading
 import time
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 
 from .. import runtime
 from ..printer_manager import VirtualPrinterStatus
 
 
-class GatewayMonitor:
+class GatewayMonitor(QObject):
+    _checked = Signal(str, object)
     INTERVAL = 5
     MAX_AGE = 15
 
     def __init__(self, window, receive, check_devices):
+        super().__init__(window)
+        self._checked.connect(self.finished, Qt.ConnectionType.QueuedConnection)
+        self.sequence = 0
+        self.outstanding = set()
         self.window = window
         self.receiver = window._tcp_receiver
         self.enabled = bool(receive and runtime.formal() and self.receiver)
@@ -25,6 +31,7 @@ class GatewayMonitor:
         self.delay = 1
         self.next_check = 0.0
         self.heartbeat = ""
+        self.checked_generation = None
         self.last_check = None
         self.request = None
         self.install = ""
@@ -94,6 +101,7 @@ class GatewayMonitor:
     @property
     def current(self):
         return (self.enabled and not self.closed and self.receiver.channel_verified
+                and self.checked_generation == self.receiver.listen_generation
                 and self.last_check is not None and time.monotonic() - self.last_check < self.MAX_AGE)
 
     def tick(self):
@@ -110,7 +118,7 @@ class GatewayMonitor:
         if status and (status.state == "tcp_ready" or status.can_configure) and not self.current:
             self.show("checking", "心跳已过期，正在重新检测接收端口和打印队列…")
             self.next_check = 0.0
-        if self.check_devices and now >= self.next_check and not self.request:
+        if self.check_devices and (now >= self.next_check or self.request):
             self.refresh()
 
     def refresh(self):
@@ -123,17 +131,45 @@ class GatewayMonitor:
             if self.retry_at is None:
                 self.disconnected(self.receiver.listen_error or "接收服务已停止")
             return ""
-        if self.request:
-            return self.request[0]
         started = time.monotonic()
         generation = self.receiver.listen_generation
-        job = self.window.async_jobs.submit_printer_task(
-            "virtual_status", task_fn=self.window._resolve_virtual_status)
+        if self.request:
+            job, original, when = self.request
+            if generation == original and started - when < self.MAX_AGE:
+                return job
+            self.request = None
+            self.show("checking", "上一轮心跳未及时返回，正在重新验证。")
+
+        # Windows queue queries may block indefinitely. Allow just one spare
+        # read and never consume the workers needed to receive, OCR or print.
+        if len(self.outstanding) >= 2:
+            self.next_check = started + 1
+            return ""
+        self.sequence += 1
+        job = f"heartbeat_{self.sequence}"
+        self.outstanding.add(job)
         self.request = (job, generation, started)
         self.next_check = started + self.INTERVAL
+        try:
+            threading.Thread(target=self._query, args=(job,), name="GatewayHeartbeat", daemon=True).start()
+        except (RuntimeError, OSError):
+            self.finished(job, None)
+            return ""
         return job
 
+    def _query(self, job):
+        try:
+            status = self.window._resolve_virtual_status()
+        except Exception:
+            status = None
+        if not self.closed:
+            try:
+                self._checked.emit(job, status)
+            except RuntimeError:
+                pass  # Window closed during a driver call.
+
     def finished(self, job, status):
+        self.outstanding.discard(job)
         if self.closed or not self.request or self.request[0] != job:
             return
         _, generation, started = self.request
@@ -145,10 +181,11 @@ class GatewayMonitor:
         if generation != self.receiver.listen_generation or time.monotonic() - started >= self.MAX_AGE:
             self.next_check = 0.0
             return
-        if status is None:
+        if not isinstance(status, VirtualPrinterStatus):
             self.show("checking", "暂时无法确认打印队列，稍后自动复查。")
             return
         self.last_check = started
+        self.checked_generation = generation
         if self.receiver.channel_verified:
             self.delay = 1
             # Use the time of the check, not a fresh time when an old result is painted.
@@ -168,10 +205,8 @@ class GatewayMonitor:
         if not self.current:
             return replace(status, state="checking", listener_alive=False,
                            detail="等待本机接收心跳，稍后自动复查。")
-        if status.state == "tcp_ready" and not (
-                status.listener_alive is True and status.installed and status.driver_ok
-                and status.tcp_port_ok and not status.queue_offline and not status.listener_error
-                and (r.tcp_host, r.bound_port) == (status.tcp_host, status.tcp_port)):
+        if status.state == "tcp_ready" and (
+                not status.is_tcp_ready or (r.tcp_host, r.bound_port) != (status.tcp_host, status.tcp_port)):
             return replace(status, state="listener_error", listener_alive=False,
                            detail="队列与当前接收端口不一致，请检查设备设置。")
         return status

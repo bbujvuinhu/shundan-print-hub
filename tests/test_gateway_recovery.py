@@ -382,3 +382,159 @@ def test_tray_and_previous_setup_message_follow_real_heartbeat(app, gateway):
         assert "心跳" in tray.text and "重连" not in tray.text
     finally:
         win.tray_icon = None
+
+
+def test_short_window_keeps_whole_heartbeat_with_settings_open(app, gateway):
+    from src.ui.theme import apply_app_theme
+    other, port, open_window, _ = gateway
+    apply_app_theme(app)
+    win = open_window()
+    win.resize(780, 360)
+    win.show()
+    win.switch_page(3)
+    app.processEvents()
+    paused = win.mode_label.styleSheet()
+    other.close()
+    until(app, lambda: source_status(win)[1])
+    app.processEvents()
+    assert win.lbl_hb_sub.height() >= 2 * win.lbl_hb_sub.fontMetrics().height()
+    assert win.lbl_hb_title.height() >= win.lbl_hb_title.fontMetrics().height()
+    assert not win.heartbeat_card.geometry().intersects(win.btn_upgrade.geometry())
+    badge = win.page_settings.lbl_vp_badge
+    assert win.rect().contains(badge.mapTo(win, badge.rect().bottomRight()))
+    assert "心跳" in win.page_settings.lbl_vp_detail.text()
+    assert win.mode_label.styleSheet() != paused
+
+
+def test_stalled_check_can_be_replaced_without_waiting_or_overwriting(app, gateway, monkeypatch):
+    other, port, open_window, _ = gateway
+    other.close()
+    win = open_window()
+    until(app, lambda: source_status(win)[1])
+    monkeypatch.setattr(win.gateway, "MAX_AGE", 1.2)
+    first = threading.Event()
+    release = threading.Event()
+    complete = threading.Event()
+
+    def blocked(*args, **kwargs):
+        if not first.is_set():
+            first.set()
+            assert release.wait(8)
+            complete.set()
+            return status(port, ready=False)
+        return status(port)
+    monkeypatch.setattr(main_window, "get_virtual_printer_status", blocked)
+    previous = win.gateway.last_check
+    win.refresh_virtual_printer_status_async()
+    try:
+        until(app, first.is_set)
+        until(app, lambda: win.gateway.last_check != previous and source_status(win)[1], 3.5)
+        assert not release.is_set()
+    finally:
+        release.set()
+    until(app, complete.is_set)
+    until(app, lambda: not win.gateway.outstanding)
+    assert source_status(win)[1] and not win.page_settings.btn_install_vp.isEnabled()
+
+
+def test_sustained_spooler_stall_has_bounded_workers(app, gateway, monkeypatch):
+    other, port, open_window, _ = gateway
+    other.close()
+    probes = []
+    release = threading.Event()
+
+    def stalled(*args, **kwargs):
+        probes.append(len(probes))
+        assert release.wait(9)
+        return status(port)
+    monkeypatch.setattr(main_window, "get_virtual_printer_status", stalled)
+    win = open_window()
+    monkeypatch.setattr(win.gateway, "MAX_AGE", .35)
+    try:
+        until(app, lambda: len(probes) == 2, 3)
+        end = time.monotonic() + .9
+        until(app, lambda: time.monotonic() > end)
+        for _ in range(10):
+            win.refresh_virtual_printer_status_async()
+        assert len(probes) == 2 and not source_status(win)[1]
+        assert not win.page_settings.btn_install_vp.isEnabled()
+    finally:
+        release.set()
+    until(app, lambda: source_status(win)[1])
+    assert len(probes) == 3
+
+
+@pytest.mark.parametrize("fault", ["missing_value", "other_driver", "pending_repair", "pending_nul", "incomplete"])
+def test_setup_and_green_require_a_safe_complete_queue(monkeypatch, fault):
+    from contextlib import nullcontext
+    port = "NUL:" if fault == "pending_nul" else "ShunDan_TCP_19000"
+    driver = "unrelated" if fault == "other_driver" else pm.VIRTUAL_DRIVER_NAME
+    attrs = pm.PRINTER_ATTRIBUTE_ENABLE_BIDI if fault == "pending_repair" else 0
+    count = 257 if fault == "incomplete" else int(fault.startswith("pending"))
+    values = {"Printer Driver": driver, "Port": port, "Attributes": attrs}
+    if fault == "missing_value":
+        del values["Port"]
+    def read(key, name):
+        if name not in key:
+            raise FileNotFoundError(name)
+        return key[name], 1
+    monkeypatch.setattr(pm.winreg, "OpenKey", lambda *a: nullcontext(values))
+    monkeypatch.setattr(pm.winreg, "QueryValueEx", read)
+    monkeypatch.setattr(pm, "_read_tcp_port_registry", lambda _: dict(
+        host="127.0.0.1", port_number=19000, protocol=1, snmp_enabled=False))
+    monkeypatch.setattr(pm, "inspect_physical_printer_status", lambda name: pm.PhysicalPrinterStatus(
+        name, reachable=True, ok=True, queued_jobs=count, attributes=attrs,
+        port_name=port, driver_name=driver))
+    monkeypatch.setattr(pm, "list_queue_jobs", lambda _: [pm.PrintQueueJob(1, "", 0, 1, "")] * min(count, 256))
+    result = pm.get_virtual_printer_status(listener_alive=True, inspect_queue=True)
+    assert not result.is_tcp_ready and not result.can_configure
+    assert result.state == "queue_error"
+
+
+def test_new_socket_needs_its_own_queue_check_even_between_ticks(app, gateway):
+    other, port, open_window, _ = gateway
+    other.close()
+    win = open_window()
+    until(app, lambda: source_status(win)[1])
+    win.gateway.timer.stop()
+    receiver = win._tcp_receiver
+    receiver.stop()
+    assert receiver.start()[0]
+    assert receiver.check_channel()
+    assert not win.gateway.current and not source_status(win)[1]
+    win.refresh_virtual_printer_status_async()
+    until(app, lambda: source_status(win)[1])
+
+
+def test_late_idle_handshake_never_becomes_a_job(lab, monkeypatch):
+    import select
+    receiver, paths, errors = lab
+    counts = for_store(vault.active)
+    accepted = counts.snapshot()["accepted"]
+    native = select.select
+    waiting = threading.Event()
+    held = threading.Event()
+    release = threading.Event()
+
+    def delay(read, write, error, timeout):
+        if receiver._server_sock in read:
+            waiting.set()
+        current = native(read, write, error, timeout)
+        if receiver._server_sock in current[0] and not release.is_set():
+            held.set()
+            assert release.wait(6)
+        return current
+    monkeypatch.setattr(select, "select", delay)
+    try:
+        assert waiting.wait(2)
+        assert not receiver.check_channel() and held.is_set()
+        assert not receiver.channel_verified and not receiver.has_active_transfer
+    finally:
+        release.set()
+    wait_for(lambda: receiver.channel_verified)
+    packet = xps(105)
+    send(receiver, packet)
+    wait_for(lambda: len(paths) == 1 and not receiver.has_active_transfer)
+    assert vault.active.read(paths[0]) == packet
+    assert counts.snapshot()["accepted"] == accepted + 1
+    assert not errors

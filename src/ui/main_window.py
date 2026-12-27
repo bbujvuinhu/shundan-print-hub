@@ -644,7 +644,6 @@ class MainWindow(QMainWindow):
         self.table_view.read_requested.connect(lambda pid:self.reader.start([pid]))
         self.table_view.read_three_requested.connect(lambda pid:self.reader.three([pid]))
         self.mode_label = QLabel()
-        self.mode_label.setStyleSheet("color:#16695C;font-weight:600")
         sb.addPermanentWidget(self.mode_label)
         if not runtime.formal():
             self.cb_printer.addItem("QR-368BT")
@@ -737,6 +736,7 @@ class MainWindow(QMainWindow):
         hb_lay.addLayout(hb_top)
         self.lbl_hb_sub = QLabel(VIRTUAL_PRINTER_NAME)
         self.lbl_hb_sub.setWordWrap(True)
+        self.lbl_hb_sub.setMinimumHeight(2 * self.lbl_hb_sub.fontMetrics().height())
         self.lbl_hb_sub.setStyleSheet("font-size: 10px; color: #C0D1E6; border: none;")
         hb_lay.addWidget(self.lbl_hb_sub)
         self.btn_upgrade = QPushButton("目录保护" if runtime.formal() else "备份与切换")
@@ -774,6 +774,10 @@ class MainWindow(QMainWindow):
         self.intake.changed.emit()
         self.setWindowTitle(f"{APP_DISPLAY_NAME}  |  {text}  |  {self.base_dir}")
         self.mode_label.setText(f"{APP_EDITION}   {text}")
+        color = "#16695C" if receiving else "#965013" if runtime.formal() else "#506486"
+        style = f"color:{color};font-weight:600"
+        if self.mode_label.styleSheet() != style:
+            self.mode_label.setStyleSheet(style)
         self.mode_label.setToolTip(str(self.base_dir))
         self.heartbeat_card.setAccessibleName("查看收单状态、目录和备份")
         self.heartbeat_card.setToolTip(self.ownership.detail + "\n" + str(self.base_dir))
@@ -1595,9 +1599,15 @@ class MainWindow(QMainWindow):
             self.sidebar.setFixedWidth(124 if self.width() < 840 else 143 if self.width() < 1050 else 166)
             self.sidebar_name.setText("顺单" if self.width() < 1050 else "顺单打印工作台")
             short = self.height() < 540
-            self.sidebar.layout().setContentsMargins(9,8 if short else 19,9,8 if short else 12)
-            self.sidebar.layout().setSpacing(2 if short else 5)
-            style = 'QPushButton[nav="true"] {padding:4px 6px}' if short else ''
+            tight = self.height() < 438
+            self.sidebar.layout().setContentsMargins(9, 4 if tight else 8 if short else 19,
+                                                     9, 4 if tight else 8 if short else 12)
+            self.sidebar.layout().setSpacing(1 if tight else 2 if short else 5)
+            margins = (6, 4, 6, 4) if tight else (9, 8, 8, 8)
+            self.heartbeat_card.layout().setContentsMargins(*margins)
+            style = 'QPushButton[nav="true"] {padding:4px 6px}' if short else ""
+            if tight:
+                style = 'QPushButton[nav="true"] {padding:1px 5px;font-size:13px}'
             if self.sidebar.styleSheet() != style:
                 self.sidebar.setStyleSheet(style)
         if hasattr(self,"side"):
@@ -1720,9 +1730,6 @@ class MainWindow(QMainWindow):
             return
         if self.gateway.install == _job_id and _job_id:
             self._on_async_printer_task_finished(_job_id, "install_virtual", (False, error_msg))
-            return
-        if self.gateway.request and self.gateway.request[0] == _job_id:
-            self.gateway.finished(_job_id, None)
             return
         if _job_id==getattr(self,"_detail_job",None):
             self._detail_job=""
@@ -1933,7 +1940,7 @@ class MainWindow(QMainWindow):
         if status.state == "listener_error":
             self.lbl_hb_dot.setStyleSheet("color: #FF9CA8; font-size: 10px; border: none;")
             retrying = self.gateway.retry_at is not None
-            self.lbl_hb_title.setText("TCP 端口监听异常" if self.gateway.enabled else "此窗口未启用收单")
+            self.lbl_hb_title.setText("监听异常" if self.gateway.enabled else "未启用收单")
             self.lbl_hb_sub.setText("等待传输完成后重连" if retrying and self._tcp_receiver.has_active_transfer
                                      else "正在自动重连" if retrying else f"{host}:{port} 未就绪")
             tray_txt = f"状态：{self.lbl_hb_sub.text()}"
@@ -1945,7 +1952,7 @@ class MainWindow(QMainWindow):
         elif status.state == "checking":
             self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
             self.lbl_hb_title.setText("正在验证收单")
-            self.lbl_hb_sub.setText(f"{host}:{port} 待确认")
+            self.lbl_hb_sub.setText("等待心跳和队列")
             tray_txt = "状态：正在验证本机接收和打印队列"
         elif not status.installed or status.state == "not_installed":
             self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
@@ -1954,20 +1961,20 @@ class MainWindow(QMainWindow):
             tray_txt = "状态：虚拟打印机未部署"
         elif status.state == "tcp_ready":
             self.lbl_hb_dot.setStyleSheet("color: #70DFBA; font-size: 10px; border: none;")
-            self.lbl_hb_title.setText("TCP 网关 · 收单中")
+            self.lbl_hb_title.setText("TCP 收单中")
             beat = self.gateway.heartbeat
             self.lbl_hb_sub.setText(f"{host}:{port}\n{beat}")
             tray_txt = f"状态：TCP {port} 收单中 · {beat} · 已收 {self._received_job_count} 批"
             self.page_settings.lbl_vp_detail.setText(f"{beat} · {status.detail}")
         elif status.state == "legacy_nul":
             self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
-            self.lbl_hb_title.setText("旧版 NUL · 建议升级")
+            self.lbl_hb_title.setText("旧版 NUL")
             self.lbl_hb_sub.setText(f"点击一键升级至 TCP {port}")
             tray_txt = f"状态：旧版 NUL 通道（建议一键升级至 TCP {host}:{port}）"
         else:
             self.lbl_hb_dot.setStyleSheet("color: #F4BB68; font-size: 10px; border: none;")
             self.lbl_hb_title.setText("网关配置待修复")
-            self.lbl_hb_sub.setText(status.detail)
+            self.lbl_hb_sub.setText("查看设备与设置")
             tray_txt = f"状态：{status.detail}"
 
         if self._tray_status_action is not None:
@@ -2001,9 +2008,7 @@ class MainWindow(QMainWindow):
     def _on_async_printer_task_finished(self, _job_id: str, action: str, result: Any) -> None:
         if self.gateway.closed:
             return
-        if action == "virtual_status":
-            self.gateway.finished(_job_id, result if isinstance(result, VirtualPrinterStatus) else None)
-        elif action == "list_printers" and isinstance(result, list):
+        if action == "list_printers" and isinstance(result, list):
             self._apply_printer_list(result)
         elif action == "install_virtual":
             if _job_id != self.gateway.install:
@@ -2128,7 +2133,7 @@ class MainWindow(QMainWindow):
             # Check again after waiting for a worker. A previous queue check
             # cannot authorize setup on a different or interrupted listener.
             current = self._resolve_virtual_status()
-            if self.gateway.closed or self._tcp_receiver.listen_generation != generation or (
+            if self.gateway.closed or not self.gateway.current or self._tcp_receiver.listen_generation != generation or (
                     not self._tcp_receiver.channel_verified or self._tcp_receiver.has_active_transfer):
                 return False, "接收状态变化，未请求授权。"
             if current.is_tcp_ready:

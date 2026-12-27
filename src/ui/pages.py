@@ -1522,8 +1522,8 @@ class SettingsPage(QWidget):
             "border-radius: 10px; padding: 2px 10px;"
         )
         vp_top.addWidget(lbl_vp_t)
-        vp_top.addStretch(1)
         vp_top.addWidget(self.lbl_vp_badge)
+        vp_top.addStretch(1)
         vp_lay.addLayout(vp_top)
 
         def _make_kv_key(text: str) -> QLabel:
@@ -1559,8 +1559,7 @@ class SettingsPage(QWidget):
         self.lbl_vp_spool = self.lbl_vp_channel
 
         lbl_protect = QLabel(
-            "正式模式只在本机收单，不自动出纸。新电脑请点安装或修复，"
-            "授权后选择「聚合单打印助手」发送面单。"
+            "只在本机收单，不自动出纸。部署后选择「聚合单打印助手」发送面单。"
         )
         lbl_protect.setWordWrap(True)
         lbl_protect.setStyleSheet(f"font-size: 12px; color: {COLORS['emerald']}; border: none; background: transparent;")

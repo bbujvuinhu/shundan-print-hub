@@ -196,7 +196,7 @@ class UpdateDialog(QDialog):
             self.adjustSize()
 
     def describe(self, release):
-        self.version.setText(f"当前  v{__version__}     最新  v{release.version}     {release.size/(1<<20):.1f} MiB")
+        self.version.setText(f"当前  v{__version__} 网关修订版     最新  v{release.version}     {release.size/(1<<20):.1f} MiB")
         self.notes.setPlainText(release.doc["notes"])
         self.notes.show()
         if updates.parts(release.version) == updates.parts(__version__):
