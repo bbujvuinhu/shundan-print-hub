@@ -12,7 +12,32 @@ from . import runtime
 from .mdparse import read_file_shared
 
 # 旧接收器生成的文件名。只回放本库收件箱，绝不扫描外部目录。
-NAME = re.compile(r"(?:tcp_|spl_)?\d{8}_\d{6}_\d{3,}\.(?:xps|oxps|raw|spl)", re.I)
+LEGACY = r"(?:tcp_|spl_)?(\d{8}_\d{6})_(\d{3,})"
+TICKET = r"(?:tcp|spl)_q([0-9]{20})_[0-9a-f]{32}"
+NAME = re.compile(rf"(?:{LEGACY}|{TICKET})\.(?:xps|oxps|raw|spl)", re.I)
+_ORDERED = re.compile(TICKET, re.I)
+
+
+def sequence(path):
+    """The sequence is authenticated with the original filename, including in transit."""
+    match = _ORDERED.fullmatch(path.stem)
+    return int(match[1]) if match else 0
+
+
+def _replay_key(event):
+    # 0.3.7 and older wrote no common clock-independent receipt number.
+    # Compare available time/ordinal across channels, never tracking numbers.
+    path = event.path
+    seq = sequence(path)
+    if seq:
+        return (1, seq, path.name)
+    match = NAME.fullmatch(path.name)
+    tail = match[2]
+    if path.name.lower().startswith("tcp_") and len(tail) > 6:
+        # Legacy encrypted TCP used six microsecond digits followed by a
+        # variable-length random integer. Do not interpret that as a counter.
+        return (0, match[1], int(tail[:6]), path.name)
+    return (0, match[1], int(tail), path.name)
 
 
 @dataclass(frozen=True)
@@ -31,18 +56,20 @@ def stamp(path):
     return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
 
 
-def replay(folder, desk):
+def replay(folder, desk, *, through=None):
     seen = desk.settings("arrival")
     pending = []
     for path in folder.iterdir():
         if NAME.fullmatch(path.name):
+            if through is not None and sequence(path) > through:
+                continue
             try:
                 path = runtime.local(path)
                 if seen.get(path.name, [])[:3] != stamp(path):
                     pending.append(Arrival(path, path.stem, "启动补收"))
             except OSError:
                 pending.append(Arrival(path, path.stem, "启动补收"))
-    return sorted(pending, key=lambda item: item.path.name)
+    return sorted(pending, key=_replay_key)
 
 
 def freeze(path, folder):

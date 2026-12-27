@@ -9,7 +9,7 @@ import re
 import sqlite3
 from . import vault
 
-from . import runtime, shipped
+from . import runtime, shipped, quantities
 from .dispatch import ShippingDesk, order_key, positive
 from .history_db import HistoryDB
 
@@ -39,6 +39,7 @@ class Snapshot:
     goods: tuple
     sent: tuple
     warnings: int
+    sent_amounts: tuple = ()
 
     @property
     def scope(self):
@@ -59,12 +60,16 @@ class Snapshot:
                 f"待核 {self.review} 组（仅面单 {self.labels} 包）")
 
     @property
+    def shipped_quantity(self):
+        return quantities.text(dict(self.sent_amounts), f"{self.sent[2]} 件" if self.sent[2] else "待核")
+
+    @property
     def shipping(self):
-        o, p, u = self.sent
+        o, p, _ = self.sent
         if self.warnings and not p:
             return "登记依据不全，无法核实已发量"
         return ("仅能核实部分，" if self.warnings else "") + (
-            f"已发登记 {o} 单 / {p} 包 / {u} 件" if p else "当日无生效已发登记")
+            f"已发登记 {quantities.order_count(o)} / {p} 包 / {self.shipped_quantity}" if p else "当日无生效已发登记")
 
     @property
     def advice(self):
@@ -191,7 +196,8 @@ def _aggregate(con, day, at, demo, check):
                     sum(map(len,counts.values())), sum(packages.values()), sum(pieces.values()),
                     len(split), merges, labels, unknown, shops, issues, prep,
                     (len({(r.platform,r.shop,r.order) for r in sent if r.order}), len({r.parcel for r in sent}),
-                     sum(r.units for r in sent)), len(warnings))
+                     sum(r.units for r in sent)), len(warnings),
+                    tuple(quantities.totals((r.unit,r.units) for r in sent).items()))
 
 
 def read(path: Path, day, now, demo, check, progress):

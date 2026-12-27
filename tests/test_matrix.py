@@ -423,7 +423,8 @@ def test_evidence(desk,kind,case):
         if case=="ok":assert d.changed and d.cloud_token
         else:assert not d.changed
     elif kind=="unknown":
-        assert len(s.calls)==2 and d.changed and not f.w.records[0].items[0].quantity
+        assert [x["url"] for x in s.calls]==["/chat/completions"]
+        assert d.changed and d.cloud_token and not f.w.records[0].items[0].quantity
     else:assert not s.calls and not d.changed
     if hasattr(d,"attempts"):
         assert d.attempts==len(s.calls)

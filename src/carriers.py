@@ -205,13 +205,16 @@ GENERIC_TRACKING_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b\d{12,18}\b"),
 )
 
+_DETACHED_PREFIX = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{1,5})\s+(\d{10,22})(?![A-Za-z0-9_/-])")
 _PRIVACY_PHONE_CLEAN_RE = re.compile(r"\d{11}\s*转\s*\d{3,6}")
 _PRINT_TIME_CLEAN_RE = re.compile(r"\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+\d{1,2}:\d{2}:\d{2}")
 # 电商订单号/交易号防误撞屏蔽：紧邻订单标签的数字/编码串绝不作为运单号候选
 _ORDER_ID_MASK_RE = re.compile(
     r"(?:订单编号|订单号|交易单号|交易号|子订单号?|外部单号|平台单号|网店单号|原始单号|电商单号|商户单号|关联单号|"
+    r"(?:商品|订单|货品|店铺|库存)\s*(?:ID|编号)|交易流水号|取件码|退货码|验证码|"
+    r"商品(?:编码|条码|编号|货号)|货品编码|商家编码|商品码|货号|批次号|货品编号|(?<![a-zA-Z])SKU(?:编码|编号|号|码)?|"
     r"\bOrder\s*(?:No\.?|ID|Num(?:ber)?|#)?|\bTrade\s*(?:No\.?|ID)?|\bSubOrder\s*(?:No\.?|ID)?|\bTID)"
-    r"\s*[:：=#]?\s*[A-Za-z0-9\-_]{6,32}",
+    r"\s*[:：=#]?\s*([A-Za-z0-9\-_]{6,32})(?![A-Za-z0-9\-_])",
     re.IGNORECASE,
 )
 _URL_LIKE_RE = re.compile(r"(?:https?://|www\.|://|\.(?:com|cn|net|org|io)/)", re.IGNORECASE)
@@ -234,6 +237,11 @@ _NON_TRACKING_PREFIXES = (
     "TEL",
     "FAX",
 )
+
+
+def non_shipment_ids(line: str) -> set[str]:
+    """Keep the same field boundaries when checking bars and reading the text."""
+    return {match[1].upper() for match in _ORDER_ID_MASK_RE.finditer(line)}
 
 
 def is_valid_tracking_no(
@@ -306,7 +314,11 @@ def select_best_tracking_from_barcodes(
 
     for cand in valid_candidates:
         rule, tn, carrier = identify_carrier_and_tracking(cand, rules=active_rules)
-        if not tn or not is_valid_tracking_no(tn, rules=active_rules):
+        if tn.upper() != cand.upper():
+            # The text recognizer is allowed to match a substring. A complete
+            # symbol (including a long zero-prefixed number) must stay intact.
+            if best_generic is None:
+                best_generic = (None, cand.upper(), "待确认")
             continue
         if rule is not None:
             is_strong = rule.strong_tracking_prefix or any(
@@ -407,6 +419,10 @@ def identify_carrier_and_tracking(
     sanitized = _PRIVACY_PHONE_CLEAN_RE.sub(" ", full_text)
     sanitized = _PRINT_TIME_CLEAN_RE.sub(" ", sanitized)
     sanitized = _ORDER_ID_MASK_RE.sub(" ", sanitized)
+    # A detached courier prefix must not turn the remainder into a different
+    # numeric shipment. Only a complete independent symbol can confirm it.
+    sanitized = _DETACHED_PREFIX.sub(
+        lambda m: " " if is_valid_tracking_no(m[1]+m[2], rules=active_rules) else m[0], sanitized)
     text_lower = full_text.lower()
 
     # 1. 强前缀匹配

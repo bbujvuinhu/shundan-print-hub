@@ -55,6 +55,8 @@ def remember(c, before, after, revision, previous=None):
 
 
 def forget(c, pid):
+    from . import xps_profile
+    xps_profile.forget(c, pid)
     c.execute("DELETE FROM read_preference WHERE k GLOB ? AND substr(k,?)=?", (PREFIX+"*",PID_START,pid))
 
 

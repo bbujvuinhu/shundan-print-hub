@@ -130,9 +130,25 @@ class Launch18 {
                 }
             }
         }
-        Verify(stage);
-        Directory.Move(stage,target);
-        return target;
+        // A transient sharing violation during the final rename can follow
+        // a scan of recently written files. Keep the verification and
+        // no-overwrite guarantees on every attempt.
+        for(int attempt=0;;attempt++) {
+            if(attempt!=0) {
+                Safe(baseDir);
+                Thread.Sleep(120*attempt);
+            }
+            Verify(stage);
+            try {
+                Directory.Move(stage,target);
+                return target;
+            } catch(Exception e) {
+                int code=e.HResult & 0xffff;
+                if(attempt>=2 || !(e is IOException || e is UnauthorizedAccessException)
+                        || (code!=5 && code!=32 && code!=33)
+                        || Directory.Exists(target) || File.Exists(target)) throw;
+            }
+        }
     }
 
     [STAThread] static int Main() {

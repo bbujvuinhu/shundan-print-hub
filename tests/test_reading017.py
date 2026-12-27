@@ -265,6 +265,7 @@ class Wire(LocalOnly):
         import base64
         png=base64.b64decode(body["messages"][1]["content"][1]["image_url"]["url"].split(",")[1])
         self.calls.append(("/flash",png))
+        if self.revoke:self.revoke()
         result=reply_flash()
         if self.wrong:
             result["choices"][0]["message"]["content"]=json.dumps(dict(line=LINE,name="毛巾",spec="蓝色",qty=9))
@@ -296,18 +297,18 @@ def test_wire(tmp_path):
     assert not reading_cloud.corroborate(page,api,token,stop,current=lambda:False)[0]
     assert not wire.calls
     item,method,coords=reading_cloud.corroborate(page,api,token,stop)
-    assert item.name=="毛巾" and item.quantity is None and "999" in coords
-    assert [call for call,_ in wire.calls]==["/ocr","/flash"]
+    assert item.name=="毛巾" and item.quantity is None and not coords and method=="Flash"
+    assert [call for call,_ in wire.calls]==["/flash"]
     assert all(png==page.crop for k,png in wire.calls)
     reading_cloud.corroborate(page,api,token,stop)
-    assert len(wire.calls)==2
-    assert api.meter.status()[1]==[("flash","done",1,1564),("ocr","done",1,1500)]
+    assert len(wire.calls)==1 and api.activity()==(1,1)
+    assert api.meter.status()[1]==[("flash","done",1,1564)]
     assert wire.credential.encode() not in api.meter.path.read_bytes()
-    log("wire",dict(urls=[OCR_URL,CHAT_URL],calls=2,token_peak_rate=[2,8],microyuan=api.meter.status()[1],
+    log("wire",dict(urls=[CHAT_URL],calls=1,token_peak_rate=[2,8],microyuan=api.meter.status()[1],
          coordinates=coords,missing_qty_written=False,real_network=False,repeat_calls=0,retries=0))
     reading_cloud.authorize(api,False)
     assert not reading_cloud.corroborate(page,api,token,stop)[0]
-    assert len(wire.calls)==2
+    assert len(wire.calls)==1
 
 
 @pytest.mark.parametrize("case",["revoke","lie","budget","cancel","unsafe","low","clear"])
@@ -331,7 +332,7 @@ def test_gate(tmp_path,case):
     else:
         item,_,_=reading_cloud.corroborate(page,api,token,stop)
         assert bool(item)==(case=="low")
-    assert len(wire.calls)=={"revoke":1,"lie":2,"budget":1,"low":1}.get(case,0)
+    assert len(wire.calls)=={"revoke":1,"lie":1,"budget":0,"low":1}.get(case,0)
 
 
 def test_bad_pages():

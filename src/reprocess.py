@@ -15,9 +15,11 @@ from contextlib import nullcontext
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+import re
 from typing import Any, Mapping, Sequence
 
 from .carriers import CarrierRule, is_valid_tracking_no
+from .product_evidence import REPROCESS_CONFLICT, same_goods, sku_consistent, other_owner
 from .history_db import DOCUMENT_TRACKING_CONFLICT, HistoryDB, check_record_duplicate_detail
 from .image_xps import enrich_xps_page_with_roi_ocr, fallback_parse_image_xps_page
 from .mdparse import (
@@ -322,11 +324,53 @@ def reprocess_page(
     if keep_goods or (record.items and not fresh.items):
         for key in ("items", "product_info", "sku", "order_remark", "product_source", "product_issue"):
             setattr(fresh, key, getattr(record, key))
-    elif record.items and fresh.items and record.items != fresh.items:
-        # 新结果可以补入新的行，但必须完整保留已有行、重复次数及其顺序。
-        if fresh.items[:len(record.items)] != record.items:
+    elif record.items and fresh.items:
+        same = (same_goods(record.items, fresh.items)
+                and sku_consistent(record.sku,record.items) and sku_consistent(fresh.sku,fresh.items))
+        # A deferred import can append the pending image rows to its exact
+        # text prefix. Never infer a partial import from the prefix alone.
+        more = (len(fresh.items)>len(record.items) and not fresh.product_issue
+                and sku_consistent(record.sku,record.items) and sku_consistent(fresh.sku,fresh.items))
+        append = (more and record.items==fresh.items[:len(record.items)]
+                  and (record.product_issue=="待补识别" or
+                       (not record.product_issue and record.product_source=="面单文字"
+                        and fresh.product_source=="文字与局部识别")))
+        if (more and not append and enable_ocr and src_fmt=="XPS" and len(orig_file_sha)==64
+                and record.product_source=="局部识别" and fresh.product_source in ("局部识别","局部与整页识别")
+                and record.tracking_no and record.tracking_no==fresh.tracking_no
+                and not fresh.needs_review and not record.detail.get("pages") and record.detail.get("role")!="sheet"
+                and not other_owner(record,existing_records)):
+            from .page_evidence import inspect
+            from .reader import protected, restored_rows
+            if not protected(record,recheck=True):
+                try:
+                    restored=restored_rows(record,inspect(record),fresh.items)
+                except (OSError,RuntimeError,ValueError):
+                    restored=[]
+                if restored:
+                    fresh.items=restored
+                    fresh.product_info="、".join(i.text for i in restored)
+                    fresh.sku=",".join(dict.fromkeys(i.sku for i in restored))
+                    fresh.product_source="原件重核 · 本机整页补行"
+                    append=True
+        if not append:
             fresh.items, fresh.product_info, fresh.sku = record.items, record.product_info, record.sku
-            fresh.product_issue = "新识别商品与原值冲突，已保留原值"
+            fresh.product_source = record.product_source
+            if not same:
+                fresh.product_issue = (record.product_issue if record.goods_reason=="关联冲突"
+                                       else REPROCESS_CONFLICT)
+            elif record.goods_reason=="关联冲突":
+                fresh.product_issue = record.product_issue
+            elif record.product_issue==REPROCESS_CONFLICT:
+                if (not fresh.product_issue and record.tracking_no and fresh.tracking_no==record.tracking_no
+                        and not record.needs_review and not record.is_duplicate and not record.is_multi_piece
+                        and not getattr(record,"_dispatch_issue","") and not record.last_attempt_id
+                        and not record.last_batch_id and not record.detail.get("pages")
+                        and not other_owner(record,existing_records) and len(orig_file_sha)==64
+                        and all(i.name and type(i.quantity) is int and i.quantity>0 for i in record.items)):
+                    fresh.product_source = "原件重核 · 商品一致"
+                else:
+                    fresh.product_issue = record.product_issue
     record.product_issue = fresh.product_issue
     record.product_source = fresh.product_source
     record.carrier = fresh.carrier
@@ -392,6 +436,56 @@ def reprocess_page(
     return target
 
 
+def _manual_products(record, text, require_quantity):
+    """Validate every edited row before applying any of the dialog's fields."""
+    from .label_rows import _SUMMARY, ambiguous, join_fields, summary_issue
+    from .mdparse import _ITEM_UNITS
+
+    rows = []
+    for n, line in enumerate(text.splitlines(), 1):
+        for part in re.split("[;；]", line):
+            if not part.strip():
+                continue
+            joined = join_fields([rows[-1][1], part] if rows else [part])
+            if rows and len(joined) == 1:
+                rows[-1] = (rows[-1][0], joined[0])
+            else:
+                rows.append((n, joined[-1]))
+    if not rows:
+        raise ValueError("商品明细第 1 行没有商品。若要留空，请清空整个商品框。")
+
+    # The legacy service also accepts a list of names without quantities on a
+    # blank record. The edit dialog always requires complete merchandise rows.
+    names_only = (not require_quantity and not record.items
+                  and all(re.fullmatch("[一-龥]{2,36}", s) for _, s in rows))
+    count = re.compile(rf"(?:(?:数量|件数|qty)\s*[:：]?|[×x*]|[\s,，/])\s*[1-9]\d{{0,3}}\s*(?:{_ITEM_UNITS})?$"
+                       rf"|[【\[]\s*[1-9]\d{{0,3}}\s*(?:{_ITEM_UNITS})\s*[】\]]$", re.I)
+    items = []
+    for pos, (n, line) in enumerate(rows):
+        compact = "".join(line.split())
+        if re.search(r"合计|总计|共计|小计|^共[:：]?\d", compact):
+            if (not items or pos != len(rows)-1 or re.search(r"\d\s+\d", line)
+                    or not _SUMMARY.fullmatch(compact) or summary_issue([line], items)):
+                raise ValueError(f"商品明细第 {n} 行合计有误。请核对每款数量和单位，或删掉合计后再保存。")
+            break
+        parsed, remark = parse_product_items([line], tracking_no=record.tracking_no,
+                                             three_seg_code=record.three_seg_code)
+        item = parsed[0] if len(parsed) == 1 and not remark else None
+        specs = re.findall(r"(规格|颜色分类|颜色|尺码|型号|款式)\s*[:：]", line)
+        if (not item or not re.search("[一-龥a-zA-Z]", item.name)
+                or re.search(rf"[:：?？\ufffd×*]|数量|件数|\d\s*(?:{_ITEM_UNITS})", item.name + " " + item.specification)
+                or re.search(r"(?:SKU|货号|商家编码|款号|编码)\s*[:：#]", line, re.I) and not item.sku
+                or specs and (not item.specification or len(specs) != len(set(specs)))
+                or not names_only and (not count.search(line) or type(item.quantity) is not int
+                                       or not 1 <= item.quantity <= 9999)):
+            raise ValueError(f"商品明细第 {n} 行未读全。请每款一行，写明品名、数量和单位，备注请另填。")
+        items.append(item)
+    if ambiguous(items, []):
+        n = next(rows[i-1][0] for i in range(2, len(items)+1) if ambiguous(items[:i], []))
+        raise ValueError(f"商品明细第 {n} 行重复或货号冲突。请核对货号和规格，同款同规格只填一行。")
+    return items
+
+
 def apply_manual_override(
     record: WaybillRecord,
     overrides: Mapping[str, Any],
@@ -399,6 +493,7 @@ def apply_manual_override(
     *,
     existing_records: Sequence[WaybillRecord] = (),
     preserve_selection: bool = False,
+    require_quantity: bool = False,
 ) -> WaybillRecord:
     """人工核正单页字段并写回 SQLite 持久化，即时重算重复校验与待核状态。
 
@@ -465,38 +560,28 @@ def apply_manual_override(
             summary = "; ".join(it.text or it.name for it in norm_items if (it.text or it.name))
             record.product_info = summary
             persisted_ov["product_info"] = summary
-        if "sku" not in overrides:
-            skus = list(dict.fromkeys(it.sku for it in norm_items if it.sku))
-            if skus:
-                record.sku = ",".join(skus)
-                persisted_ov["sku"] = record.sku
 
     if "product_info" in overrides:
-        val = str(overrides["product_info"] or "").strip()
+        raw = str(overrides["product_info"] or "")
+        if record.quantity_issue:
+            from .quantity_audit import check_product_text
+            check_product_text(raw)
+        val = raw.strip()
         record.product_info = val
         persisted_ov["product_info"] = val
         if "items" not in overrides:
-            if val:
-                parsed_items, parsed_rem = parse_product_items(
-                    val.replace("\n", "；"),
-                    tracking_no=record.tracking_no,
-                    three_seg_code=record.three_seg_code,
-                )
-                record.items = parsed_items
-                persisted_ov["items"] = [it.to_dict() for it in parsed_items]
-                if parsed_rem and "order_remark" not in overrides and not record.order_remark:
-                    record.order_remark = parsed_rem
-                    persisted_ov["order_remark"] = parsed_rem
-            else:
-                record.items = []
-                persisted_ov["items"] = []
+            record.items = _manual_products(record, raw, require_quantity) if raw else []
+            persisted_ov["items"] = [it.to_dict() for it in record.items]
 
     if "product_info" in overrides or "items" in overrides:
+        record.quantity_issue = ""
         record.product_source = "人工核正"
         record.product_issue = "" if record.items else "人工留空"
-        if not record.items and "sku" not in overrides:
-            record.sku = ""
-            persisted_ov["sku"] = ""
+        if "sku" not in overrides:
+            # The dialog sends product_info, while the table editor sends items.
+            # Both replace the full list, including clearing any previous SKU.
+            record.sku = ",".join(dict.fromkeys(it.sku for it in record.items if it.sku))
+            persisted_ov["sku"] = record.sku
     record.manual_verified = True
     persisted_ov["manual_verified"] = True
 
@@ -538,6 +623,9 @@ def apply_manual_override(
                             or not existing_row or current["field_version"] != existing_row["field_version"]):
                 raise ValueError("该页已归档或正在处理")
             _persist_page_preserving_order(record, history_db, manual_overrides=merged_ov)
+            if "items" in persisted_ov:
+                from .quantity_audit import confirmed
+                confirmed(con, pid)
 
     vars(target).update(vars(record))
     return target

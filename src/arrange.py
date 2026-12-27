@@ -6,7 +6,7 @@ from io import StringIO, BytesIO
 from pathlib import Path
 import re
 
-from . import ai_sort, book, runtime
+from . import ai_sort, book, runtime, quantities
 from .dispatch import digest, dump, natural
 
 
@@ -289,18 +289,23 @@ def question(text,db,rows,op=""):
         day=(date.today()-timedelta(days=int("昨天" in text))).isoformat()
         lines=book.select(book.snapshot(db),day,day,"sent" if sent else "at")
         valid=[r for r in lines if r["state"]==("已发" if sent else "待发")]
+        amounts=book.amounts(valid)
+        known="已知 "+quantities.text(amounts) if amounts else "数量待核" if valid else "暂无明细"
         summary=("本机发货簿 "+day+(" 已发" if sent else " 首打待发")+
-                 f" {len(valid)} 包，已知 {sum(r['qty'] for r in valid)} 件，{sum(not r['qty'] for r in valid)} 包缺件数")
+                 f" {len(valid)} 包，{known}，{sum(not r['qty'] for r in valid)} 包缺数量")
         if not top:
             return summary+"。"+"、".join(r["tracking"] or "无号" for r in valid[:8])+(" 等，详见发货簿" if len(valid)>8 else "")
-        items=[(g["name"],g["qty"]) for r in valid for g in r["goods"]]
+        items=[(g["name"],g["qty"],g.get("unit")) for r in valid for g in r["goods"]]
     elif top:
         summary=f"范围内 {len(rows)} 张待打"
-        items=[(i.name,i.quantity) for r in rows for i in r.items]
+        items=[(i.name,i.quantity,i.unit) for r in rows for i in r.items]
     else:return ""
-    counts=Counter()
-    for name,n in items:
-        if name and n:counts[name]+=n
+    counts={}
+    for name,n,unit in items:
+        if name and n:counts.setdefault(unit or "件",Counter())[name]+=n
     if not counts:return summary+"，缺少可统计的商品"
-    peak=max(counts.values())
-    return summary+"，件数最多的是"+"、".join(k for k,v in counts.items() if v==peak)+f"，各 {peak} 件。"
+    leaders=[]
+    for unit,group in counts.items():
+        peak=max(group.values())
+        leaders.append("、".join(k for k,v in group.items() if v==peak)+f"，各 {peak} {unit}")
+    return summary+"。按品名分单位统计，数量最多的是"+"。".join(leaders)+"。"

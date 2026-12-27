@@ -188,6 +188,12 @@ def project_safe_record(record: WaybillRecord, *, reveal_pii: bool = False) -> d
             d["text"] = redact_free_text(d["text"])
             items_val.append(d)
 
+    if record.quantity_issue:
+        # Keep the literal rows on the record for explicit whole-sheet repair.
+        # Neither a custom spreadsheet nor an unmasked one may count them.
+        items_val=[]
+        product_info_val=record.quantity_issue
+
     return {
         "page_id": pid,
         "seq": int(record.seq or 0),

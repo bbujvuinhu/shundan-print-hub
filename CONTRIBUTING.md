@@ -2,33 +2,52 @@
 
 ## 1. 准备开发环境
 
-使用 Windows x64、Python 3.11 x64 和 PowerShell。在独立副本的仓库根目录运行下面的命令。本地测试不需要云端密钥。不要在正式收单库中做开发测试。
+使用 Windows x64、Python 3.14 x64 和 PowerShell。3.14 仅用于解包 zstd，主程序和 OCR 固定为独立的 CPython 3.11.18 环境。在独立副本的仓库根目录运行下面的命令。本地测试不需要云端密钥。不要在正式收单库中做开发测试。
 
 ```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\build_ocr_pack.ps1 -Python .\.venv\Scripts\python.exe
+$env:TEMP = $env:TMP = (New-Item -ItemType Directory -Force .\tmp).FullName
+py -3.14 -IB packaging\bootstrap_runtime.py .venv --cache ..\runtime-cache
+if ($LASTEXITCODE -ne 0) { throw "运行时准备失败" }
+.\build_ocr_pack.ps1 -Python .\.venv\main\Scripts\python.exe
 ```
 
-准备脚本从本仓库 v0.1 Release 读取指定的 OCR 组件，核对大小和 SHA-256，再为当前版本准备 `ocr_pack`。已有原始压缩包时可以传 `-OcrArchive` 及本地路径。目录已存在时请沿用或另建干净副本。
+引导脚本核对发行包 SHA-256，按 `requirements.txt` 和 `packaging/ocr.lock` 下载并安装锁定的 Windows wheels。已有完整缓存时加 `--offline` 在新目录重建。请使用空目录，避免旧 SQLCipher 包与新包写入同一模块路径。
+
+两个构建入口默认使用主环境旁的 `ocr/Scripts/python.exe` 从源码冻结 CPU 工作进程，另设位置可用 `SHUNDAN_OCR_PYTHON`。仅有完全匹配 `packaging/prepare_ocr.py` 中大小及摘要的本地预构建件时才传 `-OcrArchive`。旧版 OCR 压缩包不再适用。打包会核查两个目录中的原生文件和字体限制钩子。
 
 ## 2. 运行测试和构建
 
-v0.3.7 还需要一份轻量检测模型，可从校验过的 v0.3.7 完整版解包目录 `ocr_pack` 读取，或使用 `rapidocr-onnxruntime 1.2.9` 发行包内的 `ch_PP-OCRv3_det_infer.onnx`。只提取模型数据。大小为 2,432,880 字节，SHA-256 为 `3439588c030faea393a54515f51e983d8e155b19a2e8aba7891934c1cf0de526`。构建脚本会校验这两个值。先将模型文件放进上一步准备的 `ocr_pack`。下面的命令同时指定构建使用的模型，模型和运行时均不提交。
+构建主程序还需要经核验的 Qt6Gui.dll。直接使用本版程序无需另装。正式包使用 Qt 6.12.1 源码和官方 CVE-2026-124650 补丁重编图形库，见 [组件说明](THIRD_PARTY.md)。主环境仍按锁文件安装未改动的 PySide6。打包时先核对 PySide6 发行包中的原始文件，再只换新生成目录中的这一份，封包前重新核对。
+
+- 可从已验证的本版展开目录中取 `_internal/PySide6/Qt6Gui.dll`，设环境变量 `SHUNDAN_QT_GUI` 指向该文件，也可直接运行 `packaging/build.py` 并传 `--qt-gui`。只读使用。正式构建要求 SHA-256 为 `89bc0c52f9f37313cd86ea2c30caa4f11e0117f238af3c94ba5e4ff0f008fca3`。
+- 自行构建时使用 [Qt 源码](https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz) 和 [官方补丁](https://download.qt.io/official_releases/qt/6.12/CVE-2026-124650-qtbase-6.12.diff)。两者 SHA-256 分别为 `cd837bb9fd631e20439a04eaa0c2f252f19ad92fdf5adf10229d0fbc2fab2d53` 和 `812f1e21def071abf5289fb6a117c055bafcbece00c1b7a16426d5a32cae1e40`。把补丁放在源码目录的上一级，在源码根目录用 `git apply --include="src/gui/*" ../CVE-2026-124650-qtbase-6.12.diff` 应用补丁。编译器用 MSVC 2022 x64、工具集 14.44、Windows SDK 10.0.26100、CMake 3.31.6 和 Ninja 1.12.1。使用 Vulkan-Headers v1.2.203 的 include 目录，运行下列命令。
+- 编译环境和时间可能改变 DLL 字节。自行重建时先核对来源、导出、依赖、字体和预览，再用独立版本标识和新摘要更新 `packaging/runtime_check.py` 的主程序清单。不要修改 Python 环境中的发行件。
+
+在 x64 Native Tools 命令行，令 QT_SRC 为解开的源码、VK_HEADERS 为头文件所在的 include 目录，另选空目录构建。
+
+```cmd
+cmake -S "%QT_SRC%" -B gui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DBUILD_SHARED_LIBS=ON -DQT_BUILD_TESTS=OFF -DQT_BUILD_EXAMPLES=OFF -DQT_BUILD_BENCHMARKS=OFF -DQT_BUILD_TOOLS_BY_DEFAULT=OFF -DINPUT_freetype=qt -DINPUT_harfbuzz=qt -DINPUT_opengl=dynamic -DVulkan_INCLUDE_DIR="%VK_HEADERS%" -DFEATURE_vulkan=ON -DINPUT_zlib=qt -DINPUT_libjpeg=qt -DINPUT_libpng=qt -DINPUT_pcre=qt -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON -DFETCHCONTENT_FULLY_DISCONNECTED=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+cmake --build gui --target Gui --parallel 3
+```
+
+还需要一份轻量检测模型，可从校验过的 v0.3.7 完整版解包目录 `ocr_pack` 读取，或使用 `rapidocr-onnxruntime 1.2.9` 发行包内的 `ch_PP-OCRv3_det_infer.onnx`。只提取模型数据。大小为 2,432,880 字节，SHA-256 为 `3439588c030faea393a54515f51e983d8e155b19a2e8aba7891934c1cf0de526`。构建脚本会校验这两个值。先将模型文件放进上一步准备的 `ocr_pack`。下面的命令同时指定构建使用的模型，模型和运行时均不提交。
 
 ```powershell
 $env:SHUNDAN_OFFLINE_DETECTOR = (Resolve-Path -LiteralPath '.\ocr_pack\ch_PP-OCRv3_det_infer.onnx').Path
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $env:SHUNDAN_OFFLINE_DETECTOR).Hash -ne '3439588c030faea393a54515f51e983d8e155b19a2e8aba7891934c1cf0de526') { throw "轻量模型校验失败" }
-.\.venv\Scripts\python.exe -B tests\run_offline.py
-.\build_exe.ps1 -Python .\.venv\Scripts\python.exe
+.\.venv\main\Scripts\python.exe -B -X utf8 packaging\check_components.py .\ocr_pack
+.\.venv\main\Scripts\python.exe -B tests\run_offline.py
+.\build_exe.ps1 -Python .\.venv\main\Scripts\python.exe
 ```
+
+加密兼容回归使用 `.\.venv\main\Scripts\python.exe -IB packaging\check_upgrade.py <旧版EXE> <旧版wheel>`。只接受原版 v0.3.7 x64 和 [sqlcipher3-wheels 0.5.7](https://pypi.org/project/sqlcipher3-wheels/0.5.7/#files) 的 cp311-win_amd64 轮子，校验两件及内含扩展后，在临时目录创建合成库。无需安装旧包或访问用户库。
 
 测试按模块启动独立进程，使用临时数据和 Qt 离屏界面。网关测试只使用本机动态端口，设备与云端请求在测试中截获。`main.py` 是正式入口，不要把它作为隔离测试命令。
 
 只复核工作台勾选、发货簿、合单、三行读取、加密误导入防护和 GitHub 更新时，可以在上述环境中运行下面的命令。测试会生成合成 XPS、一次性测试签名和模拟 HTTP 响应，不连接发布服务。
 
 ```powershell
-.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_daily037.py tests/test_book036.py tests/test_paired_pages.py tests/test_public_updates.py
+.\.venv\main\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_daily037.py tests/test_book036.py tests/test_paired_pages.py tests/test_public_updates.py
 ```
 
 完整回归中的 `test_live_restart` 需要两个独立进程。默认未指定重开目录时会跳过该用例。需要复测时，在仓库同级的 `qa` 目录下使用新的临时目录，两个进程共用该目录。请在隔离副本执行。
@@ -39,7 +58,7 @@ New-Item -ItemType Directory -Force -Path $qa | Out-Null
 $env:TEST_REOPEN = Join-Path $qa ("live-reopen-" + [guid]::NewGuid().ToString("N"))
 try {
     foreach ($pass in 1, 2) {
-        .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_matrix.py::test_live_restart
+        .\.venv\main\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_matrix.py::test_live_restart
         if ($LASTEXITCODE -ne 0) { throw "重开测试失败" }
     }
 } finally {

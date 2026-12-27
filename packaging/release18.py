@@ -12,10 +12,14 @@ import runpy
 
 import pefile
 
+from runtime_check import check_dist
+
 out = Path(sys.argv[1]).resolve()
 app = out / "顺单打印工作台"
 internal = app / "_internal"
 ocr = app / "ocr_pack"
+check_dist(app, "main")
+check_dist(Path(sys.argv[2]), "ocr")
 shutil.copytree(Path(sys.argv[2]), ocr)
 # Same pinned detector as the old optional download. Ship only model data.
 name = "ch_PP-OCRv3_det_infer.onnx"
@@ -34,7 +38,9 @@ for name in ("Apache-2.0.txt", "GPL-3.0-only.txt", "LGPL-3.0-only.txt", "RapidOC
 runpy.run_path("packaging/public_files.py")["check_dist"](app)
 shutil.copy2("THIRD_PARTY.md", notices)
 shutil.copy2(Path(sys.base_prefix, "LICENSE.txt"), notices / "Python.txt")
-for package in ("pillow", "openpyxl", "et-xmlfile", "zxing-cpp", "sqlcipher3-wheels", "pycryptodomex", "pyinstaller"):
+for name in ("LICENSE-python-xml.txt", "LICENSE-expat.txt"):
+    shutil.copy2(Path(sys.base_prefix, name), notices / name)
+for package in ("pillow", "openpyxl", "et-xmlfile", "zxing-cpp", "sqlcipher3", "pycryptodomex", "pyinstaller"):
     dist = importlib.metadata.distribution(package)
     for item in dist.files:
         if item.name.lower().startswith(("license", "licence", "copying", "thirdparty")):

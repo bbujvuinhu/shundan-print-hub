@@ -84,6 +84,22 @@ def test_mixed_direct_copies_reversal_reopen(desk):
     old=deepcopy(p.rows)
     click(p.excel)
     assert w.book.rows==old
+    report=load_workbook(p.last_export,read_only=True)
+    try:
+        assert list(report["汇总"].values)[1][1:]==(2,0,2,1,1,1,1)
+    finally:
+        report.close()
+    p.axis.setCurrentIndex(1)
+    click(p.quick[0])
+    click(p.excel)
+    report=load_workbook(p.last_export,read_only=True)
+    try:
+        assert report["汇总"]["B1"].value=="其中已打印包"
+        assert list(report["汇总"].values)[1][1:]==(2,0,2,1,1,1,1)
+    finally:
+        report.close()
+    p.axis.setCurrentIndex(0)
+    click(p.quick[3])
     click(p.all)
     click(p.reverse)
     assert p.totals["sent"]==0
@@ -154,6 +170,11 @@ def test_locked_legacy_and_partial(desk):
     put(db,11,[[row(qty=2)],[row(qty=3),row("02","手套",qty=1)]],[("已发",at),("补打",at),("已发",at)])
     choice=book.select(book.snapshot(db),at[:10],at[:10],"sent")
     assert len(choice)==2 and book.counts(choice)["units"]==6 and all(r["carrier"]=="圆通" for r in choice)
+    from src import book_local
+    assert all(not book_local.registered_entry(r) and not book_local.eligible(r) for r in choice)
+    with pytest.raises(ValueError):
+        book_local.correct(db,choice[0],"",0,("茶杯","白","5","0001","件"),registered=True)
+    assert book.counts(book.snapshot(db))["units"]==6
     assert book.mark(desk.shipping,choice[:1],True)==0
     assert book.mark(desk.shipping,choice,True)==2
     assert not book.select(book.snapshot(db),axis="sent")

@@ -74,7 +74,7 @@ def review(db,records,printer,cfg):
                 if p.conflict:
                     raise ValueError("同号归属冲突，核对原批或先移除复收页")
                 if runtime.formal():
-                    print_plan.approve("queue",(p,),[r],printer,cfg,authorized=True)
+                    print_plan.check_queue_page(p, r, printer, cfg)
                 elif not p.line:
                     raise ValueError("不在当前队列")
                 pages[r.page_id]=p
@@ -143,6 +143,28 @@ class Direct(QObject):
         return (w.shipping.print_order(picked),hidden,
                 printer,deepcopy(w._get_current_print_settings(printer)))
 
+    def unavailable(self):
+        reserved = {}
+        with self.db.batch_transaction(read_only=True) as con:
+            for r in self.rows:
+                if not r.is_printable:
+                    reserved[r.page_id] = "缺少原件或页载荷"
+                elif r.batch_state in ("submitting", "unknown") or print_plan.unresolved_page(con, r.page_id):
+                    reserved[r.page_id] = "提交中或回执未明"
+        return reserved
+
+    def exclusions(self, issues):
+        return [dict(pid=r.page_id, reason=issues[r.page_id], seq=0, shop="", wave="",
+                     page=r.page_index, tail=r.tracking_no[-4:])
+                for r in self.rows if r.page_id in issues]
+
+    def isolate_numbers(self, pages):
+        """The default queue will not ask a user to choose between two shipment IDs."""
+        from ..models import NUMBER_CONFLICT
+        return {r.page_id: "同页异号已隔离" for r in self.rows
+                if r.page_id in pages and pages[r.page_id].check_number
+                and r.detail_warning == NUMBER_CONFLICT}
+
     def freeze(self):
         self.rows,self.hidden,self.printer,self.cfg=self.selected()
         if not self.rows or not self.printer:
@@ -156,7 +178,8 @@ class Direct(QObject):
         rows,hidden,printer,cfg=self.selected()
         def key(items):
             return [(r.page_id,print_plan.identity(r),r.last_attempt_id,r.batch_state,getattr(r,"_trial","")) for r in items]
-        return (self.version==self.revision and self.screen==[r.page_id for r in self.w.proxy_model.selection()[0]]
+        return (self.version==self.revision
+                and self.screen==[r.page_id for r in self.w.proxy_model.selection()[0]]
                 and (hidden,printer,cfg)==(self.hidden,self.printer,self.cfg) and key(rows)==key(self.rows)
                 and self.w.page_stack.currentWidget() is self.w.page_workbench and not self.w.on_home())
 
@@ -169,7 +192,7 @@ class Direct(QObject):
             if confirmed:
                 if not self.snapshot or not self.matches():
                     raise ValueError(print_plan.CHANGED)
-                self.submit()
+                self.submit(confirmed=True)
                 return
             self.freeze()
             self.snapshot=None
@@ -188,9 +211,30 @@ class Direct(QObject):
             if not self.matches():
                 raise ValueError(print_plan.CHANGED)
             pages,self.issues=result
-            self.ready=[r for r in self.rows if r.page_id in pages]
+            held = self.isolate_numbers(pages)
+            self.ready=[r for r in self.rows if r.page_id in pages and r.page_id not in held]
+            other_issues = bool(self.issues)
+            if other_issues and self.ready and runtime.formal():
+                other_issues = bool(self.issues.keys() - self.unavailable().keys())
+            self.issues.update(held)
+            for pid in held:
+                pages.pop(pid, None)
+            if held and not self.ready and not other_issues:
+                # A direct click on an entirely held selection needs an explanation
+                # but must not expose any action that can release the originals.
+                side = self.side
+                side.open(side.review, "本次未送打")
+                side.checks.setRowCount(0)
+                for r in self.rows:
+                    add(side.checks, [r.tracking_no or original_caption(r.page_id,r.page_index),
+                                      "已隔离", "原页有不同的运单号"])
+                side.proceed.hide()
+                reason = f"主单号不唯一，已隔离 {len(held)} 张。原件留队，其他单可继续打印。"
+                side.hint.setText(reason)
+                self.stop(reason)
+                return
             self.snapshot=tuple(pages[r.page_id] for r in self.ready)
-            if self.reordered or self.issues or any(not r.tracking_no or p.parent or p.related or getattr(r, "_trial", "")
+            if self.reordered or other_issues or any(not r.tracking_no or r.detail_warning or p.parent or p.related or getattr(r, "_trial", "")
                                   for p, r in zip(self.snapshot, self.ready)):
                 self.inline(pages)
                 self.unlock()
@@ -201,6 +245,7 @@ class Direct(QObject):
 
     def inline(self,pages):
         side=self.side
+        side.proceed.show()
         side.open(side.review,"本次打印")
         side.checks.setRowCount(0)
         reprint=0
@@ -215,6 +260,8 @@ class Direct(QObject):
             ref=source or (p.related[1] if p and p.related else "")
             stamp=stamps.get(ref,"").replace("T"," ")
             summary=("原批 "+stamp[5:19] if stamp else "原批记录") if ref else "所选原件"
+            if p and r.detail_warning:
+                summary = "先核对主单号"
             add(side.checks,[r.tracking_no or original_caption(r.page_id,r.page_index),label,self.issues.get(r.page_id) or summary])
             if ref:
                 side.checks.item(side.checks.rowCount()-1,2).setToolTip(ref)
@@ -224,13 +271,20 @@ class Direct(QObject):
         if self.reordered:detail="按锁定批次顺序，请核对下表 · "+detail
         blank=sum(not r.tracking_no for r in self.ready)
         if blank:detail+=f" · 含无号 {blank} 张，不计发货，提交后留待核"
+        disputed=sum(bool(r.detail_warning) for r in self.ready)
+        if disputed:
+            from ..models import NUMBER_CONFLICT
+            kind="运单号不一致" if any(r.detail_warning==NUMBER_CONFLICT for r in self.ready) else "详单关联待核"
+            detail+=f" · {kind} {disputed} 张，请对照原件核对主单号，不确定请取消"
         side.hint.setText(detail)
         side.proceed.setText(f"确认含补打 {reprint} 张" if reprint else "仅打可用原件")
         if blank and not reprint:side.proceed.setText(f"确认含无号 {blank} 张")
+        if disputed:
+            side.proceed.setText("已核主单号，"+side.proceed.text() if blank or reprint else "已核对主单号，按原件打印")
         side.proceed.setEnabled(bool(n))
         self.w.lbl_status_left.setText("逐页来源和留队原因见右栏")
 
-    def submit(self):
+    def submit(self,confirmed=False):
         w=self.w
         pages=self.snapshot
         self.snapshot=None
@@ -248,10 +302,10 @@ class Direct(QObject):
                 raise ValueError("打印机异常，已暂停 · "+status.detail)
             if not self.matches():
                 raise ValueError(print_plan.CHANGED)
-            excluded=[dict(pid=pid,reason=reason,seq=0,shop="",wave="",page=r.page_index,tail=r.tracking_no[-4:])
-                      for r in self.rows if (pid:=r.page_id) in self.issues for reason in [self.issues[pid]]]
+            excluded = self.exclusions(self.issues)
             plan=print_plan.approve("queue",pages,self.ready,self.printer,self.cfg,
-                authorized=True,excluded=excluded,hidden=self.hidden)
+                authorized=True,excluded=excluded,hidden=self.hidden,
+                checked_numbers=tuple(p.pid for p in pages if p.check_number) if confirmed else ())
             w.lbl_status_left.setText(f"正在提交 {len(pages)} 张原件…")
             self.job=w._submit_print(self.ready,self.printer,approval=plan,print_settings=self.cfg,
                 log_path=w.log_path,history_db=self.db,verify_spooler=True)

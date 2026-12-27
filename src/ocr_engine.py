@@ -118,26 +118,28 @@ def missing_media():
                                      ("mf.dll","mfplat.dll","mfreadwrite.dll"))
 
 
-def find_ocr_pack_worker() -> tuple[Path | None, Path | None]:
-    """按优先级探测独立额外 OCR 增强包目录与 worker 可执行文件。
+def _pack_override() -> str:
+    # Only a source checkout may opt into a test pack. The release launcher
+    # verifies all files beside this executable, never an inherited path.
+    if getattr(sys, "frozen", False):
+        return ""
+    return os.environ.get("SHUNDAN_OCR_PACK_DIR", "").strip()
 
-    搜索顺序：
-    1. 环境变量 SHUNDAN_OCR_PACK_DIR（测试/便携显式指定）
-    2. .exe 同目录 ocr_pack\\shundan_ocr_worker.exe
-    3. 程序根目录 ocr_pack\\shundan_ocr_worker.exe
-    4. 自定义数据根目录 ocr_pack\\shundan_ocr_worker.exe
-    """
+
+def find_ocr_pack_worker() -> tuple[Path | None, Path | None]:
+    """正式版仅用同目录随包组件。源码测试可显式选择隔离目录。"""
     if missing_media():
         return None, None
     candidates: list[Path] = []
-    env_dir = os.environ.get("SHUNDAN_OCR_PACK_DIR", "").strip()
+    env_dir = _pack_override()
     if env_dir:
         p = Path(env_dir)
         candidates.append(p)
         if p.name.lower() != OCR_PACK_DIR_NAME:
             candidates.append(p / OCR_PACK_DIR_NAME)
 
-    for root in (get_exe_dir(), get_app_dir()):
+    roots = (get_exe_dir(),) if getattr(sys, "frozen", False) else (get_exe_dir(), get_app_dir())
+    for root in roots:
         cand = root / OCR_PACK_DIR_NAME
         if cand not in candidates:
             candidates.append(cand)
@@ -313,7 +315,9 @@ class PersistentRapidOcrPackWorker:
                 if raw is None:
                     last_err = f"ocr worker timeout after {timeout}s"
                     self._terminate_locked(proc, graceful=False)
-                    if attempt == 0:
+                    # Scheduled reads already retry via the independent standard
+                    # engine. Avoid a second cold start in the timed-out lane.
+                    if self.lane is None and attempt == 0:
                         continue
                     return {"ok": False, "error": last_err}
 
@@ -648,6 +652,66 @@ def _encode_pil_fast_png(pil_img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
+class FullPageRead:
+    """One decode's local hand-off from the page map to the detail classifier.
+
+    Both previously read the same full RGB image with the same parameters.
+    Neither is a second vote. Never expose the raw reply to the sheet cache.
+    """
+    def __init__(self, rec, token):
+        self.owner = rec
+        self.token = token
+        self.thread = threading.current_thread()
+        self.saved = None
+        self.reused = False
+
+    def _key(self, mgr, rec):
+        from .ocr_schedule import CONTEXT
+        lane = getattr(CONTEXT, "lane", None)
+        if (rec is not self.owner or self.token.is_cancelled or self.thread is not threading.current_thread()
+                or not lane or not lane.worker or lane.pool.failed_until > time.monotonic()
+                or not rec.file_sha256 or not rec.page_id or not rec.tracking_no):
+            return None
+        revision = mgr.cache_identity()
+        worker = lane.worker
+        pid = worker.pid
+        if pid and worker.worker_exe == mgr._pack_exe:
+            return (rec.file_sha256, rec.page_id, rec.page_index, rec.tracking_no,
+                    mgr, revision, id(worker), pid)
+
+    @staticmethod
+    def _valid(result, size, number):
+        return (result.ok and not result.error and not result.from_cache
+                and result.engine_id == "rapidocr_pack" and (result.width, result.height) == size
+                and 0 < len(result.items) <= 64
+                and all(b.text.strip() and .98 <= b.score <= 1 and b.width > 0 and b.height > 0
+                        and 0 <= b.x < b.x + b.width <= size[0]
+                        and 0 <= b.y < b.y + b.height <= size[1] for b in result.items)
+                and [b.text.strip() for b in result.items if re.fullmatch(
+                    r"[A-Za-z]{0,4}\d{9,22}", b.text.strip())] == [number])
+
+    def read(self, rec, im, *, capture):
+        from hashlib import sha256
+        mgr = get_default_ocr_manager()
+        prior, self.saved = self.saved, None
+        self.reused = False
+        raw = _encode_pil_fast_png(im)
+        args = dict(use_cls=False, max_side_len=1600, allow_winrt_fallback=False, verbatim=True)
+        key = self._key(mgr, rec) if im.mode == "RGB" else None
+        # Hash the exact encoded input already needed by the worker. No pixel copy.
+        signature = (key, im.size, im.mode, sha256(raw).digest(), args) if key else None
+        if (not capture and prior and signature and signature == prior[0]
+                and self._valid(prior[1], im.size, rec.tracking_no)
+                and self._key(mgr, rec) == key):
+            self.reused = True
+            return prior[1]
+        result = mgr.recognize_image_bytes(raw, **args)
+        if (capture and key and self._valid(result, im.size, rec.tracking_no)
+                and self._key(mgr, rec) == key):
+            self.saved = signature, result
+        return result
+
+
 class OcrEngineManager:
     """全局单例高速 OCR 管理器：分层探测、常驻复用、LRU 缓存、性能埋点与 0 僵尸回收。"""
 
@@ -850,7 +914,7 @@ class OcrEngineManager:
         # File metadata is cheap to recheck. A replacement, refresh, model
         # set or path change retires the old session and all derived evidence.
         with self._lock:
-            root = os.environ.get("SHUNDAN_OCR_PACK_DIR", "")
+            root = _pack_override()
             if self._revision is None or self._revision[0] != root or not self._pack_exe or not self._pack_exe.is_file():
                 status = self.detect_engine()
                 self._engine_name = status.engine_id

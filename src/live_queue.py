@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from .dispatch import alias_key, positive
 from .goods_memory import Lookup, layout_key
 from .history_db import compute_file_sha256
+from .models import ownership_issue
+from .label_rows import checked_total
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,10 @@ class Line:
     split: bool = False
     line_ids: tuple = ()
     merchant: str = ""
+    item_units: tuple = ()
+    retry_issue: str = ""
+    ownership_conflict: bool = False
+    checked_total: int | None = None
 
     @property
     def tail(self):
@@ -85,13 +91,16 @@ def project(desk, records):
             continue
         fixed_name, p = fixed.get(pid, ("", by_id.get(pid)))
         problem = ""
-        if status != "pending" or attempt in ("submitting","submitted","unknown") or r.batch_state != "pending":
-            problem = "打印失败，请核对出纸再处理" if status=="failed" else "提交中或结果未明，请核对打印批次"
+        ownership = bool(ownership_issue(r.goods_review) or (p and ownership_issue(p["issue"])) or
+                         (not lock and r.tracking_no.strip().upper() in ambiguous))
+        failed = status == "failed"
+        if not failed and (status != "pending" or attempt in ("submitting","submitted","unknown") or r.batch_state != "pending"):
+            problem = "提交中或结果未明，请核对打印批次"
         elif not files[r.source_path]:
             problem = "原件缺失，请恢复原文件后再预览"
         elif r.is_duplicate or r.is_archived_reloaded or r.duplicate_kind != "none":
             problem = "重复或已打印，请核对补打记录"
-        elif r.needs_review or not r.tracking_no or not r.is_printable or r.print_status!="待打印":
+        elif r.needs_review or not r.tracking_no or not r.is_printable or (not failed and r.print_status!="待打印"):
             problem = "、".join(r.review_reasons) or "单号或原件待核"
         elif not lock:
             peers = numbers[r.tracking_no.strip().upper()]
@@ -101,6 +110,7 @@ def project(desk, records):
                         and {x.piece_index for x in peers}==set(range(1,len(peers)+1)))
             if r.tracking_no.upper() in ambiguous or (len(peers)>1 and
                     (not all(refs) or len(set(refs))!=len(peers) or len(shops)!=1 or not (p or complete))):
+                ownership = True
                 problem = "同号包裹或归属冲突，需核对"
             elif r.is_multi_piece and not p and not complete:
                 problem = "多页包裹缺少装箱分摊依据"
@@ -119,11 +129,11 @@ def project(desk, records):
         else:
             scope = sources.get(pid,{})
             rows = []
-            for item in r.items:
+            for item in (() if r.quantity_issue else r.items):
                 row = dict(platform=r.shop_platform or scope.get("platform",""),shop=r.shop_name or scope.get("shop",""),
                            product=item.name,spec=item.specification,sku=item.sku,qty=item.quantity,
                            location="",source=source)
-                if (row["platform"] and row["shop"] and row["spec"] and len(r.items)==1 and not problem
+                if (row["platform"] and row["shop"] and row["spec"] and len(r.items)==1 and not problem and not failed
                         and not r.manual_verified and not r.is_multi_piece and pid not in protected):
                     row["_alias"]=alias_key(row)
                     # 面单没有订单行 id，仅对授权之后到达、满足严格范围的页查询记忆。
@@ -133,15 +143,25 @@ def project(desk, records):
                 rows.append(row)
         title = "、".join(" ".join(filter(None,(x["product"],x["spec"]))) for x in rows if x["product"])
         qty = sum(int(x["qty"]) for x in rows) if rows and all(positive(x["qty"]) for x in rows) else None
-        alone = not (problem or lock or p or r.is_multi_piece or r.goods_reason=="关联冲突")
+        alone = not (problem or failed or lock or p or r.is_multi_piece or r.goods_reason=="关联冲突")
         issue = problem or r.goods_review or ("商品待核" if not title else "件数待核" if qty is None else "")
-        result.append(Line(pid,r.tracking_no,"lock:"+lock if lock else "wave:"+batch,
-                           batch or "未分批",title,"",qty,issue,source,bool(lock),alone,ver,
-                           tuple(tuple(row.get(k) or "" for k in ("platform","shop","product","sku","spec","_unused","qty"))
-                                 for row in rows), layout_key(r),r.received_at,
-                           tuple((x.get("platform",""),x.get("shop",""),x.get("order",""),
-                                  x.get("_received",""),x.get("packing")=="1") for x in rows if p),r.is_multi_piece,
-                           tuple(x.get("line","") for x in rows if p),r.shop_name or sources.get(pid,{}).get("shop","")))
+        retry_issue = issue if failed else ""
+        if failed:
+            issue = "打印失败，请核对出纸再处理"
+        result.append(Line(
+            pid=pid, tracking=r.tracking_no, group="lock:"+lock if lock else "wave:"+batch,
+            batch=batch or "未分批", title=title, location="", quantity=qty, issue=issue,
+            source=source, locked=bool(lock), alone=alone, version=ver,
+            items=tuple(tuple(row.get(k) or "" for k in
+                              ("platform","shop","product","sku","spec","_unused","qty")) for row in rows),
+            layout=layout_key(r), received=r.received_at,
+            orders=tuple((x.get("platform",""), x.get("shop",""), x.get("order",""),
+                          x.get("_received",""), x.get("packing")=="1") for x in rows if p),
+            split=r.is_multi_piece, line_ids=tuple(x.get("line","") for x in rows if p),
+            merchant=r.shop_name or sources.get(pid,{}).get("shop",""),
+            item_units=() if p or r.quantity_issue else tuple(item.unit for item in r.items),
+            retry_issue=retry_issue, ownership_conflict=ownership,
+            checked_total=None if p else checked_total(r)))
     return result
 
 

@@ -78,7 +78,7 @@ def _classify_batch_anomalies(
             unknowns.append(rec)
         elif rec.is_duplicate or rec.is_archived_reloaded or rec.duplicate_kind != DUPLICATE_KIND_NONE:
             duplicates.append(rec)
-        elif rec.needs_review or not (rec.tracking_no or "").strip():
+        elif rec.needs_review or rec.detail_warning or not (rec.tracking_no or "").strip():
             reviews.append(rec)
         else:
             safe.append(rec)
@@ -104,7 +104,12 @@ class BatchPrintConfirmDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("确认批次打印 — 锁定屏幕顺序")
-        self.resize(790, min(580, max(420, parent.height()-44)) if parent else 570)
+        area = self.screen().availableGeometry()
+        self._compact_preview = area.height() <= 530 or bool(parent and parent.height() < 490)
+        height = min(580, max(420, parent.height()-44)) if parent else 570
+        if self._compact_preview:
+            height = min(height, area.height()-44, parent.height() if parent else 580)
+        self.resize(min(790, area.width()-24, parent.width() if parent else 790), height)
         self.setModal(True)
 
         self.live = live
@@ -116,6 +121,8 @@ class BatchPrintConfirmDialog(QDialog):
         self._safe_recs, self._dup_recs, self._review_recs, self._unknown_recs = _classify_batch_anomalies(
             self._locked_records
         )
+        # A repeat can also carry an independent number discrepancy.
+        self._review_recs.extend(r for r in self._dup_recs if r.detail_warning)
         self._shipping_ids = set(shipping_review or ())
         self._dup_ids = {ensure_record_page_id(r) for r in self._dup_recs}
         self._review_ids = {ensure_record_page_id(r) for r in self._review_recs}
@@ -183,7 +190,18 @@ class BatchPrintConfirmDialog(QDialog):
         # 异常拦截专区（重复 / 待核 / 中断未知，全部默认跳过不打）
         self.chk_skip_duplicates = QCheckBox(f"跳过「重复 / 补打」（{len(self._dup_recs)} 张，防重复出纸）")
         self.chk_skip_duplicates.setChecked(True)
-        self.chk_skip_review = QCheckBox(f"跳过「待核 / 缺单号」（{len(self._review_recs)} 张）")
+        # Keep the existing single review control when there is only one category.
+        # A mixed batch must allow either category to stay behind independently.
+        conflicts = [r for r in self._review_recs if r.detail_warning and r.tracking_no]
+        others = [r for r in self._review_recs if not (r.detail_warning and r.tracking_no)]
+        self._detail_ids = {ensure_record_page_id(r) for r in conflicts}
+        detail_text = f"跳过「单号待核」（{len(conflicts)} 张）· 请对照原件核对主单号"
+        self.chk_skip_detail = QCheckBox(detail_text, self)
+        self.chk_skip_detail.setChecked(True)
+        self.chk_skip_detail.hide()
+        self._mixed_reviews = bool(conflicts and others)
+        self.chk_skip_review = QCheckBox(
+            detail_text if conflicts and not others else f"跳过「待核 / 缺单号」（{len(others)} 张）")
         self.chk_skip_review.setChecked(True)
         self.chk_skip_unknown = QCheckBox(f"跳过「中断未知态」（{len(self._unknown_recs)} 张，请先核对热敏纸卷）")
         self.chk_skip_unknown.setChecked(True)
@@ -218,7 +236,10 @@ class BatchPrintConfirmDialog(QDialog):
         if self._dup_recs:
             ab_lay.addWidget(self._make_risk_row(self.chk_skip_duplicates, self._dup_recs))
         if self._review_recs:
-            ab_lay.addWidget(self._make_risk_row(self.chk_skip_review, self._review_recs))
+            ab_lay.addWidget(self._make_risk_row(self.chk_skip_review, others or conflicts))
+        if self._mixed_reviews:
+            ab_lay.addWidget(self._make_risk_row(self.chk_skip_detail, conflicts))
+            self.chk_skip_detail.setVisible(True)
         if self._unknown_recs:
             ab_lay.addWidget(self._make_risk_row(self.chk_skip_unknown, self._unknown_recs))
 
@@ -229,7 +250,17 @@ class BatchPrintConfirmDialog(QDialog):
 
         if not has_any_anomaly:
             self.anomaly_box.hide()
-        root.addWidget(self.anomaly_box)
+        if self._compact_preview and has_any_anomaly:
+            # Keep the two footer buttons outside the scroll area even when the
+            # selection has several kinds of exceptions or many long numbers.
+            warning = QScrollArea()
+            warning.setFrameShape(QFrame.NoFrame)
+            warning.setWidgetResizable(True)
+            warning.setWidget(self.anomaly_box)
+            warning.setMinimumHeight(86)
+            root.addWidget(warning, 2)
+        else:
+            root.addWidget(self.anomaly_box)
         if live:
             self.resize(min(980,self.parent().width()-56), min(570, max(440,min(self.parent().height()-36,self.screen().availableGeometry().height()-66))))
             self.setStyleSheet("QDialog{background:#FAFCFD;} QPushButton[variant=primary]{background:#006958;color:white;} QPushButton[variant=primary]:disabled{background:#72868D;}")
@@ -250,25 +281,28 @@ class BatchPrintConfirmDialog(QDialog):
         for cb in (
             self.chk_skip_duplicates,
             self.chk_skip_review,
+            self.chk_skip_detail,
             self.chk_skip_unknown,
             self.chk_skip_shipping,
             self.chk_authorize_risk,
         ):
+            if cb is not self.chk_authorize_risk and self._detail_ids:
+                cb.toggled.connect(lambda: self.chk_authorize_risk.setChecked(False))
             cb.toggled.connect(self._refresh_preview_and_buttons)
 
         # 锁定顺序前 8 条预览表
         lbl_prev = self.order_label = QLabel("按下表顺序打印原件 · 发货另行登记")
         if live:
-            from .. import manifest
+            from .. import manifest, quantities
             facts=manifest.plan(self._locked_records,print_settings)
             preview=manifest.summarize(facts)
             lbl_prev.setText(f"{live}　 {facts['bills']} 单 / {len(facts['pages'])} 页 × {print_settings.copies} 份"
-                             f"　 分店统计 {len(preview['groups'])} 项　{preview['units']} 件　 未选入 {len(facts['other'])} 页　 范围外 {facts['hidden']} 页")
+                             f"　 分店统计 {len(preview['groups'])} 项　{quantities.text(quantities.grouped(preview),'—')}　 未选入 {len(facts['other'])} 页　 范围外 {facts['hidden']} 页")
         lbl_prev.setProperty("role", "section-title")
         root.addWidget(lbl_prev)
 
         self.preview_table = QTableWidget(0, 5)
-        self.preview_table.setHorizontalHeaderLabels(["序", "店铺 / 原批", "运单号", "来源", "商品和件数"] if live else
+        self.preview_table.setHorizontalHeaderLabels(["序", "店铺 / 原批", "运单号", "来源", "商品和数量"] if live else
                                                       ["序", "快递", "运单号", "三段码", "状态"])
         self.preview_table.verticalHeader().setVisible(False)
         self.preview_table.verticalHeader().setDefaultSectionSize(34)
@@ -301,6 +335,17 @@ class BatchPrintConfirmDialog(QDialog):
         btn_row.addWidget(self.btn_confirm)
         root.addLayout(btn_row)
 
+        if self._compact_preview:
+            self.resize(min(self.width(), area.width()-24, parent.width() if parent else 790), height)
+            root.setContentsMargins(8, 6, 8, 6)
+            root.setSpacing(3)
+            s_lay.setContentsMargins(7, 5, 7, 5)
+            s_lay.setSpacing(2)
+            ab_lay.setContentsMargins(7, 4, 7, 4)
+            ab_lay.setSpacing(2)
+            self.preview_table.setMinimumHeight(60)
+            lbl_printer.setMinimumWidth(1)
+            lbl_printer.setToolTip(lbl_printer.text())
         self._refresh_preview_and_buttons()
 
     def _detect_channel_label(self) -> str:
@@ -341,6 +386,7 @@ class BatchPrintConfirmDialog(QDialog):
             (self._shipping_ids and not self.chk_skip_shipping.isChecked())
             or (self._dup_recs and not self.chk_skip_duplicates.isChecked())
             or (self._review_recs and not self.chk_skip_review.isChecked())
+            or (self._mixed_reviews and not self.chk_skip_detail.isChecked())
             or (self._unknown_recs and not self.chk_skip_unknown.isChecked())
         )
 
@@ -357,11 +403,16 @@ class BatchPrintConfirmDialog(QDialog):
         out: list[WaybillRecord] = []
         for rec in self._locked_records:
             pid = ensure_record_page_id(rec)
+            if rec.quantity_issue:
+                continue
             if pid in self._shipping_ids and (self.chk_skip_shipping.isChecked() or not allow_risk):
                 continue
             if pid in self._dup_ids and skip_dup:
                 continue
-            if pid in self._review_ids and skip_rev:
+            if self._mixed_reviews and pid in self._detail_ids:
+                if self.chk_skip_detail.isChecked() or not allow_risk:
+                    continue
+            elif pid in self._review_ids and skip_rev:
                 continue
             if pid in self._unknown_ids and skip_unk:
                 continue
@@ -380,6 +431,11 @@ class BatchPrintConfirmDialog(QDialog):
     def _refresh_preview_and_buttons(self) -> None:
         needs_auth = self._has_unskipped_anomaly()
         self.chk_authorize_risk.setEnabled(needs_auth)
+        if self._detail_ids:
+            detail_control = self.chk_skip_detail if self._mixed_reviews else self.chk_skip_review
+            self.chk_authorize_risk.setText(
+                "我已对照原件核实主单号及未跳过的异常，授权打印"
+                if not detail_control.isChecked() else "我已人工核实未跳过的异常面单，授权打印")
         if not needs_auth:
             self.chk_authorize_risk.blockSignals(True)
             self.chk_authorize_risk.setChecked(False)
@@ -409,6 +465,8 @@ class BatchPrintConfirmDialog(QDialog):
             it3.setFont(mono)
             if not self.live and rec.page_id in self._dup_ids:
                 st_text="授权补打" if rec.last_attempt_id else "授权重复"
+            if rec.detail_warning and rec.page_id in self._detail_ids:
+                st_text = "已核主单号"
             it4 = QTableWidgetItem(st_text)
             it4.setData(Qt.ItemDataRole.UserRole, st_key)
             if self.live:
@@ -424,6 +482,9 @@ class BatchPrintConfirmDialog(QDialog):
                 it4.setToolTip(line.issue or it4.text())
                 it3.setToolTip(it3.text())
                 it1.setToolTip(it1.text()+" · "+it1.toolTip())
+            if rec.quantity_issue:
+                it4.setText("旧单数量待核 · 已跳过")
+                it4.setToolTip(rec.quantity_issue)
             for c_i, item in enumerate((it0, it1, it2, it3, it4)):
                 self.preview_table.setItem(row_i, c_i, item)
 
@@ -441,6 +502,9 @@ class BatchPrintConfirmDialog(QDialog):
             self.lbl_count_summary.setText("按下表顺序预览，试用不会发送到打印机" if not runtime.formal() else
                 f"核对后放行 {count} 张，后来收的面单留到下一轮")
             self.btn_cancel.setText("返回调序")
+        held = sum(bool(r.quantity_issue) for r in self._locked_records)
+        if held:
+            self.lbl_count_summary.setText(f"放行 {len(confirmed)} 张 · 跳过旧单 {held} 张，请先右键人工核正商品")
 
     def _on_confirm_clicked(self) -> None:
         if self._has_unskipped_anomaly() and not self.chk_authorize_risk.isChecked():
@@ -526,7 +590,7 @@ class UnknownRecoveryDialog(QDialog):
             it2 = QTableWidgetItem(str(b.get("created_at") or ""))
             it2.setFont(mono)
             it3 = QTableWidgetItem(tn_summary)
-            it4 = QTableWidgetItem("待人工核对")
+            it4 = QTableWidgetItem("出纸待确认")
             for c_i, it in enumerate((it0, it1, it2, it3, it4)):
                 self.table.setItem(row_i, c_i, it)
 
@@ -597,7 +661,8 @@ class ManualOverrideDialog(QDialog):
     ):
         super().__init__(parent)
         self.setWindowTitle("人工核正面单信息")
-        self.resize(520, 420)
+        height = min(420, self.screen().availableGeometry().height() - 52)
+        self.resize(520, height)
         self.setModal(True)
 
         self._record = record
@@ -607,8 +672,9 @@ class ManualOverrideDialog(QDialog):
         self.updated_record: WaybillRecord | None = None
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(10)
+        margin_y = 8 if height < 420 else 16
+        root.setContentsMargins(16, margin_y, 16, margin_y)
+        root.setSpacing(6 if height < 420 else 10)
 
         lbl_id = QLabel(f"页身份：{ensure_record_page_id(record)}  ·  {record.source_file} P{record.page_index}")
         lbl_id.setProperty("mono", "true")
@@ -644,7 +710,13 @@ class ManualOverrideDialog(QDialog):
         region_row.addWidget(self.edt_city)
         form.addRow("省 / 市：", region_row)
 
-        self.edt_product = QPlainTextEdit(redact_free_text(record.product_info or ""))
+        initial = redact_free_text(record.product_info or "")
+        if record.quantity_issue:
+            from ..quantity_audit import editable
+            initial = editable(record.items)
+            lbl_id.setText("旧单数量待核 · 请按原件逐行核正。无法确定时，清空商品框后只打印面单。")
+        self.edt_product = QPlainTextEdit(initial)
+        self._initial_product = self.edt_product.toPlainText()
         self.edt_product.setFixedHeight(84)
         self.edt_product.setPlaceholderText("输入商品名称、SKU、规格与数量（支持多款用分号或换行分隔）")
         form.addRow("商品明细：", self.edt_product)
@@ -659,7 +731,7 @@ class ManualOverrideDialog(QDialog):
         btn_row.addStretch(1)
         btn_cancel = QPushButton("取消")
         btn_cancel.clicked.connect(self.reject)
-        self.btn_save = QPushButton("保存核正并重算校验")
+        self.btn_save = QPushButton("已核对整单，保存" if record.quantity_issue else "保存核正并重算校验")
         self.btn_save.setProperty("variant", "primary")
         self.btn_save.clicked.connect(self._on_save)
         btn_row.addWidget(btn_cancel)
@@ -673,16 +745,28 @@ class ManualOverrideDialog(QDialog):
             "three_seg_code": self.edt_three_seg.text().strip(),
             "province": self.edt_province.text().strip(),
             "city": self.edt_city.text().strip(),
-            "product_info": self.edt_product.toPlainText().strip(),
+            "product_info": self.edt_product.toPlainText(),
             "order_remark": self.edt_order_remark.text().strip(),
         }
         from contextlib import nullcontext
         # 只保存实际改动，避免拿脱敏后的展示文本覆盖原始 SKU 或人工清空。
-        if overrides["product_info"] == redact_free_text(self._record.product_info or "").strip():
+        if self._record.quantity_issue:
+            from .queue_side import confirm_action
+            if not overrides["product_info"]:
+                prompt = "商品将明确留空，不计商品数量。保留原件，稍后可从发货簿补录。"
+            else:
+                prompt = "请逐行核对原件、商品规格、数量、单位及合计。保存后将按这些明细统计。"
+            if not confirm_action(self, "核正旧单", prompt, "确认核正"):
+                return
+        elif overrides["product_info"].strip() == self._initial_product.strip():
             del overrides["product_info"]
         if overrides["order_remark"] == redact_free_text(self._record.order_remark or "").strip():
             del overrides["order_remark"]
         try:
+            from ..reader import REPROCESS_CONFLICT, confirmed_fields
+            if (self._record.product_issue==REPROCESS_CONFLICT and "product_info" not in overrides
+                    and all(getattr(self._record,k)==v for k,v in overrides.items())):
+                overrides.update(confirmed_fields(self._record,records=self._existing_records))
             with self._history_db.batch_transaction() if self._history_db else nullcontext():
                 if self._initial_row:
                     row = self._history_db.get_page(self._record.page_id)
@@ -690,7 +774,7 @@ class ManualOverrideDialog(QDialog):
                         raise ValueError("页面已更新，请重新核对")
                 self.updated_record = apply_manual_override(
                     self._record, overrides, history_db=self._history_db,
-                    existing_records=self._existing_records, preserve_selection=True)
+                    existing_records=self._existing_records, preserve_selection=True, require_quantity=True)
         except ValueError as exc:
             QMessageBox.warning(self, "已保留原值", str(exc))
             return
@@ -1733,6 +1817,7 @@ class ReprintConfirmDialog(QDialog):
         missing_original_count: int = 0,
         title: str = "重新打印本批次确认",
         prompt_subject: str = "本批次",
+        check_number: bool = False,
         inspect_printer_fn: Callable[[str], PhysicalPrinterStatus] | None = None,
         parent: QWidget | None = None,
     ):
@@ -1843,7 +1928,9 @@ class ReprintConfirmDialog(QDialog):
         c_lay.setContentsMargins(14, 10, 14, 12)
         c_lay.setSpacing(6)
 
-        self.lbl_confirm_prompt = QLabel(f"安全二次确认：请输入「确认」后才能重新打印{prompt_subject}")
+        prompt = ("请先对照原件核对主单号，确认无误再输入「确认」补打" if check_number else
+                  f"安全二次确认：请输入「确认」后才能重新打印{prompt_subject}")
+        self.lbl_confirm_prompt = QLabel(prompt)
         self.lbl_confirm_prompt.setStyleSheet(
             f"font-size: 12px; font-weight: 700; color: {COLORS['amber']}; border: none; background: transparent;"
         )

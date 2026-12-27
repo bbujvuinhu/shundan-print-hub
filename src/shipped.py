@@ -9,7 +9,7 @@ import json
 import sqlite3
 from . import vault
 
-from . import runtime
+from . import runtime, quantities
 from .dispatch import assignment, item_key, order_key, positive
 
 # 当前登记入口只产生整批「已发」。旧库若有明确的整批撤销，须与最终状态一致。
@@ -31,6 +31,9 @@ class Line:
     spec: str
     units: int
     line: str
+    unit: str = "件"
+    # Read-only trace of an empty parcel. A real product may also lack a quantity.
+    placeholder: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,8 +64,25 @@ class Day:
     def goods(self):
         items=Counter()
         for r in self.lines:
-            items[r.sku,r.product,r.spec]+=r.units
+            if not r.placeholder:
+                items[r.sku,r.product,r.spec]+=r.units
         return items
+
+    @property
+    def goods_by_unit(self):
+        items=Counter()
+        for r in self.lines:
+            if not r.placeholder:
+                items[r.sku,r.product,r.spec,r.unit]+=r.units
+        return items
+
+    @property
+    def kind_count(self):
+        return len(self.goods_by_unit)
+
+    @property
+    def has_placeholders(self):
+        return any(r.placeholder for r in self.lines)
 
     @property
     def headline(self):
@@ -73,7 +93,8 @@ class Day:
                 return "本试用库暂无已发记录，未查询正式库"
             return "本库今日暂无已发登记，无法核实仓库实际发货量"
         prefix="总量无法核实，已核实部分　" if self.warnings else "本库登记已发　"
-        return prefix+f"{self.orders} 单　{self.packages} 包　{len(self.goods)} 款　{self.units} 件"
+        amounts=quantities.totals((r.unit,r.units) for r in self.lines)
+        return prefix+f"{quantities.order_count(self.orders)}　{self.packages} 包　{self.kind_count} 款　{quantities.text(amounts)}"
 
 
 def _time(value):

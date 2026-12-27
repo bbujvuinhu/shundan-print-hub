@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .ai_snapshot import clean
-from . import runtime
+from . import runtime, quantities
 from .shipped import _time
 from .ai_tasks import TaskError
 
@@ -137,8 +137,8 @@ def sort_report(scope,rule,proposal,after):
         raise TaskError("顺序回读不符，未生成报告。")
     for pid,pos in after:
         r=lines[pid]
-        seq.append((pos,r.tail,clean(r.batch),clean(r.title),r.quantity,matched[pid]))
-    groups=[table("主队列实际顺序",("序号","尾号","原批","商品与规格","件数","排序依据"),
+        seq.append((pos,r.tail,clean(r.batch),clean(r.title),quantities.text(quantities.selection([r])) if r.quantity else "",matched[pid]))
+    groups=[table("主队列实际顺序",("序号","尾号","原批","商品与规格","数量","排序依据"),
                   seq,(830,960,1350,3320,920,2120)),protected(scope)]
     has_order=sum(bool(lines[k].orders) for k in proposal.after)
     note=f"依据　{rule.title}。同序稳定，未匹配置后。未调整其他日期、待核及锁定面单。"
@@ -146,7 +146,7 @@ def sort_report(scope,rule,proposal,after):
         note+=" 同一顺位按平台、店铺、货号或品名与规格聚合同款，组内保留原序。"
     notes=(note, f"共 {len(after)} 张参与，关联订单明细 {has_order} 张，仅面单 {len(after)-has_order} 张。"
            "序号为本批未筛选队列位置，范围外的位置跳过。",
-           "订单按本库可见的首次收单时间归日，仅面单按接收时间。件数来自面单或关联明细，不代表成交、装入或已发。")
+           "订单按本库可见的首次收单时间归日，仅面单按接收时间。数量来自面单或关联明细，不代表成交、装入或已发。")
     return QueueReport("面单调序报告",scope.at,scope.label,proposal.summary,tuple(groups),notes)
 
 

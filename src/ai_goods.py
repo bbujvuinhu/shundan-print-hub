@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 
 from .ai_snapshot import clean
+from . import quantities
 from .ai_queue import table, text_tables, QueueReport, protected
 from .dispatch import positive
 from .goods_review import local_caption, match_line
@@ -51,18 +52,20 @@ def describe(lines, records, check, progress):
             pending += 1
         ref = f"尾号 {line.tail} · 第 {r.page_index} 页"
         sources.append((line.pid,ref))
-        for platform,shop,name,sku,spec,location,qty in items or [("","","","","","","")]:
+        for i,(platform,shop,name,sku,spec,location,qty) in enumerate(items or [("","","","","","","")]):
+            unit=quantities.unit_at(line,i)
             fields = tuple(map(clean,(name,spec,sku,shop)))
             n = int(qty) if positive(qty) else ""
             status = "待核" if line.issue else "已锁批" if line.locked else "可核"
-            rows.append((line.tail,r.page_index,*fields,n,evidence,status))
+            rows.append((line.tail,r.page_index,*fields,f"{n} {unit}" if n and not candidate else n,evidence,status))
             if not candidate and not line.issue and name and n and not r.is_duplicate:
-                summary[(clean(platform),clean(shop),*fields[:3])] += n
+                summary[(clean(platform),clean(shop),*fields[:3],unit)] += n
     check()
-    head = f"{len(lines)} 张面单　可核 {len(summary)} 款 / {sum(summary.values())} 件　待核 {pending} 张"
-    tables=(table("同款汇总",("平台","店铺","品名","规格","货号","件数"),
-                  ((*key,n) for key,n in sorted(summary.items())),(1420,1600,2340,1600,1570,970)),
-            table("逐页依据",("尾号","页","品名","规格","货号","店铺","件数","来源","状态"),
+    amounts=quantities.totals((key[-1],n) for key,n in summary.items())
+    head = f"{len(lines)} 张面单　可核 {len(summary)} 款 / {quantities.text(amounts,'—')}　待核 {pending} 张"
+    tables=(table("同款汇总",("平台","店铺","品名","规格","货号","数量"),
+                  ((*key[:-1],f"{n} {key[-1]}") for key,n in sorted(summary.items())),(1420,1600,2340,1600,1570,970)),
+            table("逐页依据",("尾号","页","品名","规格","货号","店铺","数量","来源","状态"),
                   rows,(920,550,1500,1110,950,940,720,1240,1570)))
     return Notes(head,text_tables(tables),tuple(sources),tables)
 
@@ -70,5 +73,5 @@ def describe(lines, records, check, progress):
 def report(scope,notes):
     return QueueReport("面单商品整理报告",scope.at,scope.label,notes.headline,
                        (*notes.tables,protected(scope)),
-                       ("按平台、店铺、品名、规格和货号汇总。未见字段留空，待核与局部识别候选不参加汇总。",
-                        "页号指原面单文件中的页码。件数来自面单或关联明细，不代表已确认订单、实装、成交或已发。"))
+                       ("按平台、店铺、品名、规格、货号和单位汇总。未见字段留空，待核与局部识别候选不参加汇总。",
+                        "页号指原面单文件中的页码。数量来自面单或关联明细，不代表已确认订单、实装、成交或已发。"))

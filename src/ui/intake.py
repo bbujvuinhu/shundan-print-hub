@@ -30,6 +30,9 @@ class Intake(QObject):
         self.relink_timer.timeout.connect(self.associate)
         self.active = []
         self.waiting = 0
+        self.order = None
+        self.paused = False
+        self.scan_failures = 0
         self.last = self.error = ""
         self.count = 0
         self.bursts = 0
@@ -43,11 +46,19 @@ class Intake(QObject):
             from ..incoming import read_raw
             self.raw = host.async_jobs.submit_dispatch(lambda: read_raw(missing))
         if runtime.formal():
-            self.scan = host.async_jobs.submit_dispatch(lambda: replay(self.folder, host.shipping))
+            from .. import vault
+            from ..receipt_order import for_store
+            self.order = for_store(vault.active) if vault.active else None
+            self.cutoff = self.order.high if self.order else None
+            self.start_scan()
+
+    def start_scan(self):
+        self.scan = self.host.async_jobs.submit_dispatch(
+            lambda: replay(self.folder, self.host.shipping, through=self.cutoff))
 
     @property
     def busy(self):
-        return bool(self.job or self.queue or self.scan or self.waiting or self.raw)
+        return bool(self.job or self.scan or self.waiting or self.raw or (self.queue and not self.paused))
 
     def refresh_advanced(self):
         w = self.host.dispatch_window
@@ -61,7 +72,7 @@ class Intake(QObject):
         if not self.queue:
             self.queued_since = now
         self.host.async_jobs.scanner.last_input = now
-        self.host.async_jobs.scanner.buffered = True
+        self.host.async_jobs.scanner.buffered = not self.paused
         self.batch.push(event)
         self.queue.append(event)
         if not self.job:
@@ -74,6 +85,10 @@ class Intake(QObject):
         # Receipts already appear on screen. Admit the first page immediately.
         # A slow stream would otherwise create one single-page OCR job per arrival.
         # Group by quiet time or capacity, with an absolute deadline for busy streams.
+        # Keep the listener and sealing independent of the startup scan. Only
+        # the import boundary waits for the old, uncommitted receipts.
+        if self.scan or self.paused or self.waiting:
+            return
         if self.timer.isActive() and self.timer.remainingTime() == 0:
             return
         if not self.count or len(self.queue) >= 12:
@@ -85,7 +100,7 @@ class Intake(QObject):
         self.timer.start(delay)
 
     def pump(self):
-        if self.job or not self.queue:
+        if self.job or self.scan or self.paused or self.waiting or not self.queue:
             return
         group = [self.queue.popleft()]
         limit = 1 if not self.count else 18
@@ -138,8 +153,21 @@ class Intake(QObject):
             self.relink_timer.start(120)
         elif ident == self.scan:
             self.scan = ""
-            for event in result:
-                self.push(event)
+            # A live callback may already be in the folder listing. Keep it
+            # once, in callback order, behind the snapshot of older receipts.
+            live = {ev.path for ev in self.queue}
+            older = [ev for ev in result if ev.path not in live]
+            if older:
+                now = monotonic()
+                self.queued_since = now
+                self.host.async_jobs.scanner.last_input = now
+                self.host.async_jobs.scanner.buffered = True
+                for ev in reversed(older):
+                    self.batch.push(ev)
+                    self.batch.files.move_to_end(ev.path, last=False)
+                self.queue.extendleft(reversed(older))
+            if self.queue:
+                self.arm()
             self.changed.emit()
         elif ident == self.job:
             self.batch.finish(self.active, result)
@@ -160,18 +188,20 @@ class Intake(QObject):
                     self.last = "收到已打印原件，补打请到发货簿核对"
                 elif result["skipped_files"] and not n:
                     self.last = "相同原件已收录，未重复计数"
-            for event in result.get("retry", []):
-                self.waiting += 1
-                QTimer.singleShot(150 * 2**(event.retry-1), self, lambda e=event: self.retry(e))
+            retry = result.get("retry", [])
+            if retry:
+                self.queue.extendleft(reversed(retry))
+                self.waiting = len(retry)
+                QTimer.singleShot(150 * 2**(retry[0].retry-1), self, self.retry)
             self.active = []
             self.host.async_jobs.scanner.buffered = bool(self.queue)
             if self.queue:
                 self.arm()
             self.changed.emit()
 
-    def retry(self, event):
-        self.waiting -= 1
-        self.push(event)
+    def retry(self):
+        self.waiting = 0
+        self.pump()
 
     def failed(self, ident, kind, reason):
         if ident in (self.raw, self.link):
@@ -183,14 +213,20 @@ class Intake(QObject):
             self.changed.emit()
         elif ident in (self.job, self.scan):
             if ident == self.scan:
+                self.scan_failures += 1
+                if self.scan_failures <= 2:
+                    self.start_scan()
+                    return
                 self.scan = ""
             else:
                 self.job = ""
-                self.batch.finish(self.active, {})
+                self.queue.extendleft(reversed(self.active))
                 self.active = []
-            self.host.async_jobs.scanner.buffered = bool(self.queue)
-            self.error = "收单失败，原件保留，重启后补收。"+reason
-            self.timer.start(40)
+            # A failed scan/transaction leaves the previous tail unknown.
+            # Do not let later work commit ahead of it. Sealed files survive.
+            self.paused = True
+            self.host.async_jobs.scanner.buffered = False
+            self.error = "入队暂停，核对存储后重开补收，勿整批重发。"+reason
             self.changed.emit()
 
     def add_sample(self,variant=False):

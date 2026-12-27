@@ -158,6 +158,8 @@ def _format_record_status(rec: WaybillRecord) -> str:
 
     if rec.needs_review:
         parts.append("待核")
+    if rec.quantity_issue:
+        parts.append("旧单数量待核")
     return " / ".join(dict.fromkeys(p for p in parts if p))
 
 
@@ -220,7 +222,7 @@ def export_screen_order_xlsx(
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    filtered_records = [r for r in records if include_review or not r.needs_review]
+    filtered_records = [r for r in records if include_review or not (r.needs_review or r.quantity_issue)]
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -240,14 +242,14 @@ def export_screen_order_xlsx(
     for screen_seq, rec in enumerate(filtered_records, start=1):
         pid = ensure_record_page_id(rec)
         safe = project_safe_record(rec, reveal_pii=(not redact_pii))
-        if rec.needs_review:
+        if rec.needs_review or rec.quantity_issue:
             review_count += 1
         if rec.is_duplicate or rec.duplicate_kind != "none":
             duplicate_count += 1
 
         status_text = _format_record_status(rec)
         review_reasons_text = "；".join(
-            redact_free_text(r) if redact_pii else str(r) for r in (rec.review_reasons or []) if r
+            redact_free_text(r) if redact_pii else str(r) for r in [*(rec.review_reasons or []),rec.quantity_issue] if r
         )
         page_num_val: int | str = int(rec.page_index) if int(rec.page_index or 0) > 0 else ""
 

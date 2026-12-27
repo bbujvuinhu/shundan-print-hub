@@ -2,13 +2,15 @@
 
 ## 第一次下载
 
-从 [v0.3.7 发布页](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.3.7) 下载 `shundan-0.3.7-x64.exe`。若要手工核对，在下载目录用 PowerShell 运行以下命令，将输出与该版 `SHA256SUMS.txt` 的同名文件一行逐位比较。
+从 [v0.3.8 正式发布页](https://github.com/bbujvuinhu/shundan-print-hub/releases/tag/v0.3.8) 下载 [shundan-0.3.8-x64.exe](https://github.com/bbujvuinhu/shundan-print-hub/releases/download/v0.3.8/shundan-0.3.8-x64.exe)。若要手工核对，在下载目录用 PowerShell 运行以下命令，将输出与该版 `SHA256SUMS.txt` 的同名文件一行逐位比较。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\shundan-0.3.7-x64.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\shundan-0.3.8-x64.exe
 ```
 
-完整版共 175,786,496 字节。展开约需 387 MiB，当前用户的本地应用数据目录还要预留下载、旧版本、临时文件与作业的空间。安装文件放在其他盘时也请检查系统盘余量。
+v0.3.8 的 Windows x64 完整包为 173,905,408 字节，SHA-256 为 `4df7937115d8b9f33bc72e738b97ce94d35a1e532e333ddc69b7b16f8d67de1d`。
+
+展开程序建议预留至少 600 MiB，当前用户的本地应用数据目录还要预留下载、旧版本、临时文件与作业的空间。安装文件放在其他盘时也请检查系统盘余量。
 
 同页校验值能帮助发现下载损坏。首装文件没有 Authenticode 签名，单靠同一来源的校验值无法确认发布者。请核对项目地址和版本，遇到校验不一致时停止运行。
 
@@ -18,9 +20,11 @@ Get-FileHash -Algorithm SHA256 -LiteralPath .\shundan-0.3.7-x64.exe
 2. 核对版本后点 **下载新版**。可以点「后台运行」继续工作，再从同一入口看进度。中断或取消后可重试续传。程序核对文件长度与 SHA-256。
 3. 校验完成后点 **下次启动新版** 并确认。收单、打印、后台任务或出纸回执待核时先处理完。切换前可点「取消切换」。从托盘彻底退出，双击原入口，新版会重新验证后启动。再打开检查窗口确认版本。
 
+如果线上仍为较低版本，程序会提示拒绝降级。可继续使用本机新版，等待更高正式版。
+
 程序从 [本仓库的最新正式版](https://github.com/bbujvuinhu/shundan-print-hub/releases/latest) 读取 `stable.json`，用内置 Ed25519 公钥验签并比较版本。草稿和预发布不参与。下载按已签版本定位，允许 GitHub 跳转到该仓库的附件 CDN。拒绝降级和替换同一已知版本。遇到网络、签名或校验错误，请保留原程序与作业目录，确认网络正常后重试。
 
-v0.2 和 v0.3.3 沿用原签名公钥。若以前改过地址，在旧版检查窗口点「更新地址」，填入 `https://github.com/bbujvuinhu/shundan-print-hub/releases/latest/download/` 再检查。v0.3.4 与 v0.3.7 固定使用本项目的 GitHub 正式源。手动升级时等到作业结束，正常退出旧程序，在同一账户运行新 EXE。已有同版文件时请手动核对摘要，程序不自动替换同版本。保留原作业目录，不要重新导入加密原件。v0.1 请先备份，再按 [旧库升级步骤](../README.md#从-v01-升级)迁移。
+v0.2 和 v0.3.3 沿用原签名公钥。若以前改过地址，在旧版检查窗口点「更新地址」，填入 `https://github.com/bbujvuinhu/shundan-print-hub/releases/latest/download/` 再检查。v0.3.4、v0.3.7 和 v0.3.8 固定使用本项目的 GitHub 正式源。手动升级时等到作业结束，正常退出旧程序，在同一账户运行新 EXE。已有同版文件时请手动核对摘要，程序不自动替换同版本。保留原作业目录，不要重新导入加密原件。v0.1 请先备份，再按 [旧库升级步骤](../README.md#从-v01-升级)迁移。
 
 该入口仅用于获取版本和安装文件。检查更新无需 GitHub 密钥、云端模型密钥或面单数据。网络不可用时可以保留当前版本继续工作。
 

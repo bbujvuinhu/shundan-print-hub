@@ -102,7 +102,7 @@ def candidate(db,ver,api,page,simulate,cancel,gen,mode):
         raise ValueError("授权已结束")
     cloud.verified(db,ver)
     if not isinstance(response,dict) or not response.get("line"):
-        raise ValueError("补读没有清晰文字，请人工核对")
+        raise ValueError("补读未得到清晰文字，未采纳")
     return item,cloud.validate(response["line"],page.visible,response),simulate
 
 
@@ -169,14 +169,20 @@ class Corrections:
             updated=(name,spec,int(count))
             changed=[f for f,a,b in zip(("商品","规格","数量"),(it.name,it.specification,it.quantity),updated) if a!=b]
             if not changed:
-                raise ValueError("请先填写缺项或更正读数")
-            field="、".join(changed)
-            if field in ("商品","规格"):
-                value=name if field=="商品" else spec
-                if safe(value): key=scope(rec,page,index,field)
-            it.name,it.specification,it.quantity=updated
-            it.text=" ".join(v for v in (name,spec,"×"+count) if v)
-            changes={"items":items}
+                from .reader import REPROCESS_CONFLICT, confirmed_fields
+                if rec.product_issue!=REPROCESS_CONFLICT:
+                    raise ValueError("请先填写缺项或更正读数")
+                changes=confirmed_fields(source,current,records)
+                field="原件一致"
+                learn=False
+            else:
+                field="、".join(changed)
+                if field in ("商品","规格"):
+                    value=name if field=="商品" else spec
+                    if safe(value): key=scope(rec,page,index,field)
+                it.name,it.specification,it.quantity=updated
+                it.text=" ".join(v for v in (name,spec,"×"+count) if v)
+                changes={"items":items}
         elif read:
             item,product,simulate=read
             if (ver!=item.page or product!=cloud.validate(product.text,item.local)

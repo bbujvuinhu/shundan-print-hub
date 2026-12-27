@@ -226,6 +226,8 @@ class HistoryDB:
         self._conn.row_factory = vault.row_type(self._conn)
         self._configure_pragmas()
         self._init_schema()
+        from . import quantity_audit
+        quantity_audit.install(self)
         from . import runtime
         if runtime.root() and self.db_path == runtime.root() / "data/history.sqlite":
             if not self._conn.execute("PRAGMA user_version").fetchone()[0]:
@@ -1072,7 +1074,13 @@ class HistoryDB:
         with self._lock:
             row = self._conn.execute(self._DOCUMENT_PENDING_SQL + " AND p.page_id = ? AND p.field_version = ?",
                                      (BATCH_STATE_PENDING, page_id, field_version)).fetchone()
-            return self._row_to_waybill_record(row) if row is not None else None
+            if row is None:
+                return None
+            result=self._row_to_waybill_record(row)
+            hold=self._conn.execute("SELECT reason FROM quantity_check WHERE pid=? AND aid=''",
+                                    (page_id,)).fetchone()
+            result.quantity_issue=hold[0] if hold else ""
+            return result
 
     def reorder_document_pages(self, expected: Sequence[str], ordered: Sequence[str]) -> bool:
         """Permute only the selected pending slots, transactionally checking the prior order."""
@@ -1104,6 +1112,8 @@ class HistoryDB:
             rows = self._conn.execute(
                 "SELECT * FROM pages WHERE is_active = 1 ORDER BY sort_order ASC, page_index ASC"
             ).fetchall()
+            from .quantity_audit import for_queue
+            checks = for_queue(self._conn)
         records: list[WaybillRecord] = []
         for idx, row in enumerate(rows, start=1):
             snap = {}
@@ -1196,13 +1206,14 @@ class HistoryDB:
                 piece_total=int(merged.get("piece_total", 0) or 0),
                 is_multi_piece=bool(merged.get("is_multi_piece", False)),
             )
+            rec.quantity_issue = checks.get(rec.page_id, "")
             if rec.batch_state in ("submitting","submitted","confirmed","failed"):
                 from .print_receipts import status_text
                 rec.print_status = status_text(rec.batch_state, "补打" in rec.print_status)
                 rec.selected = False
             if rec.batch_state == BATCH_STATE_UNKNOWN:
                 apply_safety_review_policy(rec, preserve_manual_selection=False)
-                rec.print_status = "中断未知（需人工核对）"
+                rec.print_status = "中断未知（出纸待确认）"
             records.append(rec)
         return records
 

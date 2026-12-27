@@ -6,7 +6,7 @@ from PySide6.QtGui import QPixmap, QShortcut, QKeySequence
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView, QComboBox, QFileDialog, QCheckBox, QScrollArea, QLabel, QSizePolicy)
 
-from .. import manifest, review_edit
+from .. import manifest, review_edit, quantities
 from ..history_db import compute_file_sha256
 from .read_center import OriginalView
 from .live import button, label, bar
@@ -132,14 +132,14 @@ class ResultView(OriginalView,QWidget):
         for b in (self.goods,self.packages,self.missing):
             tabs.addWidget(b)
         tabs.addStretch()
-        self.table=grid(left,["商品","规格","店铺","包数","件数"],[0,96,109,61,65])
+        self.table=grid(left,["商品","规格","店铺","包数","数量"],[0,96,109,61,65])
         self.table.currentCellChanged.connect(self.choose)
         self.table.cellDoubleClicked.connect(lambda *_:self.open_page())
         self.title=label("","total")
         self.title.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         self.title.setMinimumHeight(34)
         right.addWidget(self.title)
-        self.pages=grid(right,["序号","原批 / 尾号","来源","件数"],[65,141,0,64])
+        self.pages=grid(right,["序号","原批 / 尾号","来源","数量"],[65,141,0,64])
         self.pages.currentCellChanged.connect(self.describe)
         self.pages.cellDoubleClicked.connect(lambda *_:self.open_page())
         for table in (self.table,self.pages):
@@ -228,10 +228,10 @@ class ResultView(OriginalView,QWidget):
         self.download.setEnabled(False)
         self.inspect.setEnabled(False)
         try:
-            r=self.report=manifest.load(self.db,self.history.currentData())
+            r=self.report=manifest.current(self.db,manifest.load(self.db,self.history.currentData()))
             self.reconcile.setVisible(not r["trial"])
             self.headline.setStyleSheet("color:#A22C24;" if r["title"] in ("结果未明","未提交成功","部分提交") else "")
-            self.headline.setText(f"{r['title']}    /    备货 {r['units']} 件　·　分店统计 {len(r['groups'])} 项　·　{len(r['pages'])} 包")
+            self.headline.setText(f"{r['title']}    /    备货 {quantities.text(quantities.grouped(r),'—')}　·　分店统计 {len(r['groups'])} 项　·　{len(r['pages'])} 包")
             self.summary.setText(f"预览 {r['planned']} 页　{r['copies']} 份　{'模拟' if r['trial'] else '提交或确认'} {r['sheets']} 张"
                  f"　　 {r['paper'].split(' · ')[0]}　　 {manifest.shipment(self.db,r)}　　 范围外 {r['hidden']} 页")
             self.missing.setText(f"未计入  {len(r['excluded'])}")
@@ -255,18 +255,24 @@ class ResultView(OriginalView,QWidget):
         self.note.setText("序号按单份预览顺序。多份、补打不增加件数。"+("仅模拟，未发送设备。" if r["trial"] else
                           "提交不能证明已出纸。结果未明时请先查原排单和设备。"))
         self.positions={p["seq"]:p for p in r["pages"]}
+        if "original_units" in r:
+            self.note.setText(f"当前明细已按发货簿核对。印时 {quantities.text(r['original_amounts'],'—')}，原记录不变。")
         if mode=="goods":
-            columns=["商品","规格","店铺","包数","件数"]
+            columns=["商品","规格","店铺","包数","数量"]
             self.entries=r["groups"]
-            rows=[(g["name"],g["spec"] or "—",g["shop"] or "未注",len(g["positions"]),g["units"]) for g in self.entries]
+            rows=[(g["name"],g["spec"] or "—",g["shop"] or "未注",len(g["positions"]),
+                   str(g["units"])+(g.get("unit") or "件")) for g in self.entries]
         elif mode=="packages":
-            columns=["商品","尾号","店铺","行数","件数"]
+            columns=["商品","尾号","店铺","行数","数量"]
             self.entries=sorted(r["pages"],key=lambda p:(-len(p["goods"]),-sum(i["qty"] for i in p["goods"])))
-            rows=[("、".join(i["name"] for i in p["goods"]),p["tail"],p["shop"],len(p["goods"]),sum(i["qty"] for i in p["goods"])) for p in self.entries]
+            rows=[("、".join(i["name"] for i in p["goods"]),p["tail"],p["shop"],len(p["goods"]),quantities.cell(quantities.goods(p["goods"]))) for p in self.entries]
         else:
             columns=["未计原因","尾号","店铺","原批","序号"]
             self.entries=r["excluded"]
             rows=[(p["reason"],p["tail"],p["shop"],p["wave"],p["seq"] or "—") for p in self.entries]
+        wide=len(quantities.grouped(r))>1
+        self.table.setColumnWidth(4,104 if wide and mode=="packages" else 65)
+        self.pages.setColumnWidth(3,104 if wide and mode=="packages" else 64)
         self.table.setHorizontalHeaderLabels(columns)
         fill(self.table,rows)
         self.choose(0)
@@ -285,13 +291,15 @@ class ResultView(OriginalView,QWidget):
             self.title.setText("  ".join(filter(None,(item["name"],item["spec"],item["sku"],"·",item["platform"],item["shop"]))))
             self.trace=[self.positions[n] for n in item["positions"]]
             def qty(p):
-                return sum(g["qty"] for g in p["goods"] if all(item[k]==g[k] for k in ("name","sku","spec","shop","platform"))
+                n=sum(g["qty"] for g in p["goods"] if all(item[k]==g[k] for k in ("name","sku","spec","shop","platform"))
+                           and (item.get("unit") or "件")==(g.get("unit") or "件")
                            and (not item["local"] or item["row"]==g["row"]))
+                return quantities.cell({item.get("unit") or "件":n})
         else:
             self.title.setText(item["reason"] or f"第 {item['seq']} 张　·　{item['shop']}　·　{len(item['goods'])} 行商品")
             self.trace=[item]
             def qty(p):
-                return "—" if p["reason"] else sum(g["qty"] for g in p["goods"])
+                return "—" if p["reason"] else quantities.cell(quantities.goods(p["goods"]))
         self.title.setToolTip(self.title.text())
         fill(self.pages,[(p["seq"] or "—",p["wave"]+"  ·  "+p["tail"],p["source"] or "面单",qty(p)) for p in self.trace])
         self.inspect.setEnabled(True)
@@ -301,7 +309,8 @@ class ResultView(OriginalView,QWidget):
         self.reset_page()
         if 0<=i<len(self.trace):
             p=self.trace[i]
-            detail=p["reason"] or "、".join(f"{x['name']} {x['spec']} × {x['qty']}" for x in p["goods"])
+            from ..book import detail as goods_detail
+            detail=p["reason"] or goods_detail(p["goods"])
             where=f"出纸第 {p['seq']} 张" if p["seq"] else "未选入"
             text=f"{where}　·　原件第 {p['page']} 页　·　{p['shop']} {p['wave']}　·　尾号 {p['tail']}\n{detail}"
             self.text.setText(text)

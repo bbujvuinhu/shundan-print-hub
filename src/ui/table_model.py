@@ -201,6 +201,8 @@ def _format_region(rec: WaybillRecord) -> str:
 
 def _format_product_cell(rec: WaybillRecord) -> tuple[str, int, str]:
     """返回 (首款摘要, 额外款数, tooltip全款明细)，全量做防手机号脱敏。"""
+    if rec.quantity_issue:
+        return "旧单数量待核",0,rec.quantity_issue+"。右键「人工核正字段」核对整单。"
     items = rec.items or []
     if items:
         first = items[0]
@@ -230,6 +232,10 @@ def _format_product_cell(rec: WaybillRecord) -> tuple[str, int, str]:
             tip_lines.append(line.strip())
         return summary, extra_cnt, "\n".join(tip_lines)
 
+    if rec.detail_warning:
+        from ..models import DETAIL_CONFLICT
+        title = "详单关联冲突" if DETAIL_CONFLICT in rec.review_reasons else "运单号待核"
+        return title, 0, rec.detail_warning
     if "等待详单" in rec.product_issue:
         return "等待详单", 0, rec.product_issue
     if rec.detail.get("role")=="sheet":
@@ -983,8 +989,15 @@ class WaybillTableModel(QAbstractTableModel):
             return bool((rec.tracking_no or "").strip())
 
         status_key, status_text = resolve_record_status(rec)
+        if status_key == "needs_review" and rec.detail_warning and rec.tracking_no:
+            status_text = "单号冲突"
         if status_key == "pending" and rec.goods_review:
-            status_key, status_text = "needs_review", "商品待补" if rec.goods_reason!="关联冲突" else "归属冲突"
+            status_key = "needs_review"
+            status_text = {"详单待核":"详单冲突","关联冲突":"归属冲突","商品冲突":"商品冲突"}.get(rec.goods_reason,"商品待补")
+            if "等待详单" in rec.product_issue and not rec.detail_warning:
+                status_text = "等待详单"
+            elif rec.product_issue == "待补识别":
+                status_text = "识别中"
         if role == ROLE_STATUS_KEY:
             return status_key
         if role == ROLE_STATUS_TEXT:
@@ -1324,7 +1337,7 @@ class WaybillFilterProxyModel(QSortFilterProxyModel):
                 "work": "待处理",
                 "printable": "可打",
                 "review": "打印待核",
-                "goods": "商品待核",
+                "goods": "商品未齐",
                 "duplicate": "重复",
                 "submitted": "已打印",
                 "unknown": "中断未知",

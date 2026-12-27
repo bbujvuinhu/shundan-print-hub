@@ -1791,6 +1791,9 @@ class LocalTcpPrintReceiver:
 
     def _serve(self, srv: socket.socket) -> None:
         import select
+        from . import vault
+        from .receipt_order import for_store
+        order = for_store(vault.active) if vault.active else None
         failures = 0
         while not self._stop_event.is_set():
             with self._client_slots:
@@ -1824,9 +1827,10 @@ class LocalTcpPrintReceiver:
             with self._lock:
                 self._conn_counter += 1
                 cid = self._conn_counter
+                ticket = order.reserve() if order else None
                 t = None
                 try:
-                    t = threading.Thread(target=self._handle_client, args=(conn, addr, cid),
+                    t = threading.Thread(target=self._handle_client, args=(conn, addr, cid, ticket),
                                          name=f"TcpPrintConn-{cid}", daemon=True)
                     self._client_threads.add(t)
                     t.start()
@@ -1835,9 +1839,10 @@ class LocalTcpPrintReceiver:
                     self._client_threads.discard(t)
             # 当前连接已经交给应用。仅本次在接收线程同步落盘，不能丢弃或重复提交。
             self._logger.warning("tcp_thread_start_failed id=%s fallback=serial", cid)
-            self._handle_client(conn, addr, cid)
+            self._handle_client(conn, addr, cid, ticket)
 
-    def _handle_client(self, conn: socket.socket, addr: tuple[str, int], conn_id: int) -> None:
+    def _handle_client(self, conn: socket.socket, addr: tuple[str, int], conn_id: int,
+                       ticket: int | None = None) -> None:
         t0 = time.monotonic()
         chunks: list[bytes] = []
         total_len = 0
@@ -1850,7 +1855,7 @@ class LocalTcpPrintReceiver:
             from . import vault
             if vault.active:
                 from .receive18 import receive
-                receive(self, conn)
+                receive(self, conn, ticket)
                 return
             conn.settimeout(self._client_timeout_sec)
             while not self._stop_event.is_set():

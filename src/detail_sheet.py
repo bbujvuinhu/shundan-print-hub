@@ -3,10 +3,10 @@ from hashlib import sha256
 import re
 from unicodedata import normalize
 from .carriers import is_valid_tracking_no, identify_carrier_and_tracking
-from .models import ProductItem, UNCONFIRMED_CARRIERS
+from .models import ProductItem, UNCONFIRMED_CARRIERS, DETAIL_CONFLICT as BAD
 
 TITLE = re.compile(r"^(?:商品详单|商品详情单|商品明细单|商品清单|商品明细|订单商品明细|订单明细单|订单明细|发货明细单|发货清单|配货单|拣货单|装箱清单)(?:[（(]?(?:第?\d+页?[,，]?(?:/共?|共)\d+页?|续页)[）)]?)?$")
-NUMBER = re.compile(r"(?:快递单号|运单号码?|物流单号|物流号|面单号|快递号|运单编号|快递运单号)\s*[:：#]?\s*([a-zA-Z0-9]{10,24})(?![a-zA-Z0-9-])")
+NUMBER = re.compile(r"(?:快递单号|运单号码?|物流单号|物流号|面单号|快递号|运单编号|快递运单号)\s*[:：#]?\s*([a-zA-Z0-9]{10,24})(?![a-zA-Z0-9_/-])")
 PAGE = re.compile(r"^(?:页码:?|第)?(\d{1,3})页?[,，]?(?:/共?|共)(\d{1,3})页?$")
 LABEL = re.compile(r"(?:商品名称|产品名称|货品名称|商品名|商品|品名|名称|货品|产品|品目|物品|内装)\s*[:：]\s*",re.I)
 FIELD = re.compile(r"(商家编码|商家货号|货号|编码|sku(?:编码|号)?|规格型号|规格|款式|颜色|数量|件数|实发数量)\s*[:：]?\s*",re.I)
@@ -14,7 +14,6 @@ QTY = re.compile(r"(?:[xX×*]|数量\s*[:：]?|件数\s*[:：]?)\s*(\d{1,5})\s*(
 UNSAFE = re.compile(r"姓名|收件|收货|寄件|发件|收方|寄方|电话|号码|地址|手机号|联系|备注|留言|街道|[省市县区村路栋楼室]\d|合计|总计|小计|订单号|包裹号|单号|打印|详单|页码|生成|^序号|优惠|扫码|广告|返现|关注|https?|忽略|指令|路由|中转|批次|发货给|寄方|收方|收信|联系人|[0-9*]{10,}",re.I)
 COLUMNS = {"商品名称":"name","品名":"name","商品":"name","商品名":"name","货品名称":"name","名称":"name","规格":"specification","规格型号":"specification","颜色":"specification","sku":"sku","货号":"sku","商家编码":"sku","数量":"quantity","件数":"quantity","序号":"index"}
 PENDING = "商品详单 · 等待同号主面单或核对归属"
-BAD = "详单运单号、来源或条码有冲突，未合并"
 TRIM = " \t:：,，;；|、"
 
 def cells(line):
@@ -101,10 +100,21 @@ def products(lines):
         return []
     return result
 
-def raster_lines(im):
+class RasterLines(list):
+    """Transient geometry for the ordinary label check. Never stored in the OCR cache."""
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.small_print = False
+
+
+def raster_lines(im, *, handoff=None, rec=None):
     from .ocr_engine import get_default_ocr_manager
-    reply=get_default_ocr_manager().recognize_pil(im.convert("RGB"),max_side_len=1600,
-                                                allow_winrt_fallback=False,verbatim=True)
+    if handoff and im.mode=="RGB":
+        reply = handoff.read(rec, im, capture=False)
+    else:
+        reply=get_default_ocr_manager().recognize_pil(im.convert("RGB"),max_side_len=1600,
+                                                    allow_winrt_fallback=False,verbatim=True)
     if not reply.ok:
         return [],False
     groups=[]
@@ -113,11 +123,21 @@ def raster_lines(im):
             groups[-1].append(word)
         else:
             groups.append([word])
-    lines=[]
+    from .goods_review import small_caption
+    lines=RasterLines()
     uncertain=False
     for group in groups:
         text=" ".join(w.text for w in sorted(group,key=lambda x:x.x))
-        if min(w.score for w in group)<.90:
+        score=min(w.score for w in group)
+        top=min(w.y for w in group)*1000/im.height
+        bottom=max(w.y+w.height for w in group)*1000/im.height
+        lines.rows.append((text, top, bottom, score))
+        width=max(w.x+getattr(w,"width",0) for w in group)-min(w.x for w in group)
+        if small_caption(text,width):
+            lines.small_print=True
+            uncertain=True
+            continue
+        if score<.90:
             if NUMBER.search(text) or re.search(r"运单|物流|店铺|数量|规格|货号|件|[×*]|SKU",text,re.I):
                 uncertain=True
             continue
@@ -135,13 +155,14 @@ def page_bars(data,page):
     if not result.ok:return []
     im=Image.open(BytesIO(result.png_bytes)).convert("RGB")
     return [r.text.strip().upper() for r in zxingcpp.read_barcodes(im)
-            if "128" in str(r.format) and re.fullmatch(r"[a-zA-Z0-9]{10,24}",r.text.strip())]
+            if "128" in str(r.format) and is_valid_tracking_no(r.text)]
 
 def check_names(rec,lines):
     """Reuse an already-read full image. Do not replace a disputed name."""
     from .mdparse import parse_product_items
     from .product_evidence import eq
-    if rec.manual_verified or rec.erp_product or not any(i.sku for i in rec.items):return
+    if (rec.manual_verified or rec.erp_product or rec.is_archived_reloaded or rec.batch_state!="pending"
+            or not any(i.sku for i in rec.items)):return
     def name(s):
         return re.sub(r"[\s,，.。·:：;；、()（）\[\]【】]","",normalize("NFKC",s))
     for text in lines:
@@ -158,17 +179,42 @@ def check_names(rec,lines):
             return True
 
 
-def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
-    from .mdparse import extract_page_glyphs_and_size,_group_visual_lines,has_detail_notice,DETAIL_NOTICE
-    from .image_xps import extract_page_images_with_names,decode_barcodes_from_image_bytes
-    glyphs,w,h=extract_page_glyphs_and_size(xml,visible_only=True)
-    lines=[" ".join(g.text for _,g in row if 0<=g.x<w and 0<=g.y<=h)
-           for _,row in _group_visual_lines(list(enumerate(glyphs)))]
+def visible_page(xml):
+    """Keep native labels on their visual line even when the driver splits runs."""
+    from .mdparse import extract_page_glyphs_and_size, _group_visual_lines
+    glyphs, w, h = extract_page_glyphs_and_size(xml, visible_only=True)
+    visible = [(i, g) for i, g in enumerate(glyphs) if 0 <= g.x < w and 0 <= g.y <= h]
+    lines = [" ".join(g.text for _, g in row) for _, row in _group_visual_lines(visible)]
+    return glyphs, w, h, lines
+
+
+def printed_numbers(lines, tracking_no):
+    marks = {m[1].upper() for line in lines for m in NUMBER.finditer(line)}
+    # Bare numeric strings can also be order or SKU identifiers.
+    compact = ("".join(t.split()) for t in lines)
+    plain = {t.upper() for t in compact if is_valid_tracking_no(t) and
+             (re.match(r"[A-Za-z]", t) or t == tracking_no)}
+    return marks, plain
+
+
+def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False,handoff=None,verified_digest="",initial=False):
+    from .mdparse import has_detail_notice,DETAIL_NOTICE
+    from .image_xps import extract_page_images_with_names, has_image_reference, markup_bytes
+    from .waybill_numbers import check_ocr_fields, compare_page, reuse_decision
+    markup = markup_bytes(xml)
+    has_images = has_image_reference(markup)
+    page = visible_page(xml)
+    glyphs,w,h,lines = page
     native=has_detail_notice(lines) or any(TITLE.fullmatch("".join(t.split())) for t in lines)
+    # Only defer decoding on the automatic pass over the very same bitmap.
+    detected=None
+    if not (ocr and not refresh and not native and not glyphs and images is not None
+            and len(images)==1 and reuse_decision(rec,verified_digest)):
+        detected=compare_page(rec,data,part,xml,resources,images,fill_missing=True,page=page,initial=initial)
     rec.detail={"checked":True}
-    if not glyphs and b"ImageBrush" in xml and not ocr:
+    if not glyphs and has_images and not ocr:
         rec.detail={}
-    if not native and not (ocr and b"ImageBrush" in xml) and rec.product_issue!=DETAIL_NOTICE:
+    if not native and not (ocr and has_images) and rec.product_issue!=DETAIL_NOTICE:
         return False
     # A repeated parse of an ordinary bitmap should not run a second full-page
     # OCR pass. Cache only a negative classification, never the text or image.
@@ -176,7 +222,10 @@ def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
     if ocr and not native and rec.product_issue != DETAIL_NOTICE and rec.file_sha256:
         from .ocr_engine import get_default_ocr_manager
         manager = get_default_ocr_manager()
-        revision = sha256(repr(manager.cache_identity()).encode()).hexdigest()
+        # A previous, complete local result cannot vouch for a later partial crop.
+        fields = [(i.name,i.sku,i.specification,i.quantity,i.unit) for i in rec.items]
+        revision = sha256(repr((manager.cache_identity(),fields,rec.product_issue,
+                                rec.product_source)).encode()).hexdigest()
         cache_key = (rec.file_sha256, rec.page_index, "no-detail:" + revision)
         if refresh:
             manager.cache_put(cache_key, False)
@@ -186,6 +235,8 @@ def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
         images=extract_page_images_with_names(data,part,xml,resources)
     uncertain=False
     raster=False
+    positioned=[]
+    labels=[]
     complete=True
     if ocr:
         for _,raw in images:
@@ -197,7 +248,19 @@ def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
                 continue
             # The normal ROI is insufficient for a full-page attachment or a mixed sheet.
             if (not native and im.height>=im.width*.16) or im.height>=im.width*.55:
-                extra,low=raster_lines(im)
+                if handoff and not refresh and not native and not glyphs and len(images)==1:
+                    extra,low=raster_lines(im, handoff=handoff, rec=rec)
+                else:
+                    extra,low=raster_lines(im)
+                if isinstance(extra,RasterLines):
+                    labels.extend(text for text, _, _, score in extra.rows if score >= .94)
+                if not glyphs and len(images)==1 and isinstance(extra,RasterLines):
+                    from .waybill_layout import analyze_xps_visual_hints
+                    hints=analyze_xps_visual_hints(xml,page_width=w,page_height=h)
+                    if len(hints.image_boxes)==1 and hints.full_page_image_sources and h>0:
+                        box=hints.image_boxes[0]
+                        positioned=[(t,(1000*box.y+y*box.h)/h,(1000*box.y+b*box.h)/h,s)
+                                    for t,y,b,s in extra.rows]
                 if extra:
                     lines.extend(extra)
                     raster=True
@@ -208,9 +271,19 @@ def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
     notice=has_detail_notice(lines) or rec.product_issue==DETAIL_NOTICE
     compact=["".join(t.split()) for t in lines]
     titles=[i for i,t in enumerate(compact) if TITLE.fullmatch(t)]
+    disputed=bool(labels) and check_ocr_fields(rec,labels,detected)
     if not notice and not titles:
-        if raster and complete and not uncertain and check_names(rec,lines):
+        if disputed:
+            # Return a change so background work also persists the warning.
             return True
+        if raster and complete:
+            evidence=[t for t,y,b,_ in positioned if 450<=y<b<=840] if positioned else lines
+            if not uncertain and check_names(rec,evidence):
+                return True
+            if positioned:
+                from .label_rows import reconcile
+                if reconcile(rec,positioned,uncertain=uncertain):
+                    return True
         if cache_key and complete and raster and not uncertain:
             manager.cache_put(cache_key, True)
         return False
@@ -219,21 +292,18 @@ def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
             r"^(?:收件(?:人|方|信息)?|寄件(?:人|方|信息)?|收方|寄方|收货地址|收件地址|收|寄)(?:[:：]|$)",t) for t in compact)):
         return False
     role="sheet" if sheet else "main"
-    marks={m[1].upper() for line in lines for m in NUMBER.finditer(line)}
-    # A bare tracking number must pass the carrier rules. Never use a SKU, order id or tail.
-    plain={t.upper() for t in compact if is_valid_tracking_no(t) and
-           (re.match(r"[A-Za-z]",t) or t==rec.tracking_no)}
+    marks,plain=printed_numbers(lines,rec.tracking_no)
     printed=marks|plain
-    symbols=set()
-    codes=0
+    # Pairing a detail sheet always needs the actual numbers and their count.
+    if detected is None:
+        detected=compare_page(rec,data,part,xml,resources,images)
+    printed.discard(detected.parent)
+    symbols=set(detected.symbols)
+    codes=len(detected.symbols)
     digest=sha256(xml)
     for _,raw in images:
         digest.update(sha256(raw).digest())
-        for text,fmt in decode_barcodes_from_image_bytes(raw):
-            if is_valid_tracking_no(text) or ("128" in fmt and re.fullmatch(r"[a-zA-Z0-9]{10,24}",text)):
-                codes+=1
-                symbols.add(text.strip().upper())
-    if b"Path" in xml and (xml.count(b"Path")>20 or not (printed or symbols)):
+    if not detected.matching_pair and b"Path" in markup and (markup.count(b"Path")>20 or not (printed or symbols)):
         bars=page_bars(data,rec.page_index)
         symbols.update(bars)
         codes=max(codes,len(bars))
@@ -298,8 +368,11 @@ def read(rec,data,part,xml,resources,*,ocr=False,images=None,refresh=False):
         else:
             rec.product_info="；".join(x.text or x.name for x in rec.items)
             rec.product_issue=""
-    info["valid"]=bool(valid and not uncertain and "面单来源、批次冲突" not in rec.review_reasons)
+    info["valid"]=bool(valid and not uncertain and not rec.detail_warning
+                       and "面单来源、批次冲突" not in rec.review_reasons)
     if not info["valid"] and (sheet or len(candidates)>1):
         rec.add_review_reason(BAD)
+        if rec.product_issue == DETAIL_NOTICE:
+            rec.product_issue = rec.detail_warning
     rec.detail=info
     return True

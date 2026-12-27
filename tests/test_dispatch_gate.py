@@ -52,7 +52,8 @@ def test_shipping_review_is_visible_even_when_printable(desk,tmp_path):
     assert {r.page_id for r in host.proxy_model.visible_records()}=={p["page_id"] for p in held}
     host.table_view.select_all_visible()
     assert len(host.get_selected_printable_records())==2
-    assert "待核" in host.print_selection.text()
+    assert "商品未齐 2" in host.print_selection.text()
+    assert "人工核对" not in host.print_selection.text()
 
 def test_unlinked_orders_cannot_enter_batch(desk,tmp_path):
     host,window=desk

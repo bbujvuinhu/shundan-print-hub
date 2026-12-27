@@ -74,7 +74,7 @@ def project(con, aid, now, *, restore=False):
 
 def status_text(state, repeat=False):
     return {"submitting":"正在提交","submitted":"已提交(补打)" if repeat else "已提交",
-            "confirmed":"已确认出纸","unknown":"出纸结果未知，待人工核对",
+            "confirmed":"已确认出纸","unknown":"出纸结果未知，请先看纸卷",
             "failed":"未提交，请重新预览"}.get(state,"待打印")
 
 

@@ -113,7 +113,7 @@ def stage(src,folder,data):
         (base/"models"/NAME).write_bytes(data)
         config.write_text(txt.replace(OLD,NAME),"utf8")
         exe=target/OCR_WORKER_EXE_NAME
-        if not checked(exe.read_bytes(),"b6299993ab3c7a7acaf9301e2b0dc79432859859521010410fa41d912e9a93a6"):
+        if not checked(exe.read_bytes(),"e8e0cb01c5513b3f43b259872ef99273fe1657c79cb1ac1a29692babd6e1978f"):
             raise Unavailable("随包引擎版本不匹配")
         return tmp,exe
     except BaseException:
@@ -238,7 +238,7 @@ def bench(exe,tests,guard):
             for payload,expected in tests:
                 guard()
                 reply=worker.send_command(payload)
-                if not reply.get("ok"):raise Unavailable("引擎无法加载或推理超时")
+                if not reply.get("ok"):raise Unavailable("引擎无法加载或推理超时，请空闲时重试")
                 if not first:first=max(1,round((time.perf_counter()-start)*1000))
                 results.append(([k["text"] for k in reply["items"]],expected))
             times.append(round((time.perf_counter()-start)*1000))

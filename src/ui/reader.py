@@ -8,10 +8,23 @@ from uuid import uuid4
 from time import monotonic
 from weakref import ref as weakref
 
-from PySide6.QtCore import QObject,QTimer,Qt,QModelIndex
+from PySide6.QtCore import QObject,QTimer,Qt,QModelIndex,Signal
 from PySide6.QtWidgets import QComboBox,QPlainTextEdit,QPushButton,QSizePolicy
 from .. import reader as core,runtime,reading_memory as memory
 from .queue_side import row,action
+
+
+def quick_images(rows):
+    """One crop may help multiple pages. Count the actual filtered request."""
+    sent=sum(d.batch_crops for d in rows if d.attempts)
+    cached=sum(d.batch_crops for d in rows if d.cache_hits and not d.attempts)
+    covered=sum(d.batch_image for d in rows)
+    text=f"附图核对 {sent} 张"
+    if cached:
+        text+=f" · 缓存 {cached} 张"
+    if covered and covered!=sent+cached:
+        text+=f"，覆盖 {covered} 页"
+    return text
 
 
 def owner(r):
@@ -81,7 +94,12 @@ def outcome(d,readonly=False):
     if "已有回执" in d.reason:return "待核对","未重发","gold"
     if re.search("归属|未匹配",d.reason):return "待核对","未改","gold"
     if d.skipped:return "已跳过","未改","gold"
-    source="缓存" if d.cloud_token and not d.attempts else "云端" if d.cloud_token else "参考" if "参考" in d.method else "本机"
+    if d.rechecked and d.changed:return "识别完成","原件核对一致","green"
+    if d.expanded and d.changed:return "识别完成","本机补行","green"
+    if d.batch_image and d.blocked:return "待核对","合并未采纳","gold"
+    source="参考" if "参考" in d.method else "本机"
+    if d.cloud_token:
+        source="缓存" if (d.batch_cached if d.batch_image else not d.attempts) else "云端"
     if d.blocked:
         return ("本机补齐" if d.changed and not d.reason else "待核对" if d.reason else "本机核对"),"未调用","gold"
     if d.attempts and not d.cloud_token:
@@ -89,7 +107,7 @@ def outcome(d,readonly=False):
     if d.reason:return "未读全",("部分补充" if d.changed else source),"gold"
     if readonly:return "识别完成","仅查看","green"
     if d.memory:return "识别完成","本店记忆" if d.changed else "本店确认","green"
-    if d.method=="本地" and not d.changed:return "识别完成","沿用记录","green"
+    if d.method in ("本地","沿用记录") and not d.changed:return "识别完成","沿用记录","green"
     return "识别完成",source+("补齐" if d.changed else "核对"),"green"
 
 
@@ -105,10 +123,13 @@ def response(d,rec):
 
 
 class Reader(QObject):
+    quick_progress=Signal(object,int,int)
+
     def __init__(self,w):
         super().__init__(w)
         self.w=w
         self.db=w.history_db
+        self.quick_progress.connect(self.progress_note)
         core.install(self.db)
         self.job=""
         self.cancel=Event()
@@ -177,6 +198,13 @@ class Reader(QObject):
                 s.fix.hide()
                 self.remember.hide()
                 self.note("原件在当前筛选外，请切回后再修改")
+
+    def quick(self,ids):
+        self.start(ids,core.Query(quick=True))
+
+    def progress_note(self,stop,n,images):
+        if self.job and self.cancel is stop and not stop.is_set() and self.targets:
+            self.note(f"整批快读 · 本机 {n}/{len(self.targets)} 张 · 待核裁片 {images} 张")
 
     def three(self,ids,fill=False):
         self.start(ids,core.Query(fill=fill,bill=("运单号","地址"),three=True))
@@ -413,12 +441,17 @@ class Reader(QObject):
         offset=len(self.results)
         total=len(self.targets)
         self.note(("正在撤销" if self.undo_mode else "正在识别")+f"　{offset} / {total} 张")
-        part=self.targets[offset:offset+24]
+        part=self.targets if self.q.quick else self.targets[offset:offset+24]
         if not part or self.cancel.is_set():
             self.finish()
             return
         q,ref,cancel,api,token,undo=self.q,self.ref,self.cancel,self.api,self.token,self.undo_mode
         def work():
+            if q.quick:
+                from ..quick_read import scan
+                def progress(n,m):
+                    if n==total or n%5==0 or total<5:self.quick_progress.emit(cancel,n,m)
+                return scan(part,api,token,cancel,self.db,progress)
             out=[]
             for r,ver,unique in part:
                 if cancel.is_set():break
@@ -444,7 +477,7 @@ class Reader(QObject):
         return bool(w.table_model.mutations_paused or flow.locked or flow.snapshot is not None
                     or (h and (h.print_job or h.previewing)) or getattr(w,"_printing",False))
 
-    def accept_external(self,versions,method):
+    def accept_external(self,versions,method,*,observations=None):
         """An older, separately authorized entry still uses the same write/undo fence."""
         op=uuid4().hex
         changed=[]
@@ -456,11 +489,17 @@ class Reader(QObject):
             try:
                 with self.db.batch_transaction() as c:
                     core.goods_review.verified(self.db,ver)
+                    proof = (observations or {}).get(ver.page_id)
+                    if proof and not proof.current(c):
+                        continue
+                    origin = "本机版式 · 原图复读一致" if proof and proof.local else method
                     final,why=core.combine(r.items,[core.Line(item,"")],core.NAMES)
                     if why or not final or any(not it.quantity for it in final):continue
                     d=core.Decision(r.page_id,r.tracking_no[-4:],ver,core.fingerprint(r),
-                        evidence=[method,item.text],proposed=final,method=method,source_stat=core.version(r.source_path))
+                        evidence=[origin,item.text],proposed=final,method=origin,source_stat=core.version(r.source_path))
                     rec=core.write(self.db,c,op,d,r)
+                    if proof:
+                        proof.remember(c,rec)
                 changed.append(rec)
             except Exception:continue
         if changed:
@@ -513,12 +552,20 @@ class Reader(QObject):
         if token!=self.job:return
         if self.cancel.is_set():return self.finish()
         offset=len(self.results)
+        if self.q.quick and len(result)!=len(self.targets)-offset:
+            return self.finish(error=True)
+        tail=result[24:] if self.q.quick else []
+        if tail:result=result[:24]
         if (not result or [d.pid for d in result]!=[r.page_id for r,_,_ in self.targets[offset:offset+len(result)]]):
             return self.finish(error=True)
         for d in result:
             r=self.w.table_model.get_record(d.pid)
             if not r or core.fingerprint(r)!=d.stamp:
                 d.reject("面单已变化",True)
+            elif d.cloud_token and d.cloud_token!=getattr(self.api,"reading_token",None):
+                d.cloud_token=None
+                d.cloud_status="授权已撤销，响应未采纳"
+                d.reject("授权已撤销",True)
             elif self.q.three and not d.failed and not d.skipped and (
                     (d.ver and not self.db.document_page_matches(d.ver)) or
                     (r.tracking_no and sum(owner(x)==owner(r) for x in self.w.records)!=1)):
@@ -543,6 +590,7 @@ class Reader(QObject):
             else:marks.pop(d.pid,None)
         self.w.table_view.viewport().update()
         if len(self.results)>=len(self.targets):self.finish()
+        elif self.q.quick:QTimer.singleShot(1,self,lambda:self.commit_chunk(token,tail))
         else:QTimer.singleShot(1,self,self.schedule)
 
     def failed(self,jid,kind,why):
@@ -624,14 +672,23 @@ class Reader(QObject):
         self.check.setText("查看疑点" if any(re.search("冲突|不一致|归属|未匹配",x.reason) for x in rows) else "查看未识别")
         self.check.setVisible(bool(pending) and not self.undo_mode)
         if not self.undo_mode and rows and not error and not self.cancel.is_set():
-            if total==1:
+            if self.q.quick:
+                posted=sum(d.attempts for d in rows)
+                responses=sum(d.responses for d in rows)
+                cached=any(d.cache_hits for d in rows)
+                msg=(f"整批快读 {len(rows)} 张 · 请求 {posted} 次 · 响应 {responses} 次 · {quick_images(rows)}"
+                     + f" · 补充 {changed} 张 · 待核 {pending} 张")
+                if not posted and not cached and pending and not self.token:
+                    msg+=" · 仅本机，联网需在识别设置授权"
+            elif total==1:
                 msg=rows[0].trace()+" · "+rows[0].cloud_status+" · "+msg
             else:
                 ok=sum(bool(d.cloud_token and d.attempts) for d in rows)
-                cached=sum(bool(d.cloud_token and not d.attempts) for d in rows)
+                cached=sum(bool(d.cache_hits) for d in rows)
                 failed_cloud=sum(bool((d.attempts or d.cache_hits) and not d.cloud_token) for d in rows)
+                local=sum(not (d.attempts or d.cache_hits) for d in rows)
                 msg=f"请求 {sum(d.attempts for d in rows)} 次 · 响应 {sum(d.responses for d in rows)} 次 · "+msg
-                msg+=f" · 云端通过 {ok} 张 · 未采纳 {failed_cloud} 张 · 缓存 {cached} 张 · 未调用 {len(rows)-ok-cached-failed_cloud} 张"
+                msg+=f" · 云端通过 {ok} 张 · 未采纳 {failed_cloud} 张 · 缓存 {cached} 张 · 未调用 {local} 张"
         self.note(msg)
         self.w.lbl_status_left.setToolTip(msg+f"　跳过 {skipped}　失败 {failed}")
         assistant=getattr(self.w.side,"assistant",None)

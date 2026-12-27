@@ -4,7 +4,7 @@ from PySide6.QtCore import QAbstractTableModel,QDate,QModelIndex,Qt,QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView,QComboBox,QDateEdit,QFrame,QHeaderView,
     QLabel,QLineEdit,QStackedWidget,QTableView,QVBoxLayout,QWidget,QSizePolicy)
-from .. import book, runtime, book_local, book_scan
+from .. import book, runtime, book_local, book_scan, quantities
 from threading import Event
 from ..models import original_caption
 from .queue_side import action,row
@@ -19,6 +19,8 @@ def caption(text,role="secondary"):
 
 class Lines(QAbstractTableModel):
     labels=("首打时间","店铺","快递","运单号","商品 / 规格","件数","补打","状态","发货时间","批次")
+    quantity_label="件数"
+    quantity_width=50
     def __init__(self,parent):
         super().__init__(parent)
         self.data_rows=[]
@@ -27,7 +29,7 @@ class Lines(QAbstractTableModel):
     def columnCount(self,p=QModelIndex()):return len(self.labels)
     def headerData(self,i,d,role):
         if d==Qt.Horizontal:
-            if role==Qt.DisplayRole:return self.labels[i]
+            if role==Qt.DisplayRole:return self.quantity_label if i==5 else self.labels[i]
             if role==Qt.TextAlignmentRole:return int(Qt.AlignVCenter|(Qt.AlignRight if i in (5,6) else Qt.AlignLeft))
 
     def data(self,index,role):
@@ -35,8 +37,14 @@ class Lines(QAbstractTableModel):
         j=index.column()
         r=self.data_rows[index.row()]
         if role in (Qt.DisplayRole,Qt.ToolTipRole):
+            if j==4 and r.get("quantity_issue"):
+                return r["quantity_issue"] if role==Qt.ToolTipRole else "旧单数量待核 · 看原件更正"
+            if j==5:
+                if not r["qty"]:return "—"
+                if self.quantity_label=="件数":return str(r["qty"])
+                return quantities.text(quantities.goods(r["goods"]))
             return (r["at"][5:] or "—",r["shop"] or "—",r["carrier"] or "—",r["tracking"] or original_caption(r["pid"],r.get("page")),
-                    book.detail(r["goods"]),str(r["qty"] or "—"),str(r["count"] or "—"),r["state"],
+                    book.detail(r["goods"]),None,str(r["count"] or "—"),r["state"],
                     r["sent"][5:] or "—",r["wave"] or r["run"])[j]
         if role==Qt.TextAlignmentRole:return int(Qt.AlignVCenter|(Qt.AlignRight if j in (5,6) else Qt.AlignLeft))
         if role==Qt.ForegroundRole:
@@ -103,6 +111,7 @@ class Book(QWidget):
             self.quick.append(b)
         self.search=QLineEdit()
         self.search.setPlaceholderText("单号、店铺、商品、批次")
+        self.search.setToolTip("按单号、店铺、货号、品名、规格或批次查询")
         self.search.setClearButtonEnabled(True)
         h.addWidget(self.search,1)
         self.excel=action(h,"导出当前结果",lambda:self.export("xlsx"),True)
@@ -203,8 +212,14 @@ class Book(QWidget):
 
     def resizeEvent(self,e):
         super().resizeEvent(e)
+        self.fit_columns()
+
+    def fit_columns(self):
         tight=self.width()<1090
-        for i,width in enumerate([126,75,60,162,180,50,50,80,126,95]):
+        qty=self.model.quantity_width
+        widths=([110,48,50,138,180,qty,46,70,110,95] if self.width()<720 and qty>50 else
+                [126,75,60,162,180,qty,50,80,126,95])
+        for i,width in enumerate(widths):
             self.table.setColumnWidth(i,width)
         self.table.setColumnHidden(9,tight)
         self.table.setColumnHidden(8,tight and not self.axis.currentIndex())
@@ -325,7 +340,8 @@ class Book(QWidget):
         self.scan_job=jobs.submit_dispatch(lambda:book_scan.read_one(self.db,aid,stop))
 
     def filter_caption(self,summary):
-        self.period_label.setText(summary+f"　·　本批首打 {self.totals['printed']} 包 / 有明细 {self.totals['goods']} 件")
+        first=[r for r in self.rows if r["printed"] and (not self.run or r["run"]==self.run)]
+        self.period_label.setText(summary+f"　·　本批首打 {self.totals['printed']} 包 / 有明细 {quantities.text(book.amounts(first))}")
 
     def scan_result(self,jid,kind,result):
         if self.closing or not self.scan_job or jid!=self.scan_job:return
@@ -440,31 +456,44 @@ class Book(QWidget):
         self.rows=book.select(scope,a,b,"sent" if shipped else "at",self.search.text())
         self.model.beginResetModel()
         self.model.data_rows=self.rows
+        all_qty=book.amounts(self.rows)
+        sent_qty=book.amounts(self.rows,sent=True)
+        self.model.quantity_label="件数" if quantities.standard(all_qty) else "数量"
+        width=50 if quantities.standard(all_qty) else (96 if len(all_qty)>1 else 74)
         self.model.endResetModel()
+        if self.model.quantity_width!=width:
+            self.model.quantity_width=width
+            self.fit_columns()
         self.table.scrollToTop()
         self.table.setColumnHidden(8,self.width()<1090 and not shipped)
         self.table.setColumnHidden(0,self.width()<1090 and shipped)
         self.totals=t=book.counts(self.rows,self.run)
         for i,title in enumerate(("其中已打印","待发","期间已发","已发商品","缺件数") if shipped else
                                  ("首打","待发","其中已发","已发商品","异常或缺件数")):
-            self.labels[i].setText(title)
+            self.labels[i].setText(title if quantities.standard(all_qty) else title.replace("件数","数量"))
             self.labels[i].setVisible(i!=1 or not shipped)
             self.figures[i].setVisible(i!=1 or not shipped)
         for val,key,unit in zip(self.figures,("printed","pending","sent","units","excluded"),("包","包","包","件","行")):
-            val.setText(f"{t[key]} {unit}")
+            value=f"{t[key]} {unit}"
+            if key=="units":
+                value=quantities.text(sent_qty,"待核" if t["sent"] else "—")
+                val.setWordWrap(len(value)>14)
+                val.setToolTip(value)
+                val.setStyleSheet("color:#057A72;font-weight:600;font-size:"+("14px" if len(value)>6 else "18px"))
+            val.setText(value)
         self.scope="  ·  ".join(x for x in (self.axis.currentText(),(a+(" 至 "+b if a!=b else "")) or "全部日期",self.search.text()) if x)
         self.period_label.setText(("开始日期应早于或等于截止日期" if a>b else
-            f"{self.scope[:62]}    /    {len(self.rows)} 行，关联补打 {t['repeat']} 次，不增加包件    ·    缺件数仍计包，异常不计"))
+            f"{self.scope[:62]}    /    {len(self.rows)} 行，可核 {quantities.text(all_qty,'—')}，关联补打 {t['repeat']} 次，不增加包数    ·    缺明细仍计包，异常不计"))
         if self.run:
             good=[r for r in self.rows if not r["issue"] and r["printed"] and r["run"]==self.run]
             missing=sum(not r["goods"] for r in good)
             other=sum(bool(r["issue"] or not r["printed"]) for r in self.rows)
-            units=sum(r["qty"] for r in good)
+            units=quantities.text(book.amounts(good),"待核" if good else "—")
             self.scope="本批 "+self.run
-            self.period_label.setText(f"本批首打 {len(good)} 包 / {units} 件　商品待补 {missing} 包　补打 {t['repeat']} 次　待核 {other} 页　·　{self.run}")
-            self.period_label.setToolTip("点击全簿恢复全部日期和批次。未成功或待核页留在工作台，请核实后处理。")
+            self.period_label.setText(f"本批首打 {len(good)} 包 / {units}　商品待补 {missing} 包　补打 {t['repeat']} 次　单据待核 {other} 页　·　{self.run}")
+            self.period_label.setToolTip(self.period_label.text()+"\n商品待补表示明细空白，可核对原件。单据待核请先核对回执或归属。点全簿查看所有批次。")
         else:
-            self.period_label.setToolTip("")
+            self.period_label.setToolTip(self.period_label.text())
         self.excel.setEnabled(bool(self.rows))
         self.txt.setEnabled(bool(self.rows))
         self.details()
@@ -483,15 +512,26 @@ class Book(QWidget):
             run=self.run or (next(iter(selected)) if len(selected)==1 else "")
             self.supplement.setVisible(bool(run and runtime.formal() and any(
                 r["run"]==run and book_scan.eligible(r) for r in self.cached)))
-        self.send.setEnabled(any(r["state"]=="待发" for r in rows))
+        self.send.setEnabled(any(r["state"]=="待发" for r in rows) and not any(r.get("quantity_issue") for r in rows))
         self.reverse.setEnabled(any(r["state"]=="已发" for r in rows))
         self.show_page.setEnabled(len(rows)==1 and bool(rows[0]["file"]))
         missing=len(rows)==1 and not rows[0]["goods"] and rows[0]["state"]=="待发"
-        self.show_page.setText("看原件 / 补录" if missing else "看原件")
+        self.show_page.setText("看原件 / 核数" if len(rows)==1 and rows[0].get("quantity_issue") else
+                               "看原件 / 补录" if missing else "看原件")
+        self.show_page.setToolTip("待发可补录商品。独立已发行须确认后才可更正，保留原发货时间。锁定批次只读。")
         text="暂无匹配记录，可更换日期或清空搜索。" if not self.rows else "单击选行，双击看原件。按住 Ctrl 或 Shift 多选。登记仅写本机，锁定批次须整批选择。"
         if len(rows)==1:
             r=rows[0]
             text=f"{r['tracking'] or r['pid']}　{r['wave']}  {book.detail(r['goods'])}　{r['proof']} ×{r['copies']} 份　{r['run']}　首打 {r['at'] or '—'}"
+            if r.get("quantity_issue"):
+                text=r["quantity_issue"]+"。该包商品暂不计数，请看原件并整单更正。"+text
+            elif r["batch"]:
+                text="装箱批次已锁定，只可核对原件。"+text
+            elif r["sent"]:
+                text=("可核对原件并更正明细，保留发货日期。" if book_local.registered_entry(r)
+                      else "已发记录受保护，只可核对原件。")+text
+            for method,stamp,_,after in reversed(r["changes"]):
+                text+=f"　{method} {stamp} {book.detail(after)}"
             for when,bid,n,proof in r["history"][::-1]:
                 text+=f"　补打 {when} ×{n} 份 {bid}"
             for kind,stamp in r["log"][::-1]:text+=f"　{kind} {stamp}"
@@ -517,7 +557,7 @@ class Book(QWidget):
             self.info.setText("原页已缺失或版本变化，无法回查。")
             return
         self.w.switch_page(0)
-        self.w.side.original(r["pid"],ledger=True,entry=r if book_local.eligible(r) else None)
+        self.w.side.original(r["pid"],ledger=True,entry=r)
 
     def export(self,ext):
         try:

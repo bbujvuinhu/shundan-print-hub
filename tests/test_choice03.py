@@ -91,3 +91,29 @@ def test_winrt_cannot_supply_goods(tmp_path,monkeypatch):
     monkeypatch.setattr(image_xps,"_run_adaptive_roi_ocr",windows)
     record=mdparse.parse_file(path,enable_ocr=True)[0]
     assert called and not record.items and "Windows OCR" in record.product_issue
+
+
+def test_frozen_lookup_ignores_old_worker_and_reuses_only_verified_model(tmp_path, monkeypatch):
+    """Do not launch a worker in a stale inherited directory, even on fallback."""
+    import sys
+    current, old = tmp_path/"new"/"ocr_pack", tmp_path/"old"/"ocr_pack"
+    for pack in (current, old):
+        pack.mkdir(parents=True)
+        (pack/oe.OCR_WORKER_EXE_NAME).write_bytes(b"fixture only, never launch")
+    monkeypatch.setattr(oe, "get_exe_dir", lambda: current.parent)
+    monkeypatch.setattr(oe, "get_app_dir", lambda: old.parent)
+    monkeypatch.setattr(oe, "missing_media", lambda: False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("SHUNDAN_OCR_PACK_DIR", str(old))
+    assert oe.find_ocr_pack_worker() == (current, current/oe.OCR_WORKER_EXE_NAME)
+    good = b"synthetic detector"
+    monkeypatch.setattr(c, "MODEL_SIZE", len(good))
+    monkeypatch.setattr(c, "MODEL", hashlib.sha256(good).hexdigest())
+    monkeypatch.setattr(c, "fetch", lambda stop: pytest.fail("must stay offline"))
+    (tmp_path/c.NAME).write_bytes(b"x"*len(good))
+    (current/c.NAME).write_bytes(good)
+    assert c.model(tmp_path, Event()) == (good, "随包轻量模型校验通过")
+    (current/oe.OCR_WORKER_EXE_NAME).unlink()
+    assert oe.find_ocr_pack_worker() == (None, None)
+    with pytest.raises(c.Unavailable, match="随包"):
+        c.model(tmp_path, Event())

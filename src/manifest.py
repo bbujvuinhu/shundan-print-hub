@@ -11,7 +11,7 @@ import json
 import re
 import uuid
 
-from . import runtime, queue_metrics
+from . import runtime, queue_metrics, quantities
 from .dispatch import _workbook, _save_book, digest, dump, positive
 
 
@@ -27,7 +27,8 @@ def shop(line):
 
 
 def describe(line):
-    return "、".join(f"{name} {spec} × {qty or '待核'}" for _,_,name,_,spec,_,qty in line.items) or "缺明细"
+    return "、".join(f"{name} {spec} × {str(qty)+quantities.unit_at(line,i) if qty else '待核'}"
+                    for i,(_,_,name,_,spec,_,qty) in enumerate(line.items)) or "缺明细"
 
 
 def page(line, seq, reason=""):
@@ -39,15 +40,17 @@ def page(line, seq, reason=""):
         if not reason and (not name or not positive(qty) or any(str(a or "") != b for a,b in zip(values,fields))):
             reason = "商品或数量依据不足"
         if name and not reason:
+            units = getattr(line, "item_units", ())
+            unit = safe(units[j]) if j < len(units) else ""
             goods.append(dict(platform=fields[0], shop=fields[1], name=fields[2], sku=fields[3],
-                              spec=fields[4], qty=int(qty), row=j+1))
+                              spec=fields[4], qty=int(qty), row=j+1, unit=unit or "件"))
     if not reason and (not goods or sum(x["qty"] for x in goods) != line.quantity):
         reason = "缺少可核商品行"
     if not reason and line.split and not line.orders:
         reason = "分拆缺少逐包装入依据"
     if not reason and len(goods)>1 and not line.orders:
         keys = [(g["sku"],g["name"],g["spec"]) for g in goods]
-        if len(set(keys))!=len(keys):
+        if len(set(keys))!=len(keys) and getattr(line, "checked_total", None) != line.quantity:
             reason = "同页重复商品行，需核对装入件数"
     return dict(seq=seq, pid=line.pid, version=line.version[0], file=line.version[3],
                 page=line.version[4], tail=line.tail, wave=safe(line.batch), source=safe(line.source),
@@ -66,6 +69,17 @@ def plan(records, settings):
                 pages=pages, other=excluded, hidden=getattr(first, "_outside", 0))
 
 
+def approved_page(p, seq, *, trial_copy=False):
+    """The manifest and successful first-print evidence must use the same reviewed goods."""
+    reason = p.line.issue
+    if p.parent or p.risk[1] or trial_copy:
+        reason = "补打不新增备货"
+    elif p.version[1] == "failed":
+        # Discard only the previous attempt's status, retaining any actual goods issue.
+        reason = p.line.retry_issue
+    return page(p.line, seq, reason)
+
+
 def freeze(con, run, records, settings, trial=False, *, approval=None):
     if trial == runtime.formal():
         raise PermissionError("打印清单与会话不一致")
@@ -76,11 +90,7 @@ def freeze(con, run, records, settings, trial=False, *, approval=None):
         pages=[]
         for seq,p in enumerate(approval.pages,1):
             if p.line:
-                reason = "补打不新增备货" if p.parent or p.risk[1] or (trial and getattr(records[seq-1],"_trial","")) else p.line.issue
-                # A known no-send can be retried from the queue after review.
-                if p.version[1]=="failed" and not p.parent and not p.risk[1]:
-                    reason = ""
-                pages.append(page(p.line,seq,reason))
+                pages.append(approved_page(p,seq,trial_copy=trial and getattr(records[seq-1],"_trial","")))
             else:
                 pages.append(dict(seq=seq,pid=p.pid,version=p.version[0],file=p.identity[0],
                     page=p.identity[1],tail=p.identity[4][-4:],wave="",source="",shop="",
@@ -136,13 +146,28 @@ def _reason(attempt, batch):
     return "结果未明，请查打印记录"
 
 
+def _groups(pages):
+    groups={}
+    for p in pages:
+        for item in p["goods"]:
+            key=tuple(item[k] for k in ("platform","shop","sku","name","spec"))+(item.get("unit") or "件",)
+            # A lone name, an unscoped shop or unknown SKU/spec is only a page-local fact.
+            if not key[0] or not key[1] or not (key[2] or key[4]):
+                key+=(p["pid"],item["row"])
+            group=groups.setdefault(key,dict(item,units=0,positions=[],local=len(key)>6))
+            group["units"]+=item["qty"]
+            if not group["positions"] or group["positions"][-1]!=p["seq"]:
+                group["positions"].append(p["seq"])
+    return sorted(groups.values(),key=lambda g:-g["units"])
+
+
 def summarize(facts, batch=None):
     trial = batch is None
     attempts = {} if trial else {a["page_id"]:a for a in batch["attempts"]}
     if not trial and ([p["pid"] for p in facts["pages"]] != batch["locked_page_ids"] or
                       len(attempts)!=len(facts["pages"])):
         raise ValueError("回执页序不完整，暂停核算")
-    counted, rejected, groups = [], [], {}
+    counted, rejected = [], []
     states=Counter()
     for p in facts["pages"]:
         if trial:
@@ -159,15 +184,7 @@ def summarize(facts, batch=None):
             rejected.append(dict(p,reason=reason,status=status))
             continue
         counted.append(dict(p,status=status))
-        for item in p["goods"]:
-            key=tuple(item[k] for k in ("platform","shop","sku","name","spec"))
-            # A lone name, an unscoped shop or unknown SKU/spec is only a page-local fact.
-            if not key[0] or not key[1] or not (key[2] or key[4]):
-                key+=(p["pid"],item["row"])
-            group=groups.setdefault(key,dict(item,units=0,positions=[],local=len(key)>5))
-            group["units"]+=item["qty"]
-            if not group["positions"] or group["positions"][-1]!=p["seq"]:
-                group["positions"].append(p["seq"])
+    groups=_groups(counted)
     if trial:
         title="模拟完成"
     elif states["已提交"]+states["人工确认"]==len(facts["pages"]):
@@ -182,10 +199,10 @@ def summarize(facts, batch=None):
         title="未提交成功"
     excluded=rejected+facts["other"]
     return dict(trial=trial,title=title,paper=facts["paper"],copies=facts["copies"],bills=facts["bills"],
-                pages=counted,groups=sorted(groups.values(),key=lambda g:-g["units"]),excluded=excluded,
+                pages=counted,groups=groups,excluded=excluded,
                 planned=len(facts["pages"]),hidden=facts["hidden"],states=dict(states),
                 sheets=(states["模拟"]+states["已提交"]+states["人工确认"])*facts["copies"],
-                units=sum(g["units"] for g in groups.values()))
+                units=sum(g["units"] for g in groups))
 
 
 def load(db,run):
@@ -205,6 +222,37 @@ def load(db,run):
         if not trial and not batch:
             raise ValueError("缺少对应批次")
         return dict(summarize(facts,batch),run=run,time=stamp.replace("T"," "))
+
+
+def current(db, frozen):
+    """Apply only addenda to the matching first receipt. load() stays immutable."""
+    if frozen["trial"]:
+        return frozen
+    from . import book
+    corrected = {(r["pid"],r["seq"],r["file"],r["page"]):r for r in book.snapshot(db)
+                 if r["run"]==frozen["run"] and not r["issue"] and not r["batch"]
+                 and (r["changes"] or r.get("retry_missing") or r.get("quantity_issue"))}
+    if not corrected:
+        return frozen
+    pages, excluded, changes = [], [], []
+    for p in frozen["pages"] + frozen["excluded"]:
+        r = corrected.get((p["pid"],p.get("seq"),p.get("file"),p["page"]))
+        if (not r or p.get("status") not in ("已提交","人工确认")
+                or p["reason"]=="补打不新增备货" or p.get("lock")):
+            (excluded if p["reason"] else pages).append(p)
+            continue
+        goods = [dict(g, row=i, platform=g.get("platform",r["platform"]), shop=g.get("shop",r["shop"]),
+                      sku=g.get("sku",""), spec=g.get("spec","")) for i,g in enumerate(r["goods"],1)]
+        changes.extend((p["seq"],*change) for change in r["changes"])
+        if goods:
+            pages.append(dict(p, goods=goods, reason=""))
+        else:
+            excluded.append(dict(p, goods=[], reason=r.get("quantity_issue") or "重试凭据缺件数，请核原件补录"))
+    pages.sort(key=lambda p:p["seq"])
+    groups = _groups(pages)
+    return dict(frozen, pages=pages, excluded=excluded, groups=groups,
+                units=sum(g["units"] for g in groups), changes=changes, original_units=frozen["units"],
+                original_amounts=quantities.grouped(frozen))
 
 
 def shipment(db,report):
@@ -238,35 +286,61 @@ def shipment(db,report):
 
 
 def export(db,report,path):
-    if report!=load(db,report["run"]):
+    frozen=load(db,report["run"])
+    effective=current(db,frozen)
+    if report!=frozen and report!=effective:
         raise ValueError("回执已变，请重新打开清单")
+    report=effective
     target=runtime.local(path)
     if target.suffix.lower()!=".xlsx" or target.exists():
         raise ValueError("请使用新的 .xlsx 文件名")
     book,sheet,add=_workbook()
     head=["平台","店铺","商品编码","商品名","规格"]
-    summary=sheet("备货汇总",[*head,"件数","包数","出纸序号","口径"])
-    details=sheet("逐页明细",["出纸序号","行","原批","尾号","原页","来源",*head,"件数","回执"])
+    amounts=quantities.grouped(report)
+    label="件数" if quantities.standard(amounts) else "数量"
+    summary=sheet("备货汇总",[*head,label,"包数","出纸序号","口径","单位"])
+    details=sheet("逐页明细",["出纸序号","行","原批","尾号","原页","来源",*head,label,"回执","单位"])
     missed=sheet("未计入",["出纸序号","店铺","原批","尾号","原页","原因"])
     notes=sheet("口径",["项目","记录"])
     notes.column_dimensions["B"].width=64
     missed.column_dimensions["F"].width=38
     for g in report["groups"]:
         add(summary,[g["platform"],g["shop"],g["sku"],g["name"],g["spec"],g["units"],len(g["positions"]),
-                     "、".join(map(str,g["positions"])),"仅本行" if g["local"] else report["title"]])
+                     "、".join(map(str,g["positions"])),"仅本行" if g["local"] else report["title"],g.get("unit") or "件"])
     for p in report["pages"]:
         for x in p["goods"]:
             add(details,[p["seq"],x["row"],p["wave"],p["tail"],p["page"],p["source"],
-                         x["platform"],x["shop"],x["sku"],x["name"],x["spec"],x["qty"],p["status"]])
+                         x["platform"],x["shop"],x["sku"],x["name"],x["spec"],x["qty"],p["status"],x.get("unit") or "件"])
     for p in report["excluded"]:
         add(missed,[p["seq"] or "未选入",p["shop"],p["wave"],p["tail"],p["page"],p["reason"]])
     for label,value in [("批次",report["run"]),("时间",report["time"]),("结果",report["title"]),
-                        ("分店统计项数",len(report["groups"])),("备货件数",report["units"]),("提交或模拟张数",report["sheets"]),
+                        ("分店统计项数",len(report["groups"])),(quantities.column(amounts,"备货件数","备货"),report["units"]),("提交或模拟张数",report["sheets"]),
                         ("设置",report["paper"]),("范围外页",report["hidden"]),("发货",shipment(db,report)),
                         ("说明","序号按单份授权顺序。多份和补打不增加备货，提交不能证明实物出纸。")]:
         add(notes,[label,value])
+    if len(amounts)>1:
+        add(notes,["分单位数量",quantities.text(amounts)])
+        add(notes,["数量说明","合计仅保留原数值，不同单位不换算。"])
+    if "original_units" in report:
+        original_amounts=report["original_amounts"]
+        add(notes,[quantities.column(original_amounts,"印时件数","印时"),frozen["units"]])
+        if len(original_amounts)>1:
+            add(notes,["印时分单位数量",quantities.text(original_amounts)])
+        add(notes,["印后口径","汇总及逐页明细使用发货簿当前明细，印时记录另列，勿重复相加"])
+        original=sheet("印时明细",["出纸序号","商品编码","商品名","规格","件数" if quantities.standard(original_amounts) else "数量","单位","未计原因"])
+        for p in frozen["pages"]+frozen["excluded"]:
+            for g in p.get("goods") or [{}]:
+                add(original,[p["seq"],g.get("sku",""),g.get("name",""),g.get("spec",""),g.get("qty"),
+                              g.get("unit") or ("件" if g else ""),p["reason"]])
+    if report.get("changes"):
+        from .book import detail
+        journal=sheet("印后更正",["出纸序号","商品名","规格","数量","更正时间","操作","货号","单位","更正前"])
+        for seq,method,stamp,before,after in report["changes"]:
+            for g in after:
+                add(journal,[seq,g["name"],g.get("spec",""),g["qty"],stamp,method,g.get("sku",""),
+                             g.get("unit") or "件",detail(before)])
     from .desk_queue import live_notes
-    amendments=live_notes(db,report)
+    amendments=live_notes(db,report) if report["trial"] else {}
     if amendments:
         journal=sheet("印后更正",["出纸序号","商品名","规格","件数","更正时间","口径"])
         for item in sorted(amendments.values(),key=lambda x:x["seq"]):

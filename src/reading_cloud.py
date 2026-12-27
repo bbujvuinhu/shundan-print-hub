@@ -20,7 +20,7 @@ def unavailable(api):
             return "本次无密钥。重开后请在识别设置重新填入密钥并授权"
     except Exception:
         return "识别设置不可读，请检查数据目录"
-    return "未授权商品。请在识别设置勾选 AI 读写并应用，助手测试仅测文字"
+    return "未授权商品。请在识别设置勾选 AI 读写并应用。专用 OCR 授权不含右键或批量 Flash"
 
 
 def skip_reason(page,api):
@@ -65,22 +65,24 @@ def corroborate(page,api,token,stop,*,current=lambda:True):
     if (not local or word.text!=page.visible or not .90<=word.score<=1 or check.is_set()
             or not 180<=word.box[1]<865):
         return None,"",""
-    text=word.text
-    method="Flash"
-    box=""
-    if not local["qty"].isdigit():
-        # Never fill a missing quantity from a remote model alone.
-        text,coords=api.located_ocr(page.crop,cancel=check,generation=token[0])
-        validate(text,page.visible)
-        box=str(coords)
-        method="专用 OCR＋Flash"
-    elif word.score>=.95 and api.meter.status()[0].mode!=2:
+    missing_count=not local["qty"].isdigit()
+    if not missing_count and word.score>=.95 and api.meter.status()[0].mode!=2:
         return None,"",""
+    # One ordinary authorization permits one Flash verification. Located OCR
+    # stays behind the separate, explicit preview and consent action.
     if check.is_set():raise CloudError("授权失效")
     answer=api.verify(page.crop,cancel=check,generation=token[0],fast=True)
-    item=validate(text,page.visible,answer)
     if check.is_set():raise CloudError("授权失效")
-    if not local["qty"].isdigit():
+    return approved_item(page,answer),"Flash",""
+
+
+def approved_item(page,answer):
+    word=page.goods()[0]
+    missing_count=not match_line(page.visible)["qty"].isdigit()
+    item=validate(answer["line"] if missing_count else word.text,page.visible,answer)
+    if missing_count:
+        # A model alone cannot establish how many units were printed.
         item.quantity=None
+        item.unit=""
         item.text=page.visible
-    return item,method,box
+    return item

@@ -400,7 +400,7 @@ def _submit(history_db, batch_info, records, original, segments, cfg, printer_na
                     continue
                 rec.selected=False
                 rec.batch_state=item["status"]=BATCH_STATE_UNKNOWN
-                rec.print_status="出纸结果未知，待人工核对"
+                rec.print_status="出纸结果未知，请先看纸卷"
             history_db.update_batch_attempts(batch_id,attempt_updates,batch_status=BATCH_STATE_UNKNOWN,
                                              error_message=v_detail)
         history_db.update_batch_verification(

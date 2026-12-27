@@ -152,7 +152,7 @@ def import_copy(path, base, defaults):
         result = []
         for n, r in enumerate(parse_file(copy, enable_ocr=False, defer_ocr=True), 1):
             item = r.items[0] if len(r.items) == 1 else None
-            why = ("一包多款，请人工核对" if len(r.items) > 1 else
+            why = ("一包多款，未自动拆分" if len(r.items) > 1 else
                    "原件待核" if r.needs_review or r.is_duplicate or r.goods_review or r.is_multi_piece else "")
             result.append(Item(f"{digest}:{n}", r.label_wave or defaults.get("wave", ""),
                                r.shop_platform or defaults.get("platform", ""), r.shop_name or defaults.get("shop", ""),

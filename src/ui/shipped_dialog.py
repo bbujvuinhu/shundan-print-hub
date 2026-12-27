@@ -26,7 +26,7 @@ class Rows(QAbstractTableModel):
             return
         if role in (Qt.ItemDataRole.DisplayRole,Qt.ItemDataRole.ToolTipRole):
             return str(self.rows[index.row()][index.column()])
-        if role==Qt.ItemDataRole.TextAlignmentRole and self.header[index.column()]=="件数":
+        if role==Qt.ItemDataRole.TextAlignmentRole and self.header[index.column()] in ("件数","数量"):
             return Qt.AlignmentFlag.AlignRight|Qt.AlignmentFlag.AlignVCenter
 
 
@@ -56,7 +56,7 @@ class TodayDialog(QDialog):
         self.headline=caption("核对已发登记与批次明细",title=True)
         root.addWidget(self.scope)
         root.addWidget(self.headline)
-        root.addWidget(caption("依据　批次记录中的整批「已发」事件及锁定明细。按本机日期、平台、店铺和订单号去重，逐包累计装入件数。"))
+        root.addWidget(caption("按本机发货日期统计有效登记。锁定批次用装箱明细，独立包裹用发货簿最新明细。印后更正归原登记日。"))
         self.tools=QHBoxLayout()
         root.addLayout(self.tools)
         self.kind=QComboBox()
@@ -113,7 +113,7 @@ class TodayDialog(QDialog):
         self.drill_key=""
         self.find.clear()
         self.kind.setCurrentIndex(0)
-        self.kind.setItemText(0,f"商品汇总（{len(s.goods)} 款）")
+        self.kind.setItemText(0,f"商品汇总（{s.kind_count} 款）")
         if s.warnings and self.kind.count()<3:
             self.kind.addItem("无法核实")
         if not s.warnings and self.kind.count()==3:
@@ -143,17 +143,20 @@ class TodayDialog(QDialog):
         if not present:
             self.status.setText("仅查本机登记，无法据此判断仓库实际发货量。")
             return
+        label="数量" if any(x.unit!="件" for x in s.lines) else "件数"
         if kind==0:
-            header=["商品编码","商品名称","规格","件数"]
-            data=[(*k,q) for k,q in s.goods.most_common()]
-            sizes=[160,0,145,75]
+            header=["商品编码","商品名称","规格",label,"单位"]
+            data=[(*k[:3],q or "待核",k[3] if q else "") for k,q in s.goods_by_unit.most_common()]
+            if s.has_placeholders:
+                data.append(("", "待补", "", "待核", ""))
+            sizes=[160,0,145,75,60]
             hint="双击商品或按回车追溯订单。"
             self.find.setPlaceholderText("按商品名、规格或编码筛选")
         elif kind==1:
-            header=["登记时间","批次","平台 / 店铺","订单号","运单号","商品 / 规格","件数"]
+            header=["登记时间","批次","平台 / 店铺","订单号","运单号","商品 / 规格",label,"单位"]
             data=[(x.at[11:19],x.batch,x.platform+" / "+x.shop,x.order,x.tracking,
-                   "　".join((x.product,x.spec,x.sku)),x.units) for x in s.lines]
-            sizes=[88,0,0,0,150,0,58]
+                   "　".join((x.product,x.spec,x.sku)),x.units or "待核",x.unit if x.units else "") for x in s.lines]
+            sizes=[88,0,0,0,150,0,58,58]
             hint="选中一行可查看完整值。"
             self.find.setPlaceholderText("按批次、订单、运单、店铺或商品筛选")
         else:
@@ -164,7 +167,7 @@ class TodayDialog(QDialog):
             self.find.setPlaceholderText("筛选未核实原因")
         needle=self.find.text().strip().casefold()
         if needle and kind==1 and self.drill_key and needle==self.drill_key.strip().casefold():
-            data=[r for r in data if r[5]==self.drill_key]
+            data=[r for r in data if r[5]==self.drill_key and r[7]==self.drill_unit]
         elif needle:
             data=[r for r in data if any(needle in str(v).casefold() for v in r)]
         self.rows=Rows(header,data)
@@ -192,7 +195,7 @@ class TodayDialog(QDialog):
 
     def drill(self,index):
         if self.kind.currentIndex()==0 and index.isValid():
-            sku,name,spec,_=self.rows.rows[index.row()]
+            sku,name,spec,_,self.drill_unit=self.rows.rows[index.row()]
             self.drill_key="　".join((name,spec,sku))
             self.kind.setCurrentIndex(1)
             self.find.setText(self.drill_key)

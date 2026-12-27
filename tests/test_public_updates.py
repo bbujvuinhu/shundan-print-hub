@@ -230,3 +230,33 @@ def test_failed_checks_leave_selection_unchanged(tmp_path, http, monkeypatch):
 def test_public_version_order():
     assert updates.parts("0.2") < updates.parts("0.3.3") < updates.parts("0.3.4")
     assert updates.parts("0.3.4") < updates.parts("0.3.10")
+
+
+@pytest.mark.parametrize("previous", ["0.3.4", "0.3.7"])
+def test_direct_upgrade_keeps_signed_update_path(previous, http, tmp_path, monkeypatch):
+    """Manual launch commits a floor without disabling future verified releases."""
+    replies, calls = http
+    client = updates.Client(tmp_path, PUBLIC)
+    current = updates.__version__
+    assert updates.parts(previous) < updates.parts(current)
+    with monkeypatch.context() as old:
+        old.setattr(updates, "__version__", previous)
+        client.started()
+    client.started()
+    assert client.previous() == previous
+    assert client.state()["floor"] == current
+    before = client.state_path.read_bytes()
+    replies.append(Reply(signed("0.3.7")))
+    with pytest.raises(updates.Failure, match="降级"):
+        client.check()
+    assert client.state_path.read_bytes() == before
+    assert client.next_release() is None and client.cached() is None
+    assert len(calls) == 1
+    future = f"{updates.parts(current)[0]}.{updates.parts(current)[1] + 1}.1"
+    replies.extend([Reply(signed(future)), Reply(DATA)])
+    release = client.check()
+    assert client.download(release).read_bytes() == DATA
+    assert client.next_release() is None
+    client.activate(release)
+    assert client.next_release().version == future
+    assert len(calls) == 3 and not replies

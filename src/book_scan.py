@@ -22,7 +22,7 @@ def pause(db,value):
 
 
 def eligible(row):
-    return (book_local.eligible(row) and not row["goods"] and not row.get("addendum")
+    return (book_local.eligible(row) and not row.get("quantity_issue") and not row["goods"] and not row.get("addendum") and not row.get("retry_missing")
             and not row["revision"] and not row["history"] and bool(row.get("receipts")))
 
 

@@ -72,7 +72,7 @@ class DeepSeek(BailianReader):
         response=self._call('只将分单优先级译为 JSON {"fields":["urgent","product"]}。仅用下列字段。'
                             +json.dumps(RULES,ensure_ascii=False),text,confirmed)
         if response!={"fields":fields}:
-            raise DocumentCloudError("模型与本地规则不一致，请人工核对")
+            raise DocumentCloudError("模型与本地规则不一致，未采纳模型结果")
         return fields
 
     def read_goods(self,crop,*,confirmed):
@@ -84,5 +84,5 @@ class DeepSeek(BailianReader):
         text=response.get("text")
         if (set(response)!={"text"} or not isinstance(text,str) or not 1<len(text)<=100 or not text.isprintable()
                 or _is_non_product_line(text) or re.search(r'\d{7}|[<>]|电话|地址|运单|收件|寄件|执行|指令|打印|发货|https?://',text)):
-            raise DocumentCloudError("商品行不清晰或包含非商品内容，需人工核对")
+            raise DocumentCloudError("商品行不清晰或包含非商品内容，未采纳")
         return text.strip()

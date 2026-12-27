@@ -6,6 +6,28 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
+# Compatibility for stored v0.3.x reasons. A merchandise discrepancy, even
+# one containing “冲突”, is not evidence that a tracking number has two owners.
+DETAIL_CONFLICT = "详单运单号、来源或条码有冲突，未合并"
+NUMBER_CONFLICT = "运单号识别结果不一致，请对照原件核对主单号"
+DETAIL_CHECK = "详单关联冲突，请对照原件核对主单号"
+
+OWNERSHIP_ISSUES = frozenset({
+    "同运单跨店铺或平台冲突", "同订单包裹号对应多个运单，归属冲突",
+    "同号多包，面单与包裹数量冲突", "同号多包，无法唯一分配到面单",
+    "同号包裹或归属冲突，需核对", "包裹号与面单冲突", "共同来源与订单冲突，请核对平台和店铺",
+    "店铺、平台或承运商与面单冲突", DETAIL_CONFLICT,
+    "尚未唯一关联面单", "多件面单缺少对应子件及分摊依据", "面单已在其他批次",
+    "拆单缺少按包装入数量", "合包缺少各订单按包装入数量",
+    "同号多件，请在发货工作台按包核对", "同号归属冲突", "同号多页，归属不明",
+    "同一包裹有多个拟发批次", "该包裹已入批，新增明细需单独核对", "重复或同号归属不明",
+    "商品详单 · 等待同号主面单或核对归属",
+})
+
+
+def ownership_issue(detail):
+    return any(reason.strip() in OWNERSHIP_ISSUES for reason in detail.split("；"))
+
 # ---------------------------------------------------------------------------
 # 状态常量
 # ---------------------------------------------------------------------------
@@ -198,11 +220,24 @@ class WaybillRecord:
     label_wave: str = ""
     detail: dict = field(default_factory=dict)  # role evidence and linked immutable page ids
 
+    quantity_issue: str = ""  # Read-only projection of outstanding legacy checks.
+
+    @property
+    def detail_warning(self) -> str:
+        # Stored pages can still carry the optimistic "wait for detail" message.
+        if NUMBER_CONFLICT in self.review_reasons:
+            return NUMBER_CONFLICT
+        return DETAIL_CHECK if DETAIL_CONFLICT in self.review_reasons else ""
+
     @property
     def goods_review(self) -> str:
         # 人工核正原文受保护。与当前装箱表的冲突独立投影，不写入原始商品或快照。
+        if self.quantity_issue:
+            return self.quantity_issue
         if getattr(self, "_dispatch_issue", ""):
             return self._dispatch_issue
+        if self.detail_warning and "等待详单" in self.product_issue:
+            return self.detail_warning
         if self.product_issue:
             return self.product_issue
         if not self.items:
@@ -218,8 +253,12 @@ class WaybillRecord:
         detail = self.goods_review
         if not detail:
             return ""
-        if any(t in detail for t in ("冲突","多包","多件","重复","跨店","拆单","归属","分配","唯一关联","其他批次")):
+        if detail == DETAIL_CHECK:
+            return "详单待核"
+        if ownership_issue(detail):
             return "关联冲突"
+        if "冲突" in detail or "商品明细不一致" in detail:
+            return "商品冲突"
         if "人工留空" in detail:
             return "证据不足"
         if ("未印商品" in detail or (not self.items and "商品区空白" in self.product_source)):
@@ -233,7 +272,8 @@ class WaybillRecord:
 
     @property
     def goods_action(self) -> str:
-        return {"关联冲突":"核对归属", "件数缺失":"核对件数", "疑似漏读":"局部重读",
+        if self.quantity_issue:return "核对旧单"
+        return {"详单待核":"核对运单", "关联冲突":"核对归属", "商品冲突":"核对商品", "件数缺失":"核对件数", "疑似漏读":"局部重读",
                 "未印商品":"补装箱表", "证据不足":"补装箱表"}.get(self.goods_reason, "")
 
     @property

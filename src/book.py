@@ -2,10 +2,11 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from uuid import uuid4
+from typing import NamedTuple
 import json
 import re
 
-from . import runtime, shipped
+from . import runtime, shipped, quantities
 from .dispatch import digest, dump, _workbook, _save_book, positive
 
 
@@ -21,7 +22,8 @@ def identity(p):
 
 
 def detail(goods):
-    return "、".join(f"{g['name']} {g.get('spec','')} ×{g['qty']}" for g in goods) or "明细待补"
+    return "、".join(" ".join(filter(None, (g.get("sku"), g["name"], g.get("spec"))))
+                    + f" ×{g['qty']}{g.get('unit') or '件'}" for g in goods) or "明细待补"
 
 
 def _sources(c,trial):
@@ -61,6 +63,10 @@ def _sources(c,trial):
                     if snap and (snap["pid"]!=pid or snap["file"]!=f["file"] or snap["page"]!=f["page"]):
                         raise ValueError()
                     p["goods"]=snap.get("goods",[])
+                    if not p["goods"] and snap.get("reason")=="打印失败，请核对出纸再处理":
+                        # v0.3.7 could freeze an earlier refusal in a successful receipt.
+                        # Never infer a shipment from the packing list or current OCR.
+                        p["retry_missing"]=True
                     p["shop"]=f["shop"] or snap.get("shop","")
                     p["copies"]=f["settings"].get("copies",1)
                 elif old:
@@ -118,10 +124,15 @@ def _old(row):
 
 
 def _row(p,bid,at,ordinal,n,aid,issue,repeat,proof,notes):
+    p["changes"]=[]
     note=notes.get((bid,p["pid"]))
     if note and note["seq"]==n and not repeat:
+        before=p.get("goods",[])
         p["goods"]=[dict(name=note["name"],spec=note["spec"],qty=note["qty"])]
+        p["changes"].append(("历史更正",local(note["stamp"]),before,p["goods"]))
         proof+=" · 已更正"
+    if p.get("retry_missing") and not issue and not p["goods"]:
+        proof+=" · 重试缺件数，请核原件补录"
     try:
         stamp=local(at)
     except ValueError:
@@ -182,7 +193,42 @@ def _dispatch(c,rows,trial):
         if r["batch"] in disputed:r["issue"]="装包待核"
 
 
-def _effective_sources(c,trial):
+class DetailChange(NamedTuple):
+    run: str
+    pid: str
+    seq: int
+    file: str
+    page: int
+    method: str
+    stamp: str
+    goods: list
+
+    @property
+    def identity(self):
+        return self.run,self.pid,self.seq,self.file,self.page
+
+
+def read_change(aid,payload,checksum):
+    """Read the original, checksummed tuple including its optional registration tail."""
+    body=json.loads(payload)
+    if (not isinstance(body,list) or len(body) not in (8,9)
+            or digest([aid,body])!=checksum):
+        raise ValueError("补录凭据不符")
+    change=DetailChange(*body[:8])
+    if not isinstance(change.goods,list) or not isinstance(change.stamp,str):
+        raise ValueError("补录内容不符")
+    return change
+
+
+def same_page_receipt(row,raw):
+    """Does this physical page still refer to the first print or a verified reprint?"""
+    key=(raw["last_attempt_id"],raw["page_id"],raw["last_batch_id"])
+    return (not row["issue"] and
+            (raw["page_id"],raw["file_hash"],raw["page_index"])==
+            (row["pid"],row["file"],row["page"]) and key in row["receipts"])
+
+
+def _effective_sources(c,trial,*,apply_holds=True):
     rows=[]
     known={}
     attempts={}
@@ -224,15 +270,18 @@ def _effective_sources(c,trial):
             r=by_id.get(aid)
             if not r:continue
             try:
-                body=json.loads(payload)
-                if (digest([aid,body])!=checksum or
-                        body[:5]!=[r["run"],r["pid"],r["seq"],r["file"],r["page"]]):
+                change=read_change(aid,payload,checksum)
+                if change.identity!=(r["run"],r["pid"],r["seq"],r["file"],r["page"]):
                     raise ValueError()
-                r["goods"]=body[7]
+                r["changes"].append((change.method,local(change.stamp),r["goods"],change.goods))
+                r["goods"]=change.goods
                 r["addendum"]=idx
-                r["proof"]=r["proof"].split(" · ")[0]+" · "+body[5]
-            except (ValueError,TypeError,IndexError):
+                r["proof"]=r["proof"].split(" · ")[0]+" · "+change.method
+            except (ValueError,TypeError,IndexError,KeyError):
                 r["issue"]="补录凭据待核"
+    if not trial and apply_holds:
+        from .quantity_audit import for_book
+        for_book(c,rows)
     return rows,known
 
 
@@ -361,11 +410,14 @@ def additions(c,now,day):
         for r in _effective_sources(c,trial)[0]:
             if r["issue"] or r["repeat"] or r["key"] not in bykey or r["pid"] in locked:continue
             stamp=bykey.pop(r["key"])
-            if not r["goods"]:warnings.append("发货簿中有包裹缺少商品件数")
+            if r.get("quantity_issue"):
+                warnings.append("旧单数量待核，已保留包裹，商品数量暂不计入")
+            elif not r["goods"]:warnings.append("发货簿中有包裹缺少商品件数")
             for i,g in enumerate(r["goods"] or [{}],1):
                 rows.append(shipped.Line(r["wave"] or r["run"],stamp,r["key"],r["tracking"],
                             r["platform"],r["shop"],"",g.get("sku",""),g.get("name","待补"),
-                            g.get("spec",""),int(g.get("qty",0)),str(i)))
+                            g.get("spec",""),int(g.get("qty",0)),str(i),g.get("unit") or "件",
+                            placeholder=not r["goods"]))
     finally:c.row_factory=old
     return rows,warnings
 
@@ -381,6 +433,10 @@ def select(rows,start="",end="",axis="at",search=""):
         if search.strip().casefold() not in " ".join(contents).casefold():continue
         selected.append(r)
     return sorted(selected,key=lambda r:(r[axis],r["ordinal"],-r["seq"]),reverse=True)
+
+
+def amounts(rows, *, sent=False):
+    return quantities.goods(g for r in rows if not r["issue"] and (not sent or r["sent"]) for g in r["goods"])
 
 
 def counts(rows,run=""):
@@ -407,6 +463,8 @@ def mark(desk,choice,reverse=False):
         table={r["aid"]:r for r in current}
         if any(table.get(r["aid"])!=r or r["trial"]!=trial for r in choice):
             raise ValueError("登记或回执已变化，请刷新再选")
+        if not reverse and any(r.get("quantity_issue") for r in choice):
+            raise ValueError("旧单数量待核，请先在发货簿看原件并更正")
         from .print_plan import unresolved_page
         if not trial and any(not r["issue"] and unresolved_page(c,r["pid"]) for r in choice):
             raise ValueError("关联回执待核，请先核对是否出纸")
@@ -475,26 +533,48 @@ def export(rows,target,scope,axis="at",run=""):
         if not numbers:raise ValueError("没有可安全导出的有效单号")
         target.write_text("\n".join(numbers)+"\n","utf8")
         return len(numbers)
+    all_qty=amounts(valid)
+    sent_qty=amounts(valid,sent=True)
+    mixed=len(all_qty)>1
     book,sheet,append=_workbook()
-    ws=sheet("发货明细",["打印时间","店铺","承运商","运单号","商品及规格","件数","状态","发货时间","批次","打印批号","份数","补打次数","依据","页标识"])
+    ws=sheet("发货明细",["打印时间","店铺","承运商","运单号","商品及规格",quantities.column(all_qty),"状态","发货时间","批次","打印批号","份数","补打次数","依据","页标识"])
     for col,width in dict(A=23,D=28,E=42,H=23,I=22,J=32,M=23,N=42).items():ws.column_dimensions[col].width=width
     audit=sheet("补打与更正",["运单号","操作","时间","批次","份数","依据"])
+    changes=sheet("印后更正",["运单号","打印批号","原页","操作","记录时间","更正前","更正后"])
     group=Counter()
     for r in rows:
         append(ws,[r["at"],r["shop"],r["carrier"],r["tracking"],detail(r["goods"]),r["qty"] or None,r["state"],
                    r["sent"],r["wave"],r["run"],r["copies"],r["count"],r["proof"],r["pid"]])
-        for stamp,run,copies,proof in r["history"]:append(audit,[r["tracking"],"补打",stamp,run,copies,proof])
+        for stamp,repeat_run,copies,proof in r["history"]:
+            append(audit,[r["tracking"],"补打",stamp,repeat_run,copies,proof])
         for kind,stamp in r["log"]:append(audit,[r["tracking"],kind,stamp,r["wave"],None,"登记"])
+        for method,stamp,before,after in r.get("changes",()):
+            append(changes,[r["tracking"],r["run"],r["pid"],method,stamp,detail(before),detail(after)])
         if not r["issue"]:
-            for g in r["goods"]:group[r["shop"],g.get("sku",""),g["name"],g.get("spec",""),r["state"]]+=g["qty"]
-    stats=sheet("汇总",["查询范围","其中已打印包" if axis=="sent" else "首打包","待发包","已发包","已发件","可核件数","异常或缺件数行","关联补打次数"])
+            for g in r["goods"]:
+                group[r["shop"],g.get("sku",""),g["name"],g.get("spec",""),r["state"],g.get("unit") or "件"]+=g["qty"]
+    stats=sheet("汇总",["查询范围","其中已打印包" if axis=="sent" else "首打包","待发包","已发包",
+                      quantities.column(all_qty,"已发件","已发"),quantities.column(all_qty,"可核件数","可核"),
+                      "异常或缺件数行" if quantities.standard(all_qty) else "异常或缺数量行","关联补打次数"])
     stats.column_dimensions["A"].width=72
     stats.column_dimensions["B"].width=20
     total=counts(rows,run)
     append(stats,[scope]+[total[k] for k in ("printed","pending","sent","units","goods","excluded","repeat")])
-    goods=sheet("商品汇总",["店铺","SKU","商品名","规格","状态","件数"])
-    for k,n in group.items():append(goods,[*k,n])
+    # Keep the legacy numeric cells for importers, but do not claim an unknown amount is zero.
+    if valid and not all_qty:
+        stats["F2"].number_format='0;-0;"待核"'
+    if total["sent"] and not sent_qty:
+        stats["E2"].number_format='0;-0;"待核"'
+    goods=sheet("商品汇总",["店铺","SKU","商品名","规格","状态","件数" if quantities.standard(all_qty) else "数量","单位"])
+    for k,n in group.items():append(goods,[*k[:-1],n,k[-1]])
     ids=sheet("纯单号",["运单号"])
     for code in numbers:append(ids,[code])
+    if mixed:
+        split=sheet("分单位数量",["单位","已发数量","可核数量"])
+        for unit,n in all_qty.items():
+            append(split,[unit,sent_qty.get(unit),n])
+        for col,parts in (("E",sent_qty),("F",all_qty)):
+            stats.column_dimensions[col].width=32
+            if parts:quantities.annotate(stats[col+"2"],parts)
     _save_book(book,target)
     return len(rows)

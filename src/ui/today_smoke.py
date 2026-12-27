@@ -27,13 +27,19 @@ def exercise(win,output:Path):
             assert d.headline.text()==s.headline and s.date in d.scope.text()
             assert d.grab().save(str(output/("商品汇总.png" if not found else "发货登记.png")))
             if s.lines:
-                assert d.rows.rowCount()==len(s.goods)
-                (sku,name,spec),_=s.goods.most_common(1)[0]
+                assert d.kind.itemText(0)==f"商品汇总（{s.kind_count} 款）"
+                assert d.rows.rowCount()==s.kind_count+int(s.has_placeholders)
+                if s.kind_count:
+                    (sku,name,spec,unit),_=s.goods_by_unit.most_common(1)[0]
+                    expected=sum(not x.placeholder and (x.sku,x.product,x.spec,x.unit)==(sku,name,spec,unit)
+                                 for x in s.lines)
+                else:
+                    expected=sum(x.placeholder for x in s.lines)
                 d.table.setFocus()
                 QTest.keyClick(d.table,Qt.Key.Key_Return)
                 QTest.qWait(50)
                 assert d.isVisible() and d.kind.currentIndex()==1 and d.rows.rowCount()>0
-                assert d.rows.rowCount()==sum((x.sku,x.product,x.spec)==(sku,name,spec) for x in s.lines)
+                assert d.rows.rowCount()==expected
                 d.find.clear()
                 QTest.qWait(90)
                 d.table.setFocus()
@@ -67,5 +73,5 @@ def exercise(win,output:Path):
     assert len(found)==2 and found[0]==found[1] and page.db._conn.total_changes==before
     s=found[0]
     return dict(headline=s.headline,date=s.date,scope=s.scope,orders=s.orders,packages=s.packages,
-                goods=len(s.goods),batches=s.batches,units=s.units,warnings=len(s.warnings),
+                goods=s.kind_count,batches=s.batches,units=s.units,warnings=len(s.warnings),
                 button_and_enter_agree=True,writes=0,conversation_unchanged=True)

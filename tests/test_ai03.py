@@ -111,7 +111,8 @@ def test_missing_count(case,stub):
     page.words=[Word("商品/数量",page.visible,(50,610,700,681),.98,"CPU")]
     item,method,_=reading_cloud.corroborate(*case)
     assert item.name=="毛巾" and item.quantity is None
-    assert stub.calls==["/v1/tools/ocr","/chat/completions"]
+    assert method=="Flash" and stub.calls==["/chat/completions"]
+    assert item.text==page.visible and not item.unit
 
 @pytest.mark.parametrize("code,text",[(401,"密钥"),(403,"权限"),(402,"余额"),(429,"限流"),(503,"繁忙"),("timeout","超时"),("offline","联网")])
 def test_failures(case,stub,code,text):

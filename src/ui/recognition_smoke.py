@@ -133,6 +133,7 @@ def exercise(win,dest):
             dlg.key.setText(fake.credential)
             dlg.save.click()
             assert not dlg.key.text() and not fake.calls
+            dlg.single.click()
             if not dlg.busy and not dlg.item:
                 dlg.inspect.click()
             wait_for(lambda:not dlg.busy,20)

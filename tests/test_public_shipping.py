@@ -110,3 +110,38 @@ def test_public_build_rejects_stray_or_replaced_samples(tmp_path):
     (extra.parent / "1.xps").write_bytes(b"changed")
     with pytest.raises(ValueError, match="Unexpected change"):
         mod["check_dist"](tmp_path)
+
+
+@pytest.mark.parametrize("source,staged,allowed", [
+    (b"patched", b"wheel", True),
+    (b"wheel", b"wheel", False),
+    (b"damaged", b"wheel", False),
+    (b"patched", b"unexpected", False),
+])
+def test_patched_gui_only_in_new_build(tmp_path, source, staged, allowed):
+    """No wheel fallback or mutation of the supplied file."""
+    import hashlib
+
+    helpers = runpy.run_path(str(ROOT / "packaging/runtime_check.py"))
+    load = helpers["read_gui"]
+    stage = helpers["stage_gui"]
+    vendor = hashlib.sha256(b"wheel").hexdigest()
+    approved = hashlib.sha256(b"patched").hexdigest()
+    assert helpers["WHEEL_GUI"] != helpers["MAIN"]["PySide6/Qt6Gui.dll"]
+    supplied = tmp_path / "Qt6Gui.dll"
+    supplied.write_bytes(source)
+    target = tmp_path / "out" / "_internal" / "PySide6" / "Qt6Gui.dll"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(staged)
+
+    def build():
+        data = load(supplied, expected=approved)
+        stage(tmp_path / "out", data, original=vendor)
+
+    if allowed:
+        build()
+    else:
+        with pytest.raises(ValueError, match="Qt6Gui"):
+            build()
+    assert supplied.read_bytes() == source
+    assert target.read_bytes() == (source if allowed else staged)

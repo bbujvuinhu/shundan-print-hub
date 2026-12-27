@@ -17,11 +17,12 @@ from PySide6.QtPdf import QPdfDocument
 from .carriers import select_best_tracking_from_barcodes
 from .document_cloud import TRACKING_TOKEN, line_tracking, literal_tracking
 from .image_xps import decode_barcodes_from_image_bytes, extract_page_images
-from .mdparse import UnsupportedFormatError, extract_page_glyphs_and_size, load_xps_pages_with_parts, parse_page
+from .mdparse import UnsupportedFormatError, load_xps_pages_with_parts, parse_page
+from .label_decision import decide, linear_numbers, matrix_checks, visible_runs
 from .models import UNCONFIRMED_CARRIERS
 from .ocr_engine import get_default_ocr_manager
 from .raw_parser import (
-    _decode_raw_text, _extract_generic_raw_glyphs, _extract_tspl_glyphs, _extract_zpl_glyphs,
+    _decode_raw_text, printer_fields,
     _parse_single_raw_label, detect_raw_language, split_raw_labels,
 )
 from .xps_preview import render_xps_file_page_png
@@ -105,17 +106,19 @@ def _literal_matches(texts: list[str], selected: str) -> set[str]:
 
 
 def _choose_waybill(lines: list[str], native: str, carrier_confirmed: bool,
-                    barcodes: list[tuple[str, str]]) -> LocalRead:
+                    barcodes: list[tuple[str, str]], *, page=None, weak=()) -> LocalRead:
     text = "\n".join(lines)
     labeled = _labeled_trackers(lines)
-    # Only linear codes are eligible. QR strings commonly identify unrelated data.
-    linear = [(value, kind) for value, kind in barcodes if literal_tracking(value)
-              and kind.lower().replace(" ", "") in {"code128", "code39", "itf", "codabar", "code93", "raw"}]
-    barcode_values = {value for value, _ in linear}
+    barcode_values = {n for n in linear_numbers(barcodes) if literal_tracking(n)}
+    choice = decide(page[3] if page else lines, barcode_values, weak=weak,
+                    matrix=matrix_checks(barcodes), runs=visible_runs(page), current=native)
+    if choice.conflict:
+        return LocalRead(text, method="原件", conflict=True, issue="原件运单号或条码待核")
+    barcode_values = choice.allowed(barcode_values)
     _, selected, _ = select_best_tracking_from_barcodes(list(barcode_values)) if len(barcode_values) == 1 else (None, "", "")
     code_matches = _literal_matches(list(barcode_values), selected)
     native_matches = _literal_matches(lines, native) if carrier_confirmed else set()
-    values = labeled | native_matches | code_matches
+    values = choice.allowed(labeled | native_matches | code_matches)
     if len(values) > 1 or len(barcode_values) > 1:
         return LocalRead(text, method="原件", conflict=True, issue="原件有多个候选运单号")
     if values:
@@ -124,7 +127,7 @@ def _choose_waybill(lines: list[str], native: str, carrier_confirmed: bool,
             "条码" if tracking in code_matches else "文字层"
         )
         return LocalRead(text, tracking, origin, True)
-    bare = _trackers(lines)
+    bare = choice.allowed(_trackers(lines))
     if len(bare) == 1:
         return LocalRead(text, next(iter(bare)), "文字层", issue="单号位置或快递待核")
     if len(bare) > 1:
@@ -267,36 +270,36 @@ class LocalBook(AbstractContextManager):
                     return image.convert("RGB")
         return None
 
-    def read(self, index: int, *, ocr: bool = True) -> LocalRead:
+    def read(self, index: int, *, ocr: bool = True, tracking_only: bool = False) -> LocalRead:
         self.original(index)
         if self.kind == "raw":
             payload = self.pages[index - 1]
             raw_text = _decode_raw_text(payload, lang=self.raw_lang)
-            if self.raw_lang == "ZPL":
-                glyphs, codes = _extract_zpl_glyphs(raw_text)
-            elif self.raw_lang == "TSPL":
-                glyphs, codes = _extract_tspl_glyphs(raw_text)
-            else:
-                glyphs, codes = _extract_generic_raw_glyphs(raw_text, self.raw_lang)
+            fields = printer_fields(raw_text, self.raw_lang)
+            glyphs, codes = fields.glyphs, fields.codes
             parsed = _parse_single_raw_label(payload, self.raw_lang, source_file="", label_idx=index,
-                                             source_path="", source_job="", file_sha256=self.digest)
+                                             source_path="", source_job="", file_sha256=self.digest, fields=fields)
+            if parsed.detail_warning:
+                return LocalRead("\n".join(g.raw_text or g.text for g in glyphs), method="原件",
+                                 conflict=True, issue=parsed.detail_warning)
             return _choose_waybill([glyph.raw_text or glyph.text for glyph in glyphs], parsed.tracking_no,
                                    parsed.carrier not in UNCONFIRMED_CARRIERS, [(value, "raw") for value in codes])
         if self.kind == "xps":
             _, part, xml = self.pages[index - 1]
-            glyphs, width, height = extract_page_glyphs_and_size(xml, visible_only=True)
+            from .detail_sheet import visible_page
+            from .waybill_numbers import vector_evidence
+            page = visible_page(xml)
+            glyphs, width, height, _ = page
             lines = [glyph.raw_text or glyph.text for glyph in glyphs]
             parsed = parse_page(glyphs, source_file="", page_num=index, page_width=width,
                                 page_height=height) if glyphs else None
-            read = _choose_waybill(lines, parsed.tracking_no if parsed else "",
-                                   bool(parsed and parsed.carrier not in UNCONFIRMED_CARRIERS), [])
-            if read.strong or read.conflict:
-                return read
+            direct = vector_evidence(xml)
             rasters = extract_page_images(self.data, part, xml)
             codes = [code for image in rasters for code in decode_barcodes_from_image_bytes(image)]
-            if codes:
-                read = _choose_waybill(lines, parsed.tracking_no if parsed else "",
-                                       bool(parsed and parsed.carrier not in UNCONFIRMED_CARRIERS), codes)
+            codes.extend((n, "Code128") for n in direct.symbols)
+            read = _choose_waybill(lines, parsed.tracking_no if parsed else "",
+                                   bool(parsed and parsed.carrier not in UNCONFIRMED_CARRIERS),
+                                   codes, page=page, weak=direct.checks)
             if read.strong or read.conflict or not ocr:
                 return read
             image = self.preview(index)
@@ -311,12 +314,32 @@ class LocalBook(AbstractContextManager):
         text = self.pages[index - 1] if self.kind == "text" else (
             self.pdf.getAllText(index - 1).text() if self.kind == "pdf" else ""
         )
+        lines = text.splitlines()
+        found = _labeled_trackers(lines) or _trackers(lines)
+        image = None
+        if self.kind in {"pdf", "image"}:
+            image = self.preview(index)
+            if image is not None:
+                codes = decode_barcodes_from_image_bytes(b"", decoded=image)
+                if codes:
+                    local = _choose_waybill(lines, "", False, codes)
+                    # Scanning a queue needs the number only. An explicit
+                    # document read must still return its full readable text.
+                    if local.conflict or len(found) > 1:
+                        return LocalRead(text, method="原件", conflict=True, issue="原件有多个候选运单号")
+                    if local.strong:
+                        if found and local.tracking not in found:
+                            return LocalRead(text, method="原件", conflict=True, issue="印字与条码不符")
+                        if not text.strip() and ocr and not tracking_only:
+                            extra = _local_ocr(image)
+                            if extra.conflict or (extra.tracking and extra.tracking != local.tracking):
+                                return LocalRead(extra.text, method="本地 OCR", conflict=True, issue="读数与条码不符")
+                            text = extra.text
+                        return LocalRead(text, local.tracking, local.method, True)
         if text.strip():
-            lines = text.splitlines()
-            found = _labeled_trackers(lines) or _trackers(lines)
             return LocalRead(text, next(iter(found)) if len(found) == 1 else "", "原文",
                              conflict=len(found) > 1)
-        if ocr and self.kind != "text" and (image := self.preview(index)) is not None:
+        if ocr and image is not None:
             return _local_ocr(image)
         return LocalRead(method="原文", issue="本页无可读文字")
 

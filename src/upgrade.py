@@ -174,6 +174,8 @@ OPTIONAL = {
     "run_source":"run seq pid wave origin channel credited",
     "print_manifest":"run trial created facts checksum",
     "print_evidence":"attempt request kind parent previous facts checksum history_id ledger_id channel payload code",
+    "quantity_check":"pid aid old_rows state reason prior",
+    "quantity_migration":"version added",
     "reader_change":"op pid revision previous evidence",
     "read_round":"cohort pid parcel first latest",
     "read_edit":"pid version old scope field value layout",
@@ -301,7 +303,38 @@ def summary(db):
         return info
 
 
-def compare(before, after):
+def preview_quantities(path,before):
+    """Predict only the ordered append on the isolated copy, before opening HistoryDB."""
+    from . import quantities,quantity_audit
+    tables=before["表摘要"]
+    if "dispatch_lock" not in tables:
+        return None,""
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro&immutable=1",uri=True)) as c:
+        c.row_factory=sqlite3.Row
+        c.execute("pragma trusted_schema=OFF")
+        plan=quantity_audit.migration_plan(c)
+        if not plan or not plan.rows:
+            return None,""
+        note=f"新增旧单待核 {len(plan.rows)} 项。"
+        if plan.quantities:
+            note+=f"归档商品暂从已核数量中移出 {quantities.text(plan.quantities)}，包裹和发货时间不变。"
+        if "quantity_check" not in tables:
+            return None,note
+        # A full list of original rows followed only by the predicted new rows.
+        # Do not ignore any change, deletion or reordering of prior decisions.
+        fields=[v[1] for v in c.execute("pragma table_info(quantity_check)")]
+        idx=[quantity_audit.CHECK_FIELDS.index(k) for k in fields]
+        h=hashlib.sha256()
+        for row in c.execute("select * from quantity_check order by rowid"):
+            h.update((repr(tuple(row))+"\n").encode())
+        if h.hexdigest()!=tables["quantity_check"]:
+            raise ValueError("数量核对记录已变化，请重新预演")
+        for row in plan.rows:
+            h.update((repr(tuple(row[i] for i in idx))+"\n").encode())
+        return h.hexdigest(),note
+
+
+def compare(before, after, *, expected_quantity=None):
     changes = []
     pages1, pages2 = before["页状态"], after["页状态"]
     for page in sorted(set(pages1) | set(pages2)):
@@ -313,6 +346,8 @@ def compare(before, after):
     if before["原件路径"] != after["原件路径"]:
         changes.append("原件路径清单变化")
     for name, digest in before["表摘要"].items():
+        if name=="quantity_check" and expected_quantity is not None:
+            digest=expected_quantity
         if after["表摘要"].get(name) != digest:
             changes.append(f"表 {name} 的记录或排序已变化")
     for name in ("print_manifest","run_source","print_evidence","book_event","book_stamp","book_detail","book_scan","book_scan_control"):
@@ -361,12 +396,13 @@ def rehearse(source, bundle):
     # 首次启动会释放缺失的本版默认模板，预演时一并生成以免将它们误判为新增业务。
     from .paths import ensure_default_external_files
     ensure_default_external_files(work)
+    expected_quantity,quantity_note=preview_quantities(work / DB,before)
     with HistoryDB(work / DB) as db:
         ShippingDesk(db)
         with db.batch_transaction() as c:
             c.execute("pragma user_version=601")
     after = summary(work / DB)
-    issues = compare(before, after)
+    issues = compare(before, after, expected_quantity=expected_quantity)
     if after["结构版本"] != "0.6.1" or revision(saved) != saved_revision:
         issues.append("快照或目标版本异常")
     if revision(source) != rev:
@@ -375,6 +411,8 @@ def rehearse(source, bundle):
     for key in rules:
         read_json(work / key)
     missing = ["不复制历史面单、日志、队列、脚本、云端凭据和用量。原件按原路径引用，切换前核对清单。"]
+    if quantity_note:
+        missing.insert(0,quantity_note)
     if before["结构版本"] == "0.1":
         missing.append("v0.1 无分单批次、明细和字段版本。副本新增空表与页版本，不补造商品。")
     if not rules:

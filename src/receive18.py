@@ -1,18 +1,17 @@
 """先持久化认证分块，再通知工作台。只有完整 XPS 才成为可回放原件。"""
-from datetime import datetime
 from io import BytesIO
 from zipfile import ZipFile
-import hashlib
 import os
-from pathlib import Path
 import re
 import socket
 import struct
+from time import monotonic
 from uuid import uuid4
 
 from . import runtime, vault
+from .receipt_order import for_store
 
-PATTERN = re.compile(r"tcp_\d{8}_\d{6}_\d+\.part")
+PATTERN = re.compile(r"tcp_(?:\d{8}_\d{6}_\d+|q[0-9]{20}_[0-9a-f]{32})\.part")
 BLOCK = struct.Struct("<I")
 
 
@@ -34,7 +33,7 @@ def finish(path):
     store = vault.active
     data = unpack(path)
     if not _is_complete_xps_bytes(data):
-        raise ValueError("非完整 XPS，已加密隔离，请检查原打印作业并重新发送")
+        raise ValueError("非完整 XPS，已加密隔离待核。请对照上游清单，只补确认缺失的作业")
     # ZipFile 可忽略前置字节，仅解释尾部 ZIP。不能把串接的多份 XPS 误报成最后一份。
     with ZipFile(BytesIO(data)) as archive:
         if min(item.header_offset for item in archive.infolist()) != 0:
@@ -50,6 +49,7 @@ def finish(path):
 
 
 def recover():
+    for_store(vault.active)
     errors = []
     for p in runtime.local(vault.active.root / "inbox/在途").iterdir():
         if PATTERN.fullmatch(p.name):
@@ -60,19 +60,25 @@ def recover():
     return errors
 
 
-def receive(receiver, conn):
+def receive(receiver, conn, number=None):
     store = vault.active
-    name = datetime.now().strftime("tcp_%Y%m%d_%H%M%S_%f") + str(uuid4().int) + ".part"
-    path = runtime.local(store.root / "inbox/在途" / name)
+    order = for_store(store)
+    if number is None:
+        number = order.reserve()
+    dest, state, interrupted = None, "unconfirmed", ""
+    total = 0
+    start = monotonic()
     try:
+        name = f"tcp_q{number:020d}_{uuid4().hex}.part"
+        path = runtime.local(store.root / "inbox/在途" / name)
         conn.settimeout(receiver._client_timeout_sec)
         store.check(32 << 20)
-        total = 0
         with path.open("xb") as f:
             while True:
                 try:
                     data = conn.recv(65536)
-                except (ConnectionResetError, socket.timeout):
+                except (ConnectionResetError, socket.timeout) as exc:
+                    interrupted = "reset" if isinstance(exc, ConnectionResetError) else "timeout"
                     break
                 if not data:
                     break
@@ -85,15 +91,19 @@ def receive(receiver, conn):
                 total += len(data)
         if not total:
             runtime.local(path).unlink()
+            state = "empty"
             return
         dest = finish(path)
-        receiver._logger.info("tcp_xps_persisted bytes=%d", total)
-        if receiver._on_job_received:
-            receiver._on_job_received(dest, "本机收单_" + dest.stem)
+        state = "saved"
     except Exception as exc:
+        interrupted = interrupted or type(exc).__name__
         try:
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))
         except OSError:
             pass
         if receiver._on_status_error:
-            receiver._on_status_error(f"未确认入库，请核对系统队列和目录保护。{exc}")
+            receiver._on_status_error(f"收件 {number} 未确认入库，请核对系统队列和目录保护。{exc}")
+    finally:
+        receiver._logger.info("tcp_receipt seq=%d bytes=%d state=%s end=%s elapsed_ms=%d",
+                              number, total, state, interrupted or "eof", round((monotonic()-start)*1000))
+        order.finish(number, receiver, dest, state, interrupted)

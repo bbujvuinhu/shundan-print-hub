@@ -1182,7 +1182,7 @@ class DispatchWindow(DeskActions,ReviewActions,QDialog):
         fields=self.request_once("仅发送规则文字\n"+text,lambda api:api.rule(text,confirmed=True))
         if fields:
             self.status.setText("模型与本地解析一致，仍需手动预览。" if fields==local else
-                                "模型与本地规则不一致，不采用模型输出。请手动核对。")
+                                "模型与本地规则不一致，未采纳模型结果。")
 
     def read_image(self,remote,rec=None):
         from ..document_source import LocalBook
@@ -1196,7 +1196,7 @@ class DispatchWindow(DeskActions,ReviewActions,QDialog):
             raise ValueError("请先导入待核面单")
         if rec is None:
             choices=[f"{i} · {r.tracking_no or '缺单号'} · 页 {r.page_index}" for i,r in enumerate(recs,1)]
-            choice,ok=QInputDialog.getItem(self,"选择原件","商品候选只供人工核对",choices,0,False)
+            choice,ok=QInputDialog.getItem(self,"选择原件","选择要查看商品的原件",choices,0,False)
             if not ok:
                 return
             rec=recs[choices.index(choice)]

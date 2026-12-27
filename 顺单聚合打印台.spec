@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import sys
 from runpy import run_path
 from pathlib import Path
 
@@ -19,6 +21,11 @@ from PyInstaller.utils.win32.versioninfo import (
 )
 
 ROOT = Path(SPECPATH).resolve()
+base = Path(sys.base_prefix)
+windows = Path(os.environ["SystemRoot"])
+os.environ["PATH"] = os.pathsep.join(map(str, (
+    base / "DLLs", base, Path(sys.executable).parent, windows / "System32", windows,
+)))
 app_info = run_path(str(ROOT / "src" / "__init__.py"))
 app_name = app_info["APP_NAME"]
 app_display_name = app_info["APP_DISPLAY_NAME"]
@@ -48,7 +55,14 @@ datas = list(public_files["assets"](ROOT))
 # ---------------------------------------------------------------------------
 # 2. 动态收集 zxing-cpp 与 PySide6 QtSvg 插件（杜绝单文件丢失 SVG 勾选/箭头图标）
 # ---------------------------------------------------------------------------
-binaries: list[tuple[str, str]] = []
+# Resolve same-name native libraries from the verified interpreter only.
+binaries: list[tuple[str, str]] = [
+    (str(base / "DLLs" / name), ".")
+    for name in ("libcrypto-3-x64.dll", "libssl-3-x64.dll", "libexpat.dll", "sqlite3.dll")
+]
+binaries += [(str(base / name), ".") for name in ("vcruntime140.dll", "vcruntime140_1.dll")]
+qt_dir = Path(importlib.util.find_spec("PySide6").origin).parent
+binaries += [(str(qt_dir / name), ".") for name in ("MSVCP140.dll", "MSVCP140_1.dll", "MSVCP140_2.dll")]
 hiddenimports: list[str] = [
     "PySide6.QtSvg",
     "PySide6.QtSvgWidgets",
@@ -90,6 +104,7 @@ if pyside_spec and pyside_spec.origin:
 # 3. 排除无用重型依赖，控制单文件体积
 # ---------------------------------------------------------------------------
 excludes: list[str] = [
+    "PIL.ImageMath",
     "tkinter",
     "_tkinter",
     "matplotlib",
@@ -133,7 +148,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[str(ROOT / "packaging/qt_fonts.py")],
     excludes=excludes,
     noarchive=False,
     optimize=0,

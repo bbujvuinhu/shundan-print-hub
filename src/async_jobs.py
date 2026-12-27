@@ -390,9 +390,12 @@ class AsyncJobManager(QObject):
                     continue
                 except (ValueError, OSError, RuntimeError) as exc:
                     if event and event.retry < 5:
+                        # Commit only the valid prefix. Requeue the untouched tail
+                        # behind the retry, ahead of arrivals seen during parsing.
                         retry.append(event.later())
-                    else:
-                        errors.append(f"{fpath.name}: {exc}")
+                        retry.extend(arrivals[idx:])
+                        break
+                    errors.append(f"{fpath.name}: {exc}")
                     continue
 
                 is_reloaded_printed = False
@@ -863,7 +866,8 @@ class AsyncJobManager(QObject):
                 if not raw_bitmap and (not xps_bytes or page_entry is None):
                     return
 
-                direct = images = evidence = hit = rule_digest = None
+                direct = images = evidence = hit = rule_digest = handoff = None
+                local_summary = []
                 glyphs = []
                 try:
                     had_issue = rec.product_issue
@@ -890,7 +894,8 @@ class AsyncJobManager(QObject):
                             changed = enrich_xps_page_with_roi_ocr(
                                 xps_bytes, part_name, xml_bytes, rec, glyphs=glyphs,
                                 page_width=pw, page_height=ph, file_sha256=digest,
-                                resources=resources, image_parts=images, enable_ocr=True, rules=rules)
+                                resources=resources, image_parts=images, enable_ocr=True, rules=rules,
+                                local_summary=local_summary if automatic and not policy else None)
                 except Exception:
                     rec.product_issue = "补识别失败，请重试"
                     changed = False
@@ -903,11 +908,16 @@ class AsyncJobManager(QObject):
                         mark in rec.product_issue for mark in ("冲突","重复","分配","归属","不一致")):
                     try:
                         if not direct:
+                            if (automatic and not raw_bitmap and images and len(images)==1
+                                    and not glyphs and rec.tracking_no and not policy):
+                                from .ocr_engine import FullPageRead
+                                handoff = FullPageRead(rec, token)
                             evidence = (inspect(rec) if raw_bitmap or images is None else
-                                inspect_loaded(rec,xps_bytes,digest,part_name,xml_bytes,images))
+                                inspect_loaded(rec,xps_bytes,digest,part_name,xml_bytes,images,handoff=handoff))
                             with history_db.batch_transaction():
                                 policy_now = store.active(evidence.shape)
                                 if policy_now:
+                                    handoff = None
                                     hit = store.read(evidence,rec,feedback=False)
                                     if hit:
                                         rule_digest = policy_now["digest"]
@@ -922,16 +932,24 @@ class AsyncJobManager(QObject):
                             rec.product_issue="商品低置信，需核对原件"
                     except Exception:
                         # Local evidence is optional. Keep the original diagnosis on decoder failures.
-                        pass
+                        handoff = None
                 from .mdparse import DETAIL_NOTICE, has_detail_notice
                 if not rec.items and not rec.erp_product and (
                         getattr(evidence, "separate_detail", False) or has_detail_notice(g.text for g in glyphs)):
                     rec.product_issue = DETAIL_NOTICE
                 if not raw_bitmap and images is not None:
                     from .detail_sheet import read as read_detail
+                    if (handoff and (not handoff.saved or rec.items or evidence.note
+                            or evidence.separate_detail or evidence.uncertain_total or rec.product_issue==DETAIL_NOTICE)):
+                        handoff = None
                     try:
-                        if read_detail(rec,xps_bytes,part_name,xml_bytes,resources,ocr=True,images=images):
+                        full = handoff.saved[1] if handoff and local_summary else None
+                        if read_detail(rec,xps_bytes,part_name,xml_bytes,resources,ocr=True,images=images,
+                                       handoff=handoff,verified_digest=digest if automatic else ""):
                             changed=True
+                        elif full and handoff.reused and not token.is_cancelled:
+                            from .label_rows import recover_summary
+                            changed = recover_summary(rec,full,local_summary[0]) or changed
                     except (ValueError,OSError,TypeError,RuntimeError):
                         rec.detail={}
                 if not rec.items and not rec.product_issue:

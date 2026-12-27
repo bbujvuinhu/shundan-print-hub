@@ -157,6 +157,15 @@ def _parse_erp_qty_unit(raw_qty: str) -> tuple[int | float | None, str]:
     return num, m.group(2).strip()
 
 
+def _different_product(old: ProductItem, new: ProductItem) -> bool:
+    """Matching a name or SKU is only a candidate, never permission to change units."""
+    return bool((old.name and new.name and old.name.strip() != new.name.strip())
+                or (old.sku and new.sku and old.sku != new.sku)
+                or (old.unit and new.unit and old.unit.strip() != new.unit.strip())
+                or (old.quantity is not None and new.quantity is not None
+                    and old.quantity != new.quantity))
+
+
 def merge_erp_into_records(
     records: Sequence[WaybillRecord],
     rows: Sequence[dict[str, str]],
@@ -186,7 +195,8 @@ def merge_erp_into_records(
         tn = (rec.tracking_no or "").strip().upper()
         if not tn or tn not in erp_by_tracking:
             continue
-        if rec.batch_state != "pending" or rec.print_status != "待打印" or rec.is_archived_reloaded or rec.manual_verified:
+        if (rec.batch_state != "pending" or rec.print_status != "待打印"
+                or rec.is_archived_reloaded or rec.manual_verified or rec.quantity_issue):
             continue
         if counts[tn] > 1 or rec.is_multi_piece:
             rec.product_issue = "同号多件，请在发货工作台按包核对"
@@ -253,12 +263,20 @@ def merge_erp_into_records(
             ordered = []
             for old in rec.items:
                 choices = [it for it in erp_items if (it.sku and it.sku == old.sku) or it.name == old.name]
-                if len(choices) != 1 or (old.sku and choices[0].sku and old.sku != choices[0].sku) or (
-                        old.quantity is not None and choices[0].quantity is not None and old.quantity != choices[0].quantity):
+                if len(choices) != 1 or _different_product(old, choices[0]):
                     break
                 ordered.append(choices[0])
-            if len(ordered) != len(rec.items) or len({id(x) for x in ordered}) != len(erp_items):
-                rec.product_issue = "订单商品或件数冲突，原值已保留"
+            if (len(ordered) != len(rec.items) or len(ordered) != len(erp_items)
+                    or len({id(x) for x in ordered}) != len(erp_items)):
+                rec.product_issue = "订单商品、数量或单位冲突，原值已保留"
+                continue
+            # A partial spreadsheet may add information to clean records, but
+            # it is not enough to clear a pre-existing review on printed rows.
+            if rec.product_issue and any(
+                not item.name or type(item.quantity) is not int or item.quantity <= 0
+                or (old.unit and not item.unit)
+                for old, item in zip(rec.items, ordered)
+            ):
                 continue
             erp_items = ordered
         matched += 1

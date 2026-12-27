@@ -7,8 +7,10 @@ from pathlib import Path
 import re
 from . import goods_review, runtime, reading_cloud, reading_memory as memory
 from .models import ProductItem
-from .product_evidence import eq,canonical,in_list,bad_sum
+from .product_evidence import (eq,canonical,in_list,bad_sum,REPROCESS_CONFLICT,
+                               row_key,same_goods,sku_consistent,other_owner)
 from .page_evidence import inspect
+from .label_rows import summary_issue,checked_total
 from .reading_source import Line, LABEL, NAMES, caption, match
 from .review_edit import identity
 
@@ -26,6 +28,7 @@ class Query:
     only_pending: bool=False
     show_spec: bool=False
     three: bool=False
+    quick: bool=False
 
 
 def request(text):
@@ -51,15 +54,18 @@ def request(text):
 def fingerprint(r):
     return (identity(r),r.product_info,r.product_source,r.sku,r.erp_product,r.manual_verified,
             r.batch_state,r.print_status,r.is_duplicate,r.is_multi_piece,r.needs_review,
-            r.source_format,r.raw_lang,r.last_attempt_id,r.last_batch_id,r.is_archived_reloaded)
+            r.source_format,r.raw_lang,r.last_attempt_id,r.last_batch_id,r.is_archived_reloaded,
+            tuple(i.unit for i in r.items),r.quantity_issue)
 
 
-def protected(r):
+def protected(r,*,recheck=False):
     return (r.manual_verified or r.erp_product or r.batch_state!="pending" or r.print_status!="待打印"
             or r.is_archived_reloaded or r.is_duplicate or r.needs_review or not r.tracking_no
+            or r.product_source=="订单表"
             or r.is_multi_piece or r.last_attempt_id or r.last_batch_id or getattr(r,"_trial","")
             or getattr(r,"_dispatch_issue","") or r.goods_reason=="关联冲突"
-            or re.search("冲突|留空|人工|锁定|占用|重复|待补识别|归属",r.product_issue)
+            or (not (recheck and r.product_issue==REPROCESS_CONFLICT)
+                and re.search("冲突|留空|人工|锁定|占用|重复|待补识别|归属",r.product_issue))
             or (r.product_info and not r.items))
 
 
@@ -157,7 +163,14 @@ class Decision:
     technical: list=field(default_factory=list)
     triplet: tuple=field(default=(),repr=False)
     goods_warning: str=""
+    rechecked: bool=False
+    expanded: bool=False
+    batch_image: bool=False
+    batch_cached: bool=False
+    batch_crops: int=0  # distinct images on the single request or session hit
     def trace(self):
+        if self.batch_image and not self.attempts and not self.cache_hits:
+            return "合并识图 · 本页未单独请求"
         if self.attempts:
             return f"请求 {self.attempts} 次 · 收到响应 {self.responses} 次" + (" · 另有缓存" if self.cache_hits else "")
         return "请求 0 次 · 命中缓存" if self.cache_hits else "请求 0 次"
@@ -174,7 +187,67 @@ def version(path):
     return (s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
 
 
+def explicit_row(text,item):
+    """The one-row detail layout must account for every character and the unit."""
+    from .reading_source import ADDRESS, COMMENTARY, FORBID, SECRET
+    if any(p.search(text) for p in (ADDRESS,COMMENTARY,FORBID,SECRET)):
+        return False
+    match=re.fullmatch(
+        r"(?:商品名称|商品|品名|货品|产品名称):\s*([一-龥a-z][一-龥a-z0-9._-]{0,27}?)"
+        r"\s*SKU\s*:\s*([a-z0-9._-]{1,32})\s*规格\s*:\s*([一-龥a-z0-9._/+-]{1,24})"
+        r"\s*(?:数量|件数)\s*:\s*([1-9][0-9]{0,3})\s*([件个双套包盒条只瓶袋本对箱张组支份])",text,re.I)
+    return bool(match and match.groups()==(item.name,item.sku,item.specification,str(item.quantity),item.unit))
+
+
+def detailed_rows(page,*,bound_repeat=False,single=False):
+    """Strict, local-only evidence. Never manufacture a multi-row cloud crop."""
+    from .detail_sheet import LABEL, UNSAFE, QTY, line_item
+    from .page_evidence import PRIVATE,AD
+    from unicodedata import normalize
+    rows=[w for w in page.words if w.role=="商品/数量"]
+    if (page.note or page.separate_detail or getattr(page,"size_block",None)
+            or not (len(rows)==1 if single else 2<=len(rows)<=12)):
+        return []
+    result=[]
+    bottom=450
+    names={}
+    seen=set()
+    for w in sorted(rows,key=lambda w:w.box[1]):
+        text=normalize("NFKC",w.text)
+        if (not bottom<=w.box[1]<w.box[3]<=840 or not .98<=w.score<=1
+                or not LABEL.match(text) or len(LABEL.findall(text))!=1
+                or any(x.search(text) for x in (AD,PRIVATE,UNSAFE))
+                or not (qty:=QTY.search(text))
+                or re.search(r"(?:数量|件数|[×*])\s*:?\s*\d|\d\s*[件个双套包盒条只瓶袋本对箱张组支份]",text[:qty.start()])):
+            return []
+        item=line_item(text)
+        if (not item or not item.sku or not item.unit or not item.name.strip()
+                or not 0<item.quantity<=9999 or not re.fullmatch(r"[A-Za-z0-9._-]+",item.sku)):
+            return []
+        if len(rows)==1 and (w.source not in ("原文","CPU") or not explicit_row(text,item)):
+            return []
+        sku=canonical("sku",item.sku)
+        key=(sku,canonical("specification",item.specification))
+        if (key in seen and not bound_repeat) or names.setdefault(sku,item.name)!=item.name:
+            return []
+        seen.add(key)
+        bottom=w.box[3]
+        result.append(Line(item,f"本机商品行 {len(result)+1}"))
+    return [] if summary_issue(page,[x.item for x in result]) else result
+
+
+def confirmed_repeat(r,page):
+    """A no-write check only. Require both bound and fresh, disjoint evidence."""
+    count=checked_total(r)
+    if (not count or page.totals!=[count] or protected(r) or not sku_consistent(r.sku,r.items)):
+        return False
+    rows=detailed_rows(page,bound_repeat=True)
+    return same_goods(r.items,[x.item for x in rows])
+
+
 def proof(page):
+    if getattr(page,"small_print",False):
+        return [],"商品字过小，请核对原件"
     sized=getattr(page,"size_block",None)
     if sized is not None:
         if page.note:return [],page.note
@@ -187,12 +260,18 @@ def proof(page):
     if counted and (len(page.goods())!=1 or len(counted)!=1 or counted[0].box[1]>=840
                     or counted[0].box[3]>865 or counted[0].score<.95):
         return [],"计件归属或商品区待核"
+    if len(page.goods())>1:
+        strong=detailed_rows(page)
+        if strong:return strong,""
     lines=[]
     for j,w in enumerate(page.words,1):
         if w.role!="商品/数量" or w.box[1]>=865:continue
         if w.source=="CPU" and ("品目" in w.text or "内装" in w.text) and not 450<=w.box[1]<700:
             return [],"位置偏离商品区，未改"
         item=caption(w.text)
+        if not item and len(page.goods())==1:
+            strong=detailed_rows(page,single=True)
+            if strong:return strong,""
         if not item or not .95<=w.score<=1:
             return [],"商品行不完整或置信度低"
         lines.append(Line(item,f"{w.source} 第 {j} 行 · 坐标 {','.join(map(str,w.box))}"))
@@ -201,8 +280,79 @@ def proof(page):
     return lines,""
 
 
-def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
+def confirmed_fields(r,page=None,records=()):
+    """Explicit no-edit confirmation of a legacy reprocess warning only."""
+    if (r.product_issue!=REPROCESS_CONFLICT or r.source_format!="XPS"
+            or r.batch_state!="pending" or r.print_status!="待打印" or r.last_attempt_id or r.last_batch_id
+            or r.erp_product or r.is_archived_reloaded or r.needs_review or r.is_duplicate
+            or r.product_source=="订单表" or other_owner(r,records)
+            or r.is_multi_piece or not r.tracking_no or getattr(r,"_dispatch_issue","")
+            or r.detail.get("pages") or r.detail.get("role")=="sheet" or not r.items
+            or not sku_consistent(r.sku,r.items)
+            or not all(i.name and type(i.quantity) is int and i.quantity>0 for i in r.items)):
+        raise ValueError("请先核对原件及商品差异")
+    try:
+        from .three_lines import extract
+        check=Decision(r.page_id,r.tracking_no[-4:],None,())
+        _,tn,items,_,conflict,low=extract(r,check)
+        page=page or inspect(r)
+        local,why=proof(page)
+        if (tn and tn==r.tracking_no.upper() and not conflict and not low and not check.goods_warning
+                and not page.note and not page.separate_detail and not why
+                and same_goods(r.items,items) and same_goods(r.items,[x.item for x in local])
+                and goods_review.compute_file_sha256(r.source_path)==r.file_sha256):
+            return dict(items=deepcopy(r.items),product_info=r.product_info,sku=r.sku)
+    except (OSError,ValueError):
+        pass
+    raise ValueError("原件未证实读数一致，请按原件核正商品明细")
+
+
+def restored_rows(r,page,items):
+    """Keep existing lines verbatim. Only proven gaps in a local crop may be filled."""
+    if (not r.items or r.product_source!="局部识别" or r.product_issue not in ("",REPROCESS_CONFLICT)
+            or len(items)<=len(r.items) or not sku_consistent(r.sku,r.items)
+            or not same_goods(items,[x.item for x in detailed_rows(page)])):
+        return []
+    known={row_key(x):x for x in r.items}
+    if len(known)!=len(r.items) or not known.keys()<=set(map(row_key,items)):
+        return []
+    return [deepcopy(known.get(row_key(x),x)) for x in items]
+
+
+def reconcile_local(r,d,page,items,tn,low):
+    """Only a complete page matching the local evidence may repair an existing row set."""
+    if (not d.ver or protected(r,recheck=True) or r.source_format!="XPS" or not r.items
+            or r.detail.get("pages") or r.detail.get("role")=="sheet"
+            or not tn or tn!=r.tracking_no.upper() or low or d.goods_warning
+            or page.note or page.separate_detail or not sku_consistent(r.sku,r.items)
+            or not all(x.name and type(x.quantity) is int and x.quantity>0 for x in items)):
+        return False
+    if r.product_issue==REPROCESS_CONFLICT:
+        local,why=proof(page)
+        if not why and same_goods(items,[x.item for x in local]) and same_goods(items,r.items):
+            d.proposed=deepcopy(r.items)
+            d.rechecked=True
+            d.method="本机原件重核"
+            d.evidence.append("品名、货号、规格、件数和单位一致，已核对旧提示")
+            return True
+    if restored:=restored_rows(r,page,items):
+        d.proposed=restored
+        d.expanded=True
+        d.method="本机整页补行"
+        d.evidence.append(f"原有 {len(r.items)} 款逐项一致，整页共 {len(items)} 款")
+        return True
+    return False
+
+
+def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None,group=None):
     d=Decision(r.page_id,r.tracking_no[-4:],ver,fingerprint(r))
+    if r.quantity_issue and q.fill:
+        d.cloud_status="未调用 · 旧单数量待核"
+        return d.reject(r.quantity_issue+"，请右键人工核正",True)
+    if q.quick:
+        if not unique or not ver or protected(r):
+            return d.reject("同号、占用或已有保护，保留原值",True)
+        if group is None:token=None
     if q.three:
         from .three_lines import read_original
         return read_original(r,d,db,cancel,q.fill,unique,ref)
@@ -216,7 +366,8 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
     try:
         d.source_stat=version(r.source_path)
         if d.source_stat[1]>128*1024*1024:return d.reject("原件过大，请单独核对")
-        if goods_review.compute_file_sha256(r.source_path)!=r.file_sha256:
+        digest=group.digest(r.source_path,d.source_stat) if q.quick and group else goods_review.compute_file_sha256(r.source_path)
+        if digest!=r.file_sha256:
             return d.reject("原件已换",True)
         for k in q.bill:
             value=getattr(r,BILL[k])
@@ -233,18 +384,30 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
             d.cloud_status="未调用 · 已关联详单"
             d.evidence.extend(display(x,q.fields) for x in r.items)
             return d
+        if (q.quick and r.items and not r.goods_review and
+                r.product_source not in ("","局部识别") and all(i.name and i.quantity for i in r.items)):
+            d.method="沿用记录"
+            d.cloud_status="未调用 · 已有完整商品"
+            d.evidence.extend("原记录 · "+display(i,q.fields) for i in r.items)
+            return d
         need=not r.items or r.goods_review or any(not getattr(i,k) for i in r.items for k in q.fields
              if k in ("name","quantity") or len(q.fields)==1 or (k=="specification" and not r.product_source.startswith("AI 阅读")))
+        full_read=q.fill and q.fields==GAPS and not ref
+        if full_read and r.product_source in ("局部识别","局部与整页识别"):
+            need=True
         page=None
         local=[]
         uncertain=""
         priority=False
         if token and api and q.fill and q.fields and not ref and ver and unique and not protected(r):
-            try:priority=api.meter.status()[0].mode==2
+            try:priority=not q.quick and api.meter.status()[0].mode==2
             except Exception:
                 d.cloud_status="未调用 · 预算不可读，仅本机处理"
                 token=None
-        if need or q.inspect_all or priority:
+        # Older reads could store complete-looking rows without checking units.
+        # An additional local check must not itself enable cloud access or a write.
+        audit_only=full_read and r.product_source.startswith("AI 阅读") and not (need or q.inspect_all or priority)
+        if need or q.inspect_all or priority or audit_only:
             if token and not ref and q.fill and unique and ver and not protected(r):
                 d.cloud_status="未调用 · 无法完成原件检查，请核对文件"
             page=inspect(r)
@@ -262,18 +425,30 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
                     if ads:d.evidence.append("广告已排除 · "+("页脚" if any(a.box[1]>815 for a in ads) else "页内"))
                     else:d.evidence.append("未见明确广告")
 
+            if (not ref and unique and ver and r.detail.get("repeat_proof")
+                    and confirmed_repeat(r,page)):
+                d.cloud_status="未调用 · 本机原件与重复行合计一致"
+                d.evidence.extend(display(i,q.fields) for i in r.items)
+                return d
             local,uncertain=proof(page)
             if uncertain.startswith("计件归属"):
                 return d.reject(uncertain)
-            if not local and getattr(page,"totals",None) and page.goods():
+            # An empty totals list only rules out the legacy 件 counter.
+            # A disputed summary must stop before the model or its cache.
+            warning=summary_issue(page,[x.item for x in local])
+            if warning or (not local and (getattr(page,"totals",None)
+                                         or getattr(page,"summary_guard",None) is not None) and page.goods()):
                 d.cloud_status="未调用 · 商品明细或合计待核"
-                return d.reject(uncertain or "商品明细与合计待核")
+                return d.reject(warning or uncertain or "商品明细与合计待核")
+            if audit_only:
+                d.evidence.extend("原记录 · "+display(i,q.fields) for i in r.items)
+                return d
             from .mdparse import DETAIL_NOTICE
             if (not ref and not r.items and not r.erp_product and not local and not page.goods()
                     and not getattr(page, "size_block", None)
                     and (getattr(page, "separate_detail", False) or r.product_issue == DETAIL_NOTICE)):
                 d.cloud_status = "未调用 · 原页提示商品详单另出"
-                return d.reject(DETAIL_NOTICE)
+                return d.reject(r.detail_warning or DETAIL_NOTICE)
             if page.note:uncertain="本机未能读全，待核原件"
             if getattr(page,"size_block",None):
                 d.position=page.size_top
@@ -289,7 +464,8 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
                     uncertain="仅见短词，请核对原件"
                 elif len(page.goods())==1:
                     word=page.goods()[0]
-                    if (word.score>=.95 and re.fullmatch(r"(品目|内装|商品名称)[:：][一-龥]{2,12}[（(][一-龥]{1,6}[）)](?:计|购|共)[0-9]{0,3}件",word.text)
+                    if (word.score>=.95 and not getattr(page,"small_print",False)
+                            and re.fullmatch(r"(品目|内装|商品名称)[:：][一-龥]{2,12}[（(][一-龥]{1,6}[）)](?:计|购|共)[0-9]{0,3}件",word.text)
                             and not goods_review.PRIVATE.search(word.text)):
                         d.local_hint="候选文字　"+word.text
                         d.technical.append(word.source+" · "+str(word.box))
@@ -298,6 +474,17 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
                 d.evidence.append(display(x.item,q.fields))
                 if q.fields==GAPS or q.inspect_all:
                     d.evidence.append("原文　"+re.sub(r"([计购共])([0-9]+)件",r"\1 \2 件",x.item.text))
+        if (page and local and not uncertain and r.items and unique and full_read and ver
+                and not protected(r,recheck=True) and r.source_format=="XPS"
+                and (r.product_issue==REPROCESS_CONFLICT or len(local)>len(r.items))):
+            from .three_lines import extract
+            _,tn,items,_,conflict,low=extract(r,d)
+            if not conflict and not cancel.is_set() and reconcile_local(r,d,page,items,tn,low):
+                d.cloud_status="未调用 · 本机原件重核"
+                return d
+            if r.product_issue==REPROCESS_CONFLICT:
+                _,delta=combine(r.items,local,NAMES)
+                return d.reject((delta or "原件未证实商品一致")+"，保留原值")
         observed,problem=combine(r.items,local,NAMES)
         if r.items:
             shown=q.fields
@@ -321,7 +508,10 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
             observed=compared
         elif (page and page.crop and not page.note and len(page.goods())==1 and token is not None
               and api is not None and not protected(r) and unique and ver and q.fields and q.fill
-              and not d.local_hint and goods_review.match_line(page.visible)):
+              and not d.local_hint and goods_review.match_line(page.visible)
+              and (not q.quick or group and group.wants(page))):
+            if q.quick:
+                return group.stage(r,d,page)
             from .reading_cloud import corroborate
             from .recognition_cloud import CloudError,EvidenceError,ProcessedCrop
             activity=getattr(api,"activity",lambda:(0,0))
@@ -367,6 +557,8 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
                 if cancel.is_set() or getattr(api,"reading_token",None)!=token:
                     return d.reject("已取消或授权已撤销",True)
                 d.evidence.append("云端未通过，保留本机结果")
+        if q.quick and not uncertain and local:
+            d.cloud_status="未调用 · 原件已在本机核实"
         if uncertain:return d.reject(uncertain)
         if not observed:
             blank=page and not page.calls and not page.note and not page.goods()
@@ -396,24 +588,31 @@ def read(r,ver,q,ref,single,cancel,*,api=None,token=None,unique=True,db=None):
             return d
         if not ver or protected(r):return d.reject("已保护或占用，未改",True)
         if not q.fields:return d
-        final,error=combine(r.items,[Line(x,"") for x in observed],q.fields)
-        if error:return d.reject(error)
-        sized_only=bool(page and getattr(page,"size_block",None) and not ref and q.fields==GAPS)
-        if not all(i.name or (sized_only and i.sku and i.specification and i.quantity) for i in final):
-            return d.reject("缺少可核实品名")
-        if r.sku and any(i.sku and not in_list(i.sku,r.sku) for i in final):
-            return d.reject("SKU 不一致")
-        if final!=r.items:
-            for x in final:
-                if not x.text:x.text=" ".join(filter(None,[x.sku if sized_only else "",x.name,x.specification,f"×{x.quantity}" if x.quantity else ""]))
-            d.proposed=final
-        if any(not i.name for i in final):d.reason="已核对货号和件数，原件缺品名"
-        elif any(not i.quantity for i in final):d.reason="数量未确定"
-        elif len(q.fields)==1 and any(not getattr(i,q.fields[0]) for i in final):d.reason="指定字段未确定"
-        return d
+        return propose(d,r,observed,q,page,ref)
     except Exception:
         d.failed=True
         return d.reject("未能读取本页，已保留原值")
+
+
+def propose(d,r,observed,q,page,ref):
+    """One final merge policy for local, individual and grouped reads."""
+    final,error=combine(r.items,[Line(x,"") for x in observed],q.fields)
+    if error:return d.reject(error)
+    sized_only=bool(page and getattr(page,"size_block",None) and not ref and q.fields==GAPS)
+    if not all(i.name or (sized_only and i.sku and i.specification and i.quantity) for i in final):
+        return d.reject("缺少可核实品名")
+    if r.sku and any(i.sku and not in_list(i.sku,r.sku) for i in final):
+        return d.reject("SKU 不一致")
+    if final!=r.items:
+        if page and (warning:=summary_issue(page,final)):
+            return d.reject(warning)
+        for x in final:
+            if not x.text:x.text=" ".join(filter(None,[x.sku if sized_only else "",x.name,x.specification,f"×{x.quantity}" if x.quantity else ""]))
+        d.proposed=final
+    if any(not i.name for i in final):d.reason="已核对货号和件数，原件缺品名"
+    elif any(not i.quantity for i in final):d.reason="数量未确定"
+    elif len(q.fields)==1 and any(not getattr(i,q.fields[0]) for i in final):d.reason="指定字段未确定"
+    return d
 
 
 def install(db):
@@ -433,10 +632,14 @@ def latest(db):
 
 def write(db,c,op,d,r,undo=False):
     """Called in a short transaction on the UI thread after the worker verifies original bytes."""
-    if not r or not d.ver or protected(r) or fingerprint(r)!=d.stamp or not db.document_page_matches(d.ver):
+    recheck=bool(r and not undo and ((d.rechecked and d.proposed==r.items)
+                 or (d.expanded and r.product_source=="局部识别" and all(i in d.proposed for i in r.items))))
+    if not r or r.quantity_issue or not d.ver or protected(r,recheck=recheck) or fingerprint(r)!=d.stamp or not db.document_page_matches(d.ver):
         raise ValueError("页或状态已变")
     if version(r.source_path)!=d.source_stat or len(r.file_sha256)!=64:raise ValueError("原件已变")
     pid=r.page_id
+    if c.execute("SELECT 1 FROM quantity_check WHERE pid=? AND aid='' AND reason<>''",(pid,)).fetchone():
+        raise ValueError("旧单数量仍待核，请先按原件核正")
     if d.memory_key and memory.lookup(c,d.memory_key,pid)!=d.memory:
         raise ValueError("记忆已变")
     prior=db.get_page(pid)
@@ -452,10 +655,10 @@ def write(db,c,op,d,r,undo=False):
         patch=json.loads(row[0])
     else:
         patch={"items":[i.to_dict() for i in d.proposed],
-               "product_info":r.product_info or "、".join(i.text for i in d.proposed),
+               "product_info":(r.product_info if not d.expanded else "") or "、".join(i.text for i in d.proposed),
                "product_source":"AI 阅读 · "+d.method,
                "product_issue":"" if all(i.quantity for i in d.proposed) else "数量待核",
-               "sku":r.sku or ",".join(dict.fromkeys(i.sku for i in d.proposed if i.sku))}
+               "sku":(r.sku if not d.expanded else "") or ",".join(dict.fromkeys(i.sku for i in d.proposed if i.sku))}
     previous={k:saved.get(k,[] if k=="items" else "") for k in keys}
     saved.update(patch)
     result=c.execute("""UPDATE pages SET parsed_snapshot_json=?,items_json=? WHERE page_id=? AND field_version=?

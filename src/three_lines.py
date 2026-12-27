@@ -7,10 +7,12 @@ import re
 from unicodedata import normalize
 
 from . import vault, runtime
-from .detail_sheet import NUMBER,LABEL,UNSAFE,line_item,raster_lines,page_bars
+from .detail_sheet import NUMBER,LABEL,UNSAFE,line_item,raster_lines,page_bars,visible_page
 from .carriers import is_valid_tracking_no
-from .mdparse import read_file_shared,load_xps_pages_with_parts,extract_page_glyphs_and_size,_group_visual_lines,has_detail_notice
-from .image_xps import extract_page_images_with_names,decode_barcodes_from_image_bytes
+from .label_rows import summary_issue
+from .mdparse import read_file_shared,load_xps_pages_with_parts,has_detail_notice
+from .image_xps import extract_page_images_with_names,decode_barcodes_from_image_bytes,markup_bytes
+from .waybill_numbers import tracking, vector_evidence
 
 UNKNOWN="未识别"
 WAIT="详单待补"
@@ -112,16 +114,21 @@ def extract(rec,d):
     raw=read_file_shared(runtime.local(Path(rec.source_path)))
     if sha256(raw).hexdigest()!=rec.file_sha256: raise ValueError()
     _,part,xml=next(p for p in load_xps_pages_with_parts(raw,only_page=rec.page_index) if p[0]==rec.page_index)
-    gl,w,h=extract_page_glyphs_and_size(xml,visible_only=True)
-    lines=[" ".join(x.text for _,x in row if 0<=x.x<w and 0<=x.y<=h)
-           for _,row in _group_visual_lines(list(enumerate(gl)))]
+    page=visible_page(xml)
+    lines=page[3]
+    from .label_decision import decide, matrix_checks, visible_runs
+    direct=vector_evidence(xml)
+    extra=set()
+    markup=markup_bytes(xml)
     imgs=extract_page_images_with_names(raw,part,xml)
-    symbols=set()
+    symbols=set(direct.symbols)
     uncertain=False
     thin=False
     for _,data in imgs:
-        for txt,fmt in decode_barcodes_from_image_bytes(data):
-            if is_valid_tracking_no(txt):symbols.add(txt.upper())
+        pairs=decode_barcodes_from_image_bytes(data)
+        extra.update(matrix_checks(pairs))
+        for txt,fmt in pairs:
+            if number:=tracking(txt,fmt):symbols.add(number)
         im=imgs.open(data)[0]
         if im is None or im.width<180:continue
         if im.height<90 or im.height<im.width*.22:
@@ -129,17 +136,20 @@ def extract(rec,d):
             continue
         d.ocr+=1
         results,low=raster_lines(im)
+        if getattr(results,"small_print",False):
+            d.goods_warning="商品字过小，请核对原件"
         lines.extend(results)
         uncertain |= low
     lines=[x.strip() for x in lines if x.strip()]
     printed={m[1].upper() for line in lines for m in NUMBER.finditer(normalize("NFKC",line))}
     bare={t.upper() for t in lines if is_valid_tracking_no(t) and
           (t.upper()==rec.tracking_no.upper() or re.match(r"[A-Za-z]",t))}
-    if b"Path" in xml and (xml.count(b"Path")>20 or not (printed or symbols or bare)):
+    if not direct.matching_pair and b"Path" in markup and (markup.count(b"Path")>20 or not (printed or symbols or bare)):
         symbols.update(page_bars(raw,rec.page_index))
-    codes=printed|symbols|bare
+    choice=decide(lines,symbols,weak=direct.checks,matrix=extra,runs=visible_runs(page),current=rec.tracking_no)
+    codes=choice.allowed(printed|symbols|bare|{choice.number})-{''}
     tn=next(iter(codes)) if len(codes)==1 else ""
-    conflict=len(codes)>1 or bool(tn and rec.tracking_no and tn!=rec.tracking_no.upper())
+    conflict=choice.conflict or len(codes|direct.checks)>1 or bool(tn and rec.tracking_no and tn!=rec.tracking_no.upper())
     if conflict or not is_valid_tracking_no(tn):tn=""
     items=[]
     incomplete=False
@@ -152,7 +162,6 @@ def extract(rec,d):
             it=caption(text)
         if it and not re.search(r"^\d+(?:\.\d+)?$",it.name):items.append(it)
         elif LABEL.match(text):incomplete=True
-    from .product_evidence import totals,bad_sum
     from .size_lines import block
     sized=block(lines,(rec.recipient,rec.address,rec.privacy_phone,rec.tracking_no))
     if (not items and not uncertain and not conflict and
@@ -170,14 +179,18 @@ def extract(rec,d):
                 (sized is not None and getattr(page,"size_block",None)) or strict_strip):
             items=[x.item for x in proof]
             incomplete=False
-    if bad_sum(totals(lines),items):
+    # The item parser skips totals. Check the unfiltered original before
+    # displaying a product or using its quantity to fill an empty record.
+    if warning:=summary_issue(lines,items):
         items=[]
-        d.goods_warning="商品明细与合计件数不一致或不全"
+        d.goods_warning=warning
+    elif d.goods_warning:
+        items=[]
     elif incomplete and items:
         items=[]
         d.goods_warning="商品行未读全，未补写"
     addr=address(lines)
-    if not addr and not conflict and not any(ADDR.match(t) for t in lines) and (b"Path" in xml or imgs):
+    if not addr and not conflict and not any(ADDR.match(t) for t in lines) and (b"Path" in markup or imgs):
         addr=rendered_address(raw,rec.page_index,d)
     return lines,tn,items,addr,conflict,uncertain
 
@@ -219,11 +232,23 @@ def read_original(r,d,db,cancel,fill,unique,ref):
         if waiting:missing.insert(0,WAIT)
         if low:missing.append("图像有低置信字段")
         if missing:d.reason="、".join(missing)+("未读全" if missing!=[WAIT] else "")
-        if d.goods_warning and not items:d.reason=d.goods_warning
+        if d.goods_warning and not items:
+            missing=[name for name in missing if name!="商品"]
+            d.reason=d.goods_warning+("；"+"、".join(missing)+"未读全" if missing else "")
         if not any(x!=UNKNOWN for x in d.triplet):
             d.failed=True
-            return d.reject("原页未读到可靠字段")
+            return d.reject(d.reason if d.goods_warning else "原页未读到可靠字段")
         if items and r.items:
+            if (d.ver and tn and not low and not cancel.is_set() and r.detail.get("repeat_proof")
+                    and reader.same_goods(r.items,items)):
+                page=reader.inspect(r)
+                d.ocr+=page.calls
+                if reader.confirmed_repeat(r,page):
+                    return d
+            if (fill and d.ver and tn and not low and not cancel.is_set() and not reader.protected(r,recheck=True)
+                    and (r.product_issue==reader.REPROCESS_CONFLICT or len(items)>len(r.items))
+                    and reader.reconcile_local(r,d,reader.inspect(r),items,tn,low)):
+                return d
             _,why=reader.combine(r.items,[reader.Line(x,"") for x in items],reader.NAMES)
             if why:
                 d.reason="原件与现有商品"+why.split("（",1)[0]+"，保留记录"
@@ -242,6 +267,8 @@ def read_original(r,d,db,cancel,fill,unique,ref):
                         if len(matched)==1 and not x.unit: x.unit=matched[0].unit
                         if not x.text:
                             x.text=" ".join(filter(None,(x.name,x.sku,x.specification,f"×{x.quantity}{x.unit or '件'}")))
+                    if warning:=summary_issue(lines,final):
+                        return d.reject(warning)
                     d.proposed=final
                     d.evidence=["三行读取 · 仅补商品空项"]
         return d

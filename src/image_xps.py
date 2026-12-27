@@ -52,7 +52,22 @@ from .waybill_layout import (
 )
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".gif", ".wdp", ".hdp"}
-_IMAGE_SRC_RE = re.compile(r'\bImageSource\s*=\s*"([^"]+)"', re.IGNORECASE)
+
+
+def markup_bytes(xml: bytes) -> bytes:
+    """A UTF-8 view for markup searches only. Keep the original bytes for print and identity."""
+    if b"\x00" not in xml[:8]:
+        return xml
+    if xml.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-16-be" if xml.startswith(b"\x00") else "utf-16-le"
+    return xml.decode(encoding, errors="replace").encode("utf-8")
+
+
+def has_image_reference(xml: bytes) -> bool:
+    markup = markup_bytes(xml)
+    return b"ImageBrush" in markup or b"StaticResource" in markup
 
 
 def is_rapidocr_available() -> bool:
@@ -79,9 +94,14 @@ class PageImages(list):
     def __init__(self):
         super().__init__()
         self.decoded = {}
+        self.overpainted = set()
         self.available = 16 * 1024 * 1024
 
     def open(self, raw):
+        # Keep originals for barcode conflicts. A covered bottom layer is not
+        # independent product evidence for the local, cloud or post-print reader.
+        if id(raw) in self.overpainted:
+            return None, "商品图被遮挡"
         if id(raw) in self.decoded:
             return self.decoded[id(raw)]
         pair = _open_image_safe(raw)
@@ -118,7 +138,7 @@ class ImageResources:
         if not parts:
             return None
         if sum(self.archive.getinfo(p).file_size for _,p in parts)>32*1024*1024:
-            raise ValueError("页面资源过大，请人工复核")
+            raise ValueError("页面资源过大，本次未读取")
         return b"".join(self.archive.read(path) for _,path in sorted(parts))
 
 
@@ -127,34 +147,29 @@ def extract_page_images_with_names(
 ) -> list[tuple[str, bytes]]:
     """Resolve part names and split pieces without opening an archive per page."""
     read_part = (resources or ImageResources(xps_bytes)).read
-    fpage_text = fpage_xml.decode("utf-8", errors="ignore")
-    candidate_paths: list[str] = []
-    for m in _IMAGE_SRC_RE.finditer(fpage_text):
-        resolved = _resolve_xps_uri(fpage_part_name, m.group(1))
-        if posixpath.splitext(resolved)[1].lower() in _IMAGE_EXTS:
-            candidate_paths.append(resolved)
+    from .xps_images import placements, visible_images
+    if not has_image_reference(fpage_xml):
+        return PageImages()
 
-    # 也检查该页 .rels 中的图片资源
-    d = posixpath.dirname(fpage_part_name)
-    base = posixpath.basename(fpage_part_name)
-    rels_path = posixpath.join(d, "_rels", f"{base}.rels") if d else f"_rels/{base}.rels"
-    rels_bytes = read_part(posixpath.normpath(rels_path.lstrip("/")))
-    if rels_bytes:
-        rels_text = rels_bytes.decode("utf-8", errors="ignore")
-        for tm in re.finditer(r'\bTarget\s*=\s*"([^"]+)"', rels_text):
-            resolved = _resolve_xps_uri(fpage_part_name, tm.group(1))
-            ext = posixpath.splitext(resolved)[1].lower()
-            if ext in _IMAGE_EXTS:
-                candidate_paths.append(resolved)
-            elif ext == ".dict":
-                dict_bytes = read_part(resolved)
-                if dict_bytes:
-                    for dm in _IMAGE_SRC_RE.finditer(dict_bytes.decode("utf-8", errors="ignore")):
-                        d_res = _resolve_xps_uri(resolved, dm.group(1))
-                        if posixpath.splitext(d_res)[1].lower() in _IMAGE_EXTS:
-                            candidate_paths.append(d_res)
+    def read_dictionary(ref):
+        return read_part(_resolve_xps_uri(fpage_part_name, ref))
 
+    # A .rels dependency can be unused or point to a full, uncropped asset.
+    # Only follow placements and dictionary references actually painted here.
+    windows = defaultdict(list)
+    candidate_paths = []
     images = PageImages()
+    painted, blocked = set(), set()
+    windows_by_source = placements(fpage_xml, read_dictionary, overpainted=painted)
+    for (ref, source), parts in windows_by_source.items():
+        owner = _resolve_xps_uri(fpage_part_name, ref) if ref else fpage_part_name
+        resolved = _resolve_xps_uri(owner, source)
+        if posixpath.splitext(resolved)[1].lower() in _IMAGE_EXTS:
+            windows[resolved.lower()].extend(parts)
+            candidate_paths.append(resolved)
+            if (ref, source) in painted:
+                blocked.add(resolved.lower())
+
     seen: set[str] = set()
     for cp in candidate_paths:
         key = cp.lower()
@@ -163,7 +178,10 @@ def extract_page_images_with_names(
         seen.add(key)
         raw = read_part(cp)
         if raw:
-            images.append((cp, raw))
+            for part in visible_images(raw, windows.get(key)):
+                images.append((cp, part))
+                if key in blocked:
+                    images.overpainted.add(id(part))
     return images
 
 
@@ -178,47 +196,75 @@ def _open_image_safe(img_bytes: bytes) -> tuple[Image.Image | None, str]:
         if pil.width*pil.height > 16_000_000 or max(pil.size)>10000:
             return None, "位图尺寸超限，需核原件"
         pil.load()
-        if pil.mode not in ("L", "RGB", "RGBA"):
+        if "A" in pil.getbands() or "transparency" in pil.info:
+            # Decode the pixels that survive printing on white label stock.
+            layer = pil.convert("RGBA")
+            pil = Image.new("RGB", layer.size, "white")
+            pil.paste(layer, mask=layer.getchannel("A"))
+        elif pil.mode not in ("L", "RGB"):
             pil = pil.convert("RGB")
         return pil, ""
     except Exception as exc:
         return None, str(exc)
 
 
-def decode_barcodes_from_image_bytes(img_bytes: bytes, *, decoded=None) -> list[tuple[str, str]]:
+def decode_barcodes_from_image_bytes(img_bytes: bytes, *, decoded=None,
+                                     failures: list[str] | None = None) -> list[tuple[str, str]]:
     """使用 zxing-cpp 从图片字节中识别全部角度/尺度的一维码与二维码，返回 [(text, format_name), ...]。"""
     try:
         import zxingcpp
     except ImportError:
+        if failures is not None:
+            failures.append("decoder")
         return []
 
     pil = decoded if decoded is not None else _open_image_safe(img_bytes)[0]
     if pil is None:
+        if failures is not None:
+            failures.append("image")
         return []
 
     found: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    known = []
 
-    def variants():
-        yield pil
-        if min(pil.size)<500 and max(pil.size)<4200:
-            yield pil.resize((pil.width*2,pil.height*2),Image.Resampling.NEAREST)
-        # zxingcpp rotates internally. Retry other orientations lazily on misses.
-        if not found:
-            yield pil.transpose(Image.Transpose.ROTATE_90)
-        if not found:
-            yield pil.transpose(Image.Transpose.ROTATE_270)
-
-    for var in variants():
+    def scan(var):
         try:
             results = zxingcpp.read_barcodes(var)
         except Exception:
-            continue
+            if failures is not None:
+                failures.append("variant")
+            return
         for r in results:
             txt = (r.text or "").strip()
-            if txt and txt not in seen:
-                seen.add(txt)
-                found.append((txt, str(r.format)))
+            pair = (txt, str(r.format))
+            if txt and pair not in seen:
+                seen.add(pair)
+                found.append(pair)
+                if var is pil and str(r.format).replace(" ", "") == "Code128" and hasattr(r, "position"):
+                    p = r.position
+                    corners = (p.top_left, p.top_right, p.bottom_left, p.bottom_right)
+                    xs, ys = zip(*((point.x, point.y) for point in corners))
+                    known.append((min(xs), min(ys), max(xs), max(ys)))
+
+    # Inspect other suspicious regions even if one clear code was found.
+    # Only rotate the entire image if both the native and strip passes miss.
+    scan(pil)
+    if min(pil.size) < 500 and max(pil.size) < 4200:
+        scan(pil.resize((pil.width * 2, pil.height * 2), Image.Resampling.NEAREST))
+    from .barcode_strips import recover
+    try:
+        for number in recover(pil, zxingcpp, known):
+            pair = (number, "Code 128")
+            if pair not in seen:
+                found.append(pair)
+    except (OSError, ValueError, RuntimeError):
+        if failures is not None:
+            failures.append("strip")
+    if not found:
+        scan(pil.transpose(Image.Transpose.ROTATE_90))
+    if not found:
+        scan(pil.transpose(Image.Transpose.ROTATE_270))
     return found
 
 
@@ -248,6 +294,22 @@ def _ocr_items_to_lines(items: Sequence[OcrTextItem]) -> list[str]:
     return out
 
 
+def _rulings_only(image):
+    """A thin full-width line can alias into a non-blank thumbnail."""
+    from PIL import ImageChops
+    w, h = image.size
+    if w < 220 or h < 100:
+        return False
+    # Exclude less of the frame than the usual blank check. Prove that each
+    # interior pixel is identical to its row's value, even for sparse strokes.
+    margin = w // 25
+    body = image.crop((margin, 0, w-margin, h)).convert("L")
+    rows = body.resize((1, h), Image.Resampling.BOX)
+    if rows.histogram()[255] < .98*h:
+        return False
+    return ImageChops.difference(body, rows.resize(body.size, Image.Resampling.NEAREST)).getbbox() is None
+
+
 def _run_adaptive_roi_ocr(
     roi_img: Image.Image,
     *,
@@ -256,7 +318,7 @@ def _run_adaptive_roi_ocr(
 ) -> OcrRunResult:
     """局部 ROI 自适应分辨率高速识别：先高速轻量推理，仅当结果为空或低置信度时升采样重试一次。"""
     mgr = get_default_ocr_manager()
-    if is_roi_blank_fast(roi_img):
+    if is_roi_blank_fast(roi_img) or _rulings_only(roi_img):
         mgr.record_blank_skip()
         return OcrRunResult(ok=True, items=[], width=roi_img.width, height=roi_img.height, engine_id="blank-skip")
 
@@ -471,9 +533,24 @@ def page_needs_ocr_backfill(
 # ---------------------------------------------------------------------------
 # Layer 3+4 局部 ROI OCR 精准补全（零 PII，带缓存，不污染正常矢量单备注）
 # ---------------------------------------------------------------------------
+def _product_box(full, profile):
+    """Find the horizontal rule above the label's expected product block."""
+    box = profile.custom_product_roi
+    # Scan just a narrow band. A dark full-width rule is a much better boundary
+    # than the nominal layout on resized or slightly shifted labels.
+    lo = max(.45, box.y0 - .11)
+    band = NormalizedBox(.04, lo, .96, box.y0).to_pixel_box(*full.size)
+    strip = full.crop(band).convert("L")
+    levels = strip.resize((1, strip.height), Image.Resampling.BOX).tobytes()
+    rule = next((i for i in reversed(range(len(levels))) if levels[i] < 80), None)
+    top = (band[1]+rule+1)/full.height if rule is not None else max(.45, box.y0-.07)
+    return NormalizedBox(box.x0, min(top, box.y0), box.x1, box.y1)
+
+
 def product_lines(lines, record, *, exact=True):
     from .mdparse import printed_count, clean_detail_lines
-    lines = clean_detail_lines(lines)
+    from .label_rows import FOOTER, join_fields
+    lines = [line for line in join_fields(clean_detail_lines(lines)) if not FOOTER.search(line)]
     from .product_evidence import count_marker
     if exact and (caption:=printed_count(lines,record)):
         return [caption], ""
@@ -509,6 +586,7 @@ def enrich_xps_page_with_roi_ocr(
     resources: ImageResources | None = None,
     image_parts: list[tuple[str,bytes]] | None = None,
     header_only: bool = False,
+    local_summary=None,
 ) -> bool:
     """对存在缺失字段（商品 / 省市 / 运单号 / 快递）且含视觉候选的 XPS 页面执行局部 ROI OCR 补全。
 
@@ -548,18 +626,21 @@ def enrich_xps_page_with_roi_ocr(
 
     # Step A: 若缺单号或快递未确认，优先高速条码识别（带 sha 缓存，无需启动 OCR）
     if can_barcode and named_images:
-        bc_cache_key = (file_sha256 or record.file_sha256, int(record.page_index or record.page or 1), "barcode") if (file_sha256 or record.file_sha256) else None
+        from .label_decision import linear_numbers
+        digest = file_sha256 or record.file_sha256
+        bc_cache_key = (digest, int(record.page_index or record.page or 1), "barcode_full") if digest else None
         mgr_bc = get_default_ocr_manager()
         cached_bc = mgr_bc.cache_get(bc_cache_key) if bc_cache_key else None
-        if isinstance(cached_bc, list):
-            barcode_texts = list(cached_bc)
+        if isinstance(cached_bc, dict):
+            pairs = list(zip(cached_bc["texts"], cached_bc["formats"]))
         else:
-            barcode_texts = []
-            for _pname, raw_img in named_images:
-                for txt, _fmt in decode_barcodes_from_image_bytes(raw_img):
-                    barcode_texts.append(txt)
-            if bc_cache_key:
-                mgr_bc.cache_put(bc_cache_key, list(barcode_texts))
+            failures: list[str] = []
+            pairs = [pair for _, raw in named_images
+                     for pair in decode_barcodes_from_image_bytes(raw, failures=failures)]
+            if bc_cache_key and not failures:
+                mgr_bc.cache_put(bc_cache_key, {"texts": [v for v, _ in pairs], "formats": [f for _, f in pairs],
+                                               "single_complete": len(named_images) == 1})
+        barcode_texts = linear_numbers(pairs, rules)
         if barcode_texts:
             _bc_rule, bc_tn, bc_carrier = select_best_tracking_from_barcodes(barcode_texts, rules=rules)
             if bc_tn and need_tracking:
@@ -594,7 +675,7 @@ def enrich_xps_page_with_roi_ocr(
     # The file hash covers embedded image bytes. Include actual crop geometry,
     # engine revision, page, native field context and parser policy as well.
     revision = mgr.cache_identity()
-    policy = hashlib.sha256(repr(("roi12.2",layout,hints.image_boxes,revision,rules,
+    policy = hashlib.sha256(repr(("roi13",layout,hints.image_boxes,revision,rules,
                                   record.tracking_no,record.three_seg_code,record.shop_platform,
                                   record.shop_name,record.recipient,record.privacy_phone,record.address,
                                   need_region,need_tracking,need_carrier)).encode()).hexdigest()
@@ -725,11 +806,17 @@ def enrich_xps_page_with_roi_ocr(
         if cached:
             parsed_items = [ProductItem.from_dict(d) for d in cached["items"]]
             parsed_rem = cached["order_remark"]
+            counts = cached.get("counts", [])
         else:
             full, local = _select_zone_rasters(fpage_part_name, named_images, hints, zone="product")
             if full is None and not local and (hints.custom_area_has_text_paths or hints.missing_unicode_glyph_count >= 2):
                 full = _get_wpf_render()
-            crops = [_crop_normalized(full, layout.custom_product_roi)] if full is not None else local
+            if full is not None:
+                region = _product_box(full, layout)
+                top = region.to_pixel_box(*full.size)[1]
+                crops = [_crop_normalized(full, region)]
+            else:
+                crops = local
             lines = []
             failures = 0
             uncertain = False
@@ -737,7 +824,9 @@ def enrich_xps_page_with_roi_ocr(
             # Keep it available for region hints but never use it for product writes.
             fallback = False
             for crop in crops:
-                res = _run_adaptive_roi_ocr(crop, fast_max_side=820, retry_max_side=1280)
+                # Keep thin strokes at native scale on common 800–1000px labels.
+                side = 1024 if full is not None else 820
+                res = _run_adaptive_roi_ocr(crop, fast_max_side=side, retry_max_side=1280)
                 if res.engine_id=="windows_ocr":
                     fallback=True
                     break
@@ -747,8 +836,19 @@ def enrich_xps_page_with_roi_ocr(
                 if res.ok and res.items:
                     if full is None and len(crops) == 1 and len(named_images) == 1:
                         strip = crop, res
-                    lines.extend(_ocr_items_to_lines(res.items))
-                    uncertain |= any(i.score < .84 for i in res.items)
+                    boxes = res.items
+                    if full is not None:
+                        boxes = [b for b in boxes if top+b.y < .875*full.height]
+                        # Only clear merchandise signals can cross the nominal boundary.
+                        from .label_rows import upper_signal
+                        cutoff = layout.custom_product_roi.y0*full.height-top
+                        above = [b for b in boxes if b.y+b.height/2 < cutoff]
+                        upper = [line for line in _ocr_items_to_lines(above) if upper_signal(line)]
+                        lines.extend(upper)
+                        uncertain |= bool(upper) and any(b.score < .84 for b in above)
+                        boxes = [b for b in boxes if b.y+b.height/2 >= cutoff]
+                    lines.extend(_ocr_items_to_lines(boxes))
+                    uncertain |= any(i.score < .84 for i in boxes)
                     if len(crops)==1 and full is None and sha_key and not record.items:
                         from .goods_review import remember_caption
                         remember_caption(record,crop,res,sha_key,page_idx,policy)
@@ -793,10 +893,16 @@ def enrich_xps_page_with_roi_ocr(
                 # Convert the OCR box back to page coordinates. No upper-strip fallback,
                 # clipped line, footer, ambiguous multi-box output or low-confidence count.
                 b=res.items[0]
-                _,top,_,_=layout.custom_product_roi.to_pixel_box(full.width,full.height)
                 precise=(.98<=b.score<=1 and 0<b.y<b.y+b.height<crop.height
                          and .54*full.height<=top+b.y<top+b.y+b.height<=.84*full.height)
             parsed_items, parsed_rem = product_lines(lines, record,exact=precise)
+            if (precise and not parsed_items and not parsed_rem and not sized and not separate
+                    and not fallback and not uncertain and not failures and strip
+                    and lines[0].startswith(("内装", "物品"))):
+                from .xps_profile import contents_row
+                content = contents_row(strip, hints, glyphs, record)
+                if content is not None:
+                    parsed_items = [content]
             if sized and (sized.reason or len(crops)!=1 or not res.items or any(i.score<.95 for i in res.items)):
                 parsed_items=[]
                 record.product_issue=sized.reason or "跨行证据不足，需核对原件"
@@ -808,8 +914,18 @@ def enrich_xps_page_with_roi_ocr(
             if failures:
                 # A partial/failed page must not replace prior evidence.
                 parsed_items, parsed_rem = [], ""
+            from .product_evidence import totals
+            counts = totals(lines)
+            if (local_summary is not None and not parsed_items and not parsed_rem and not sized
+                    and not separate and not failures and not fallback and not uncertain
+                    and full is not None and len(named_images)==len(hints.image_boxes)==1
+                    and hints.full_page_image_sources and not glyphs and not record.product_issue
+                    and res.items and any(re.search("合计|总计|共计",b.text) for b in res.items)):
+                # Only this decode can consume the actual unfiltered crop and its bounds.
+                local_summary.append((region.to_pixel_box(*full.size), res))
             if key and parsed_items and not failures and not uncertain:
-                mgr.cache_put(key, {"items": [i.to_dict() for i in parsed_items], "order_remark": parsed_rem})
+                mgr.cache_put(key, {"items": [i.to_dict() for i in parsed_items],
+                                    "order_remark": parsed_rem, "counts": counts})
             if fallback:
                 record.product_issue = "仅有 Windows OCR，商品未回填，请检查随包引擎"
             elif failures:
@@ -817,10 +933,21 @@ def enrich_xps_page_with_roi_ocr(
             elif separate and not uncertain and not parsed_items and not record.items:
                 record.product_issue = DETAIL_NOTICE
                 record.product_source = "局部识别"
+            elif counts and not parsed_items and not record.items and not record.product_issue:
+                record.product_issue = "商品明细与合计待核"
+                record.product_source = "局部识别"
             elif not parsed_items and not record.items and not (sized and record.product_issue):
                 record.product_issue = ("疑似漏读，商品行未读全" if any(has_product_evidence(s) for s in lines)
                                         else "证据不足，图片未见可核实商品")
                 record.product_source = "局部识别"
+        # The item can be a bitmap even when the summary is native XPS text.
+        # Always compare the current text layer, including on an OCR cache hit.
+        if parsed_items and glyphs:
+            from .label_rows import printed_totals, summary_issue
+            marks = printed_totals(glyphs)
+            if marks and summary_issue(marks, parsed_items):
+                record.product_issue = "商品明细与合计待核"
+                parsed_items = []
         # Verify all common rows before filling any gaps. Keep the original set
         # intact if a later crop disagrees, even when earlier rows looked safe.
         existing = {(i.name, i.specification): i for i in record.items}
@@ -832,8 +959,10 @@ def enrich_xps_page_with_roi_ocr(
                     or (record.product_info and not record.items)):
                 record.product_issue="计件商品归属冲突，保留原值"
                 parsed_items=[]
+        from .label_rows import ambiguous
         if parsed_items and (len(existing)!=len(record.items)
-                or len({(i.name,i.specification) for i in parsed_items})!=len(parsed_items)
+                or ambiguous(parsed_items, counts)
+                or (record.items and len({(i.name,i.specification) for i in parsed_items})!=len(parsed_items))
                 or any((prior:=existing.get((it.name,it.specification))) and
                        ((prior.quantity and it.quantity and prior.quantity!=it.quantity)
                         or (prior.unit and it.unit and prior.unit!=it.unit)
@@ -916,6 +1045,8 @@ def fallback_parse_image_xps_page(
     bc_cache_key = (file_sha256, int(page_num or 1), "barcode_full") if file_sha256 else None
     mgr_fb = get_default_ocr_manager()
     cached_bc_full = mgr_fb.cache_get(bc_cache_key) if bc_cache_key else None
+    # A successful scan with no codes is distinct from a failed decode.
+    barcode_failures: list[str] = []
 
     for part_name, raw_img in named_images:
         ext = posixpath.splitext(part_name)[1].lower()
@@ -928,20 +1059,20 @@ def fallback_parse_image_xps_page(
             continue
         decoded_pils += 1
         if cached_bc_full is None:
-            for txt, fmt in decode_barcodes_from_image_bytes(raw_img, decoded=pil):
+            for txt, fmt in decode_barcodes_from_image_bytes(raw_img, decoded=pil, failures=barcode_failures):
                 barcode_texts.append(txt)
                 barcode_formats.append(fmt)
 
     if isinstance(cached_bc_full, dict):
         barcode_texts = list(cached_bc_full.get("texts") or [])
         barcode_formats = list(cached_bc_full.get("formats") or [])
-    elif bc_cache_key and decoded_pils:
-        mgr_fb.cache_put((file_sha256, int(page_num or 1), "barcode"), list(barcode_texts))
-        mgr_fb.cache_put(bc_cache_key, {"texts": list(barcode_texts), "formats": list(barcode_formats)})
+    elif bc_cache_key and decoded_pils and not decode_failures and not barcode_failures:
+        mgr_fb.cache_put(bc_cache_key, {"texts": list(barcode_texts), "formats": list(barcode_formats),
+                                       "single_complete": len(named_images) == 1})
 
-    _bc_rule, bc_tracking, bc_carrier = (
-        select_best_tracking_from_barcodes(barcode_texts, rules=rules) if barcode_texts else (None, "", "待确认")
-    )
+    from .label_decision import linear_numbers
+    eligible = linear_numbers(zip(barcode_texts, barcode_formats), rules)
+    _bc_rule, bc_tracking, bc_carrier = select_best_tracking_from_barcodes(eligible, rules=rules)
     barcode_rejected = bool(barcode_texts) and not bc_tracking
 
     rec = WaybillRecord(

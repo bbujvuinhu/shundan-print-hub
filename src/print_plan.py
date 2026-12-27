@@ -30,6 +30,8 @@ class Page:
     conflict: bool
     task: int
     related: tuple
+    check_number: bool = False
+    quantity_issue: str = ""
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,7 @@ class Approval:
     excluded: str
     hidden: int
     risk_authorized: bool
+    checked_numbers: tuple = ()
 
 
 def identity(r):
@@ -129,12 +132,15 @@ def _related(con, rec, line):
 
 def capture(db, records, route, *, parents=None, tasks=None):
     """在弹窗前和设备占用前各读取一次。同号按完整运单和归属核实。"""
+    from .waybill_numbers import check_originals
+    check_originals(records)
     parents, tasks = parents or {}, tasks or {}
     desk = ShippingDesk(db, initialize=False)
     with db.batch_transaction(read_only=True) as con:
         stamp = (con.total_changes, con.execute("PRAGMA data_version").fetchone()[0])
         active = db.load_active_pages()
         selected = {r.page_id:r for r in records}
+        holds = {r.page_id:r.quantity_issue for r in active if r.quantity_issue}
         if len(selected) != len(records) or not selected:
             raise ValueError("面单为空或同页重复")
         shops = defaultdict(set)
@@ -194,10 +200,11 @@ def capture(db, records, route, *, parents=None, tasks=None):
             if route == "home" and (not line or line != r._preview_line or line.version != r._preview_version):
                 raise ValueError(CHANGED)
             scopes = shops[r.tracking_no.strip().upper()] | ({r.shop_name} if r.shop_name else set())
-            issue = line.issue if line else ""
+            # Only an ownership check can block the original for this reason.
+            # Product-review notes are still visible and do not approve dispatch.
             channels = platforms[r.tracking_no.strip().upper()] | ({r.shop_platform} if r.shop_platform else set())
-            conflict = bool((r.tracking_no and (len(scopes)>1 or len(channels)>1)) or "冲突" in issue or "无法唯一" in issue
-                            or "同号多包" in issue or r.goods_reason=="关联冲突")
+            conflict = bool((r.tracking_no and (len(scopes)>1 or len(channels)>1))
+                            or (line and line.ownership_conflict) or r.goods_reason=="关联冲突")
             related = () if parent else _related(con,r,line)
             if related and (related[0]!="duplicate" or not duplicate):
                 conflict=True
@@ -206,11 +213,11 @@ def capture(db, records, route, *, parents=None, tasks=None):
                         row["parsed_snapshot_json"]])) if row else ("","confirmed","",0,0,0,""))
             risk = (pid in shipping, bool(duplicate), bool(r.needs_review or not r.tracking_no))
             result.append(Page(pid, identity(r), version, line, lock, risk, prior, parent, layout, conflict,
-                               tasks.get(pid, 0), related))
+                               tasks.get(pid, 0), related, bool(r.detail_warning), holds.get(pid, "")))
         return tuple(result), stamp
 
 
-def approve(route, reviewed, records, printer, cfg, *, authorized=False, excluded=(), hidden=0):
+def _validate(route, reviewed, records, printer, cfg, *, authorized):
     runtime.require_formal()
     ids = [r.page_id for r in records]
     wanted=set(ids)
@@ -220,6 +227,8 @@ def approve(route, reviewed, records, printer, cfg, *, authorized=False, exclude
     if route not in ("home", "queue", "sync", "batch", "ledger"):
         raise ValueError("缺少打印入口")
     for p,r in zip(pages, records):
+        if p.quantity_issue and not p.parent:
+            raise ValueError("旧单数量待核，请先右键人工核正商品，或核对后留空")
         if p.risk[1] and not p.parent and not p.related:
             raise ValueError("复收页不可直接出单。请核对是否已有首打，从原批申请补打。")
         if p.related and p.conflict:
@@ -241,8 +250,21 @@ def approve(route, reviewed, records, printer, cfg, *, authorized=False, exclude
             raise ValueError("原批回执待核，禁止重送")
         if p.prior and (p.prior[2] in ("unknown","submitting") or (p.prior[2]=="submitted" and not p.prior[3])):
             raise ValueError("正在提交，请等待回执")
+    return pages
+
+
+def check_queue_page(page, record, printer, cfg):
+    """Check eligibility for the confirmation panel without granting approval."""
+    _validate("queue", (page,), [record], printer, cfg, authorized=True)
+
+
+def approve(route, reviewed, records, printer, cfg, *, authorized=False, excluded=(), hidden=0, checked_numbers=()):
+    pages = _validate(route, reviewed, records, printer, cfg, authorized=authorized)
+    for p in pages:
+        if p.check_number and (route == "sync" or not authorized or p.pid not in checked_numbers):
+            raise ValueError("请在排单预检中对照原件核对主单号，再明确放行")
     return Approval(uuid.uuid4().hex, route, pages, printer, dump(asdict(cfg)), dump(list(excluded)),
-                    int(hidden), bool(authorized))
+                    int(hidden), bool(authorized), tuple(p.pid for p in pages if p.check_number))
 
 
 def raw_pages(records):
@@ -274,7 +296,8 @@ def reserve(db, records, printer, cfg, plan, channel, key):
         tasks={p.pid:p.task for p in plan.pages if p.task})
     if latest != plan.pages:
         raise ValueError(CHANGED)
-    approve(plan.route,latest,records,printer,cfg,authorized=plan.risk_authorized)
+    approve(plan.route,latest,records,printer,cfg,authorized=plan.risk_authorized,
+            checked_numbers=plan.checked_numbers)
     ids = [p.pid for p in latest]
     kinds = ["reprint" if p.parent else "duplicate" if p.risk[1] else "first" for p in latest]
     parents = {p.parent[0] if p.parent else "" for p in latest}
@@ -304,7 +327,7 @@ def reserve(db, records, printer, cfg, plan, channel, key):
                 carrier=r.carrier,related=p.related,
                 layout=p.layout, lock=p.lock, risk=p.risk, authorized=plan.risk_authorized,
                 route=plan.route, printer=printer, settings=json.loads(plan.settings), task=p.task,
-                goods=manifest.page(p.line,seq,p.line.issue) if p.line else None,
+                goods=manifest.approved_page(p,seq) if p.line else None,
                 hidden=plan.hidden, excluded=json.loads(plan.excluded) if seq==1 else [])
             con.execute("""INSERT INTO print_evidence(attempt,request,kind,parent,previous,facts,checksum,code)
                            VALUES(?,?,?,?,?,?,?,?)""",(aid,plan.request,kind,p.parent[1] if p.parent else (p.related[2] if p.related else ""),

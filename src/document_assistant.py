@@ -189,7 +189,7 @@ class DocumentAssistant(QObject):
                         if book.digest != page.file_hash:
                             self._record(context, replace(result, state="stale", note="原件已变更"))
                             continue
-                        local = book.read(page.page_index)
+                        local = book.read(page.page_index, tracking_only=True)
                         context.budget.seconds()
                         state = classify_tracking(local, page.tracking_no)
                         result = replace(result, local=local, state=state, reading=local.tracking,

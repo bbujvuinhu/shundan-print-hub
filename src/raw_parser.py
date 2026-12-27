@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 from .carriers import select_best_tracking_from_barcodes
-from .mdparse import GlyphItem, parse_page
-from .models import WaybillRecord, apply_safety_review_policy, make_page_id
+from .label_decision import canonical, decide, matrix_checks, linear_numbers
+from .mdparse import GlyphItem, _group_visual_lines, parse_page
+from .models import NUMBER_CONFLICT, WaybillRecord, apply_safety_review_policy, make_page_id
 
 # 语言检测正则
 _TSPL_RE = re.compile(rb"(?mi)^(?:SIZE|GAP|CLS|DIRECTION|TEXT|BARCODE|QRCODE|BITMAP|PRINT)\b")
@@ -275,9 +276,24 @@ def split_raw_labels(data: bytes, lang: str) -> list[bytes]:
     return [data] if data else []
 
 
-def _extract_tspl_glyphs(text: str) -> tuple[list[GlyphItem], list[str]]:
+class PrinterFields(NamedTuple):
+    glyphs: list[GlyphItem]
+    codes: list[str]
+    secondary: list[tuple[str, str]]
+
+    def choice(self, current):
+        lines = [" ".join(g.text for _, g in row)
+                 for _, row in _group_visual_lines(list(enumerate(self.glyphs)))]
+        symbols = linear_numbers((value, "raw") for value in self.codes)
+        result = decide(lines, symbols, runs=(g.text for g in self.glyphs),
+                        matrix=matrix_checks(self.secondary), current=current)
+        return result, symbols
+
+
+def _extract_tspl_glyphs(text: str) -> PrinterFields:
     glyphs: list[GlyphItem] = []
     barcodes: list[str] = []
+    other: list[tuple[str, str]] = []
     for line in text.splitlines():
         s = line.strip()
         if not s:
@@ -296,58 +312,69 @@ def _extract_tspl_glyphs(text: str) -> tuple[list[GlyphItem], list[str]]:
                 glyphs.append(GlyphItem(text=content, x=x, y=y, font_size=12.0 * ymul, raw_text=content))
             continue
         # BARCODE x,y,"type",height,human,rot,narrow,wide,"content"
-        m_bc = re.match(r'^BARCODE\s+(\d+)\s*,\s*(\d+)\s*,.*?"([^"]+)"\s*$', s, re.IGNORECASE)
+        m_bc = re.match(r'^BARCODE\s+(\d+)\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*,.*?"([^"]+)"\s*$', s, re.I)
         if m_bc:
-            content = m_bc.group(3).strip()
-            if content:
+            content = m_bc[4].strip()
+            kind = m_bc[3].strip().upper()
+            if content and kind in {"128", "128M", "39", "93", "25", "CODA"}:
                 barcodes.append(content)
-                glyphs.append(GlyphItem(text=content, x=float(m_bc.group(1)), y=float(m_bc.group(2)), font_size=12.0))
+                glyphs.append(GlyphItem(text=content, x=float(m_bc[1]), y=float(m_bc[2]), font_size=12.0))
+            elif content:
+                other.append((content, kind))
             continue
-        # QRCODE x,y,ECC,cell,mode,rot,"content"
-        m_qr = re.match(r'^QRCODE\s+(\d+)\s*,\s*(\d+)\s*,.*?"([^"]+)"\s*$', s, re.IGNORECASE)
-        if m_qr:
-            content = m_qr.group(3).strip()
-            if content:
-                barcodes.append(content)
-    return glyphs, barcodes
+        m = re.match(r'^(QRCODE|DMATRIX)\s+\d+\s*,\s*\d+\s*,.*?"([^"]+)"\s*$', s, re.I)
+        if m:
+            other.append((m[2].strip(), "QRCode" if m[1].upper()=="QRCODE" else "DataMatrix"))
+    return PrinterFields(glyphs, barcodes, other)
 
 
-def _extract_zpl_glyphs(text: str) -> tuple[list[GlyphItem], list[str]]:
+def _extract_zpl_glyphs(text: str) -> PrinterFields:
     glyphs: list[GlyphItem] = []
     barcodes: list[str] = []
+    other: list[tuple[str, str]] = []
     cur_x, cur_y, cur_fs = 0.0, 0.0, 24.0
-    is_barcode = False
+    barcode_kind = ""
     token_re = re.compile(
         r"\^FO(\d+),(\d+)"
         r"|\^CF[A-Z0-9]?,(\d+)"
         r"|\^A[A-Z0-9@][A-Z]?,(\d+)"
-        r"|\^(B[C3QR2N])"
+        r"|\^(B[0-9A-XZ])"
         r"|\^F[DV](.*?)\^FS",
         re.DOTALL,
     )
     for m in token_re.finditer(text):
         if m.group(1) is not None:
             cur_x, cur_y = float(m.group(1)), float(m.group(2))
-            is_barcode = False
+            barcode_kind = ""
         elif m.group(3) is not None:
             cur_fs = float(m.group(3))
         elif m.group(4) is not None:
             cur_fs = float(m.group(4))
         elif m.group(5) is not None:
-            is_barcode = True
+            barcode_kind = m.group(5)
         elif m.group(6) is not None:
             content = m.group(6).strip()
-            if content:
-                if is_barcode:
+            if content and (not barcode_kind or barcode_kind in {"B3", "BC", "BA", "B2", "BK"}):
+                if barcode_kind:
                     barcodes.append(content)
                 glyphs.append(GlyphItem(text=content, x=cur_x, y=cur_y, font_size=cur_fs, raw_text=content))
-            is_barcode = False
-    return glyphs, barcodes
+            elif content:
+                kind = {"BQ": "QRCode", "BX": "DataMatrix", "B7": "PDF417"}.get(barcode_kind, barcode_kind)
+                other.append((content, kind))
+            barcode_kind = ""
+    return PrinterFields(glyphs, barcodes, other)
 
 
-def _extract_generic_raw_glyphs(text: str, lang: str) -> tuple[list[GlyphItem], list[str]]:
+# Only direct, ordinary parcel symbols. Retail and serial-container payloads
+# must never become shipping numbers merely because their digits fit a rule.
+_CPCL_LINEAR = {"128", "39", "F39", "93", "I2OF5", "CODABAR"}
+_EPL_LINEAR = {"1", "1A", "1B", "1C", "3", "9", "2", "K"}
+
+
+def _extract_generic_raw_glyphs(text: str, lang: str) -> PrinterFields:
     glyphs: list[GlyphItem] = []
     barcodes: list[str] = []
+    other: list[tuple[str, str]] = []
     y_cursor = 20.0
     for line in text.splitlines():
         s = line.strip()
@@ -358,29 +385,56 @@ def _extract_generic_raw_glyphs(text: str, lang: str) -> tuple[list[GlyphItem], 
             if m_t:
                 glyphs.append(GlyphItem(text=m_t.group(3).strip(), x=float(m_t.group(1)), y=float(m_t.group(2)), font_size=14.0))
                 continue
-            m_b = re.match(r"^(?:BARCODE|B)\s+\S+\s+\S+\s+\S+\s+\S+\s+(\d+)\s+(\d+)\s+(.+)$", s, re.IGNORECASE)
+            m_b = re.match(r"^(?:V?BARCODE|V?B)\s+(\S+)\s+\d+\s+\d+\s+\d+\s+(\d+)\s+(\d+)\s+(.+)$", s, re.I)
             if m_b:
-                val = m_b.group(3).strip()
-                barcodes.append(val)
-                glyphs.append(GlyphItem(text=val, x=float(m_b.group(1)), y=float(m_b.group(2)), font_size=14.0))
-                continue
+                kind, x, y, val = m_b.groups()
+                kind, val = kind.upper(), val.strip()
+                if kind in _CPCL_LINEAR:
+                    barcodes.append(val)
+                    glyphs.append(GlyphItem(text=val, x=float(x), y=float(y), font_size=14.0))
+                else:
+                    other.append((val, kind))
         elif lang == "EPL":
             m_a = re.match(r'^A(\d+),(\d+),.*?"(.*)"$', s)
             if m_a:
                 glyphs.append(GlyphItem(text=m_a.group(3).strip(), x=float(m_a.group(1)), y=float(m_a.group(2)), font_size=14.0))
                 continue
-            m_b = re.match(r'^B(\d+),(\d+),.*?"(.*)"$', s)
+            m_b = re.match(r'^B(\d+),(\d+),\d+,([^,]+),.*?"(.*)"$', s)
             if m_b:
-                val = m_b.group(3).strip()
-                barcodes.append(val)
-                glyphs.append(GlyphItem(text=val, x=float(m_b.group(1)), y=float(m_b.group(2)), font_size=14.0))
-                continue
+                x, y, kind, val = m_b.groups()
+                kind, val = kind.strip().upper(), val.strip()
+                if kind in _EPL_LINEAR:
+                    barcodes.append(val)
+                    glyphs.append(GlyphItem(text=val, x=float(x), y=float(y), font_size=14.0))
+                else:
+                    other.append((val, kind))
         else:
             cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", s).strip()
             if len(cleaned) >= 2:
                 glyphs.append(GlyphItem(text=cleaned, x=10.0, y=y_cursor, font_size=12.0))
                 y_cursor += 18.0
-    return glyphs, barcodes
+    return PrinterFields(glyphs, barcodes, other)
+
+
+def printer_fields(text: str, lang: str) -> PrinterFields:
+    if lang == "TSPL":
+        return _extract_tspl_glyphs(text)
+    if lang == "ZPL":
+        return _extract_zpl_glyphs(text)
+    if lang in {"CPCL", "EPL", "ESC-POS"}:
+        return _extract_generic_raw_glyphs(text, lang)
+    return PrinterFields([], [], [])
+
+
+def original_number_issue(rec: WaybillRecord) -> bool:
+    """Compare a queued RAW job without assigning a number or altering bytes."""
+    text = _decode_raw_text(rec.raw_payload, lang=rec.raw_lang)
+    fields = printer_fields(text, rec.raw_lang)
+    current = canonical(rec.tracking_no)
+    choice, _ = fields.choice(current)
+    if choice.conflict or choice.number and current != choice.number:
+        return True
+    return bool(current and not choice.number and any(canonical(v) == current for v, _ in fields.secondary))
 
 
 def _parse_single_raw_label(
@@ -393,17 +447,11 @@ def _parse_single_raw_label(
     source_job: str,
     file_sha256: str = "",
     raw_init_header: bytes = b"",
+    fields: PrinterFields | None = None,
 ) -> WaybillRecord:
-    text = _decode_raw_text(payload, lang=lang)
-    if lang == "TSPL":
-        glyphs, barcodes = _extract_tspl_glyphs(text)
-    elif lang == "ZPL":
-        glyphs, barcodes = _extract_zpl_glyphs(text)
-    elif lang in ("CPCL", "EPL", "ESC-POS"):
-        glyphs, barcodes = _extract_generic_raw_glyphs(text, lang)
-    else:
-        glyphs, barcodes = [], []
-
+    if fields is None:
+        fields = printer_fields(_decode_raw_text(payload, lang=lang), lang)
+    glyphs, barcodes = fields.glyphs, fields.codes
     if glyphs or barcodes:
         rec = parse_page(
             glyphs,
@@ -412,18 +460,21 @@ def _parse_single_raw_label(
             source_path=source_path,
             source_job=source_job,
         )
-        # 严格校验条码候选，绝不把 URL 或短分拣码塞入 tracking_no
+        choice, eligible = fields.choice(rec.tracking_no)
+        printed = rec.tracking_no.upper()
         if barcodes:
-            _bc_rule, bc_tn, bc_carrier = select_best_tracking_from_barcodes(barcodes)
+            _, bc_tn, bc_carrier = select_best_tracking_from_barcodes(eligible)
             if bc_tn:
                 rec.tracking_no = bc_tn
-                if rec.carrier in ("", "待确认", "未知") and bc_carrier:
+                if printed != bc_tn or rec.carrier in ("", "待确认", "未知"):
                     rec.carrier = bc_carrier
                 rec.review_reasons = [
                     r for r in rec.review_reasons if r not in ("缺失运单号", "快递待确认/未知")
                 ]
             elif not rec.tracking_no:
                 rec.add_review_reason("条码未匹配合法运单规则")
+        if choice.conflict or (printed and printed != choice.parent and eligible and printed not in eligible):
+            rec.add_review_reason(NUMBER_CONFLICT)
         rec.source_format = "RAW"
         rec.raw_lang = lang
         rec.raw_payload = payload

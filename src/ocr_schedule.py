@@ -29,8 +29,17 @@ def system_time():
     return 0, 0
 
 
+def _on_external_power(kernel):
+    """Keep the general Windows schedule on battery or if power status is unknown."""
+    if not hasattr(kernel, "GetSystemPowerStatus"):
+        return False
+    # SYSTEM_POWER_STATUS begins with four BYTEs, followed by two DWORDs.
+    status = c.create_string_buffer(12)
+    return bool(kernel.GetSystemPowerStatus(status) and status.raw[0] == 1 and status.raw[3] == 0)
+
+
 def cpu_masks():
-    """Use only CPUs granted to this process. Prefer one logical CPU per performance core."""
+    """Choose shared worker CPUs. The desktop process keeps its own affinity."""
     if os.name != "nt":
         return []
     k = c.windll.kernel32
@@ -41,6 +50,7 @@ def cpu_masks():
     if len(allowed) <= 2:
         return []
     topology = {}
+    complete = False
     if hasattr(k, "GetSystemCpuSetInformation"):
         size = c.c_ulong()
         query = k.GetSystemCpuSetInformation
@@ -48,6 +58,7 @@ def cpu_masks():
         raw = c.create_string_buffer(size.value)
         if query(raw, size.value, c.byref(size), None, 0):
             pos = 0
+            complete = hasattr(k, "GetActiveProcessorGroupCount") and k.GetActiveProcessorGroupCount() == 1
             while pos + 20 <= size.value:
                 chunk = int.from_bytes(raw[pos:pos+4], "little")
                 if chunk < 20:
@@ -56,15 +67,28 @@ def cpu_masks():
                     index, core, _, _, rank, flags = raw[pos+14:pos+20]
                     if index in allowed:
                         topology.setdefault((rank, core), []).append(index)
+                        # Allocated or real-time sets make narrowing unsafe. Parking
+                        # is transient and must not restart the recognition workers.
+                        if flags & 0x0a:
+                            complete = False
+                else:
+                    complete = False
                 pos += chunk
+            seen = sorted(i for group in topology.values() for i in group)
+            complete = complete and pos == size.value and seen == allowed
     if len(topology) >= 3:
         rank = max(r for r, _ in topology)
         groups = [topology[key] for key in sorted(topology) if key[0] == rank]
         if len(groups) >= 3:
-            # Never pin both ONNX threads to one CPU. Share the permitted core set
-            # while leaving an entire performance core to the OS.
-            mask = sum(1 << i for i in allowed if i not in groups[0])
-            return [mask] * (len(groups)-1)
+            # Reserve one complete fast core for the desktop. A hybrid CPU can
+            # otherwise schedule every busy ONNX thread on the slower tier.
+            workers = len(groups) - 1
+            candidates = [i for i in allowed if i not in groups[0]]
+            fast = [i for group in groups[1:] for i in group]
+            if (complete and len(topology) > len(groups)
+                    and len(fast) >= 2 * min(workers, MAX_PROCESSES) and _on_external_power(k)):
+                candidates = fast
+            return [sum(1 << i for i in candidates)] * workers
     return [sum(1 << i for i in allowed[1:])] * (len(allowed)-1)
 
 

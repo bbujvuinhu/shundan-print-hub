@@ -4,6 +4,7 @@ from PySide6.QtGui import QPainter, QColor, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractScrollArea, QApplication
 
 from .theme import get_ui_font
+from .. import quantities
 
 BLUE = "#006958"
 INK = "#152F40"
@@ -223,7 +224,7 @@ class QueueView(QAbstractScrollArea):
         draw_text(p,QRect(401,middle-23,w-595,24),r.title or "商品待核",16,INK,True)
         draw_text(p,QRect(401,middle,w-593,23),r.issue or ("未勾选" if omitted else r.source),13,
                   "#995000" if r.issue or omitted else MUTED)
-        draw_text(p,QRect(w-195,0,82,h),f"{r.quantity} 件" if r.quantity else "—",16,INK,True,RIGHT)
+        draw_text(p,QRect(w-195,0,82,h),quantities.text(quantities.selection([r])) if r.quantity else "—",16,INK,True,RIGHT)
         if r.locked or r.issue:
             draw_text(p,QRect(w-108,0,99,h),"查看原因  ›" if r.issue else "已锁序",13,BLUE if r.issue else MUTED,True,CENTER)
         else:

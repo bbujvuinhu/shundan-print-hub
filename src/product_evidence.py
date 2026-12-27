@@ -1,11 +1,12 @@
 """Comparison keys for merchandise only. Never normalise tracking numbers or stored fields."""
 import re
+from collections import Counter
 from .size_lines import COLOR,SIZE
 
 def canonical(key,value):
     if not isinstance(value,str):return value
     if key=="specification":
-        m=re.fullmatch(rf"({COLOR})? *({SIZE})(?:码)?",value.strip(),re.I)
+        m=re.fullmatch(rf"(?:({COLOR})[ 　]*[,，/]?[ 　]*)?({SIZE})(?:码)?",value.strip(),re.I)
         if m:return (m[1] or "")+m[2].upper()
     if key=="sku":
         # Only segmented alphanumeric codes. Do not discard separators,
@@ -17,8 +18,38 @@ def canonical(key,value):
     return value
 
 def eq(key,a,b):return canonical(key,a)==canonical(key,b)
+
+
+REPROCESS_CONFLICT="新识别商品与原值冲突，已保留原值"
+
+
+def other_owner(r,records):
+    return any(x.page_id!=r.page_id and x.tracking_no.strip().upper()==r.tracking_no.strip().upper()
+               for x in records)
+
+
+def row_key(it):
+    # text is the evidence as printed. Neither row order nor a new rendering
+    # of that evidence changes the assignment of a quantity to a variant.
+    return (it.name.strip(), canonical("sku",it.sku), canonical("specification",it.specification),
+            type(it.quantity),it.quantity,it.unit)
+
+
+def same_goods(left,right):
+    return bool(left and len(left)==len(right) and
+                Counter(map(row_key,left))==Counter(map(row_key,right)))
+
+
+def page_skus(slot):
+    return {canonical("sku",v.strip()) for v in re.split("[,，、;；]",slot) if v.strip()}
+
+
+def sku_consistent(slot,items):
+    return not slot or page_skus(slot)=={canonical("sku",i.sku) for i in items if i.sku}
+
+
 def in_list(sku,slot):
-    return sum(eq('sku',sku,s) for s in re.split('[,、]',slot))==1
+    return sum(eq('sku',sku,s.strip()) for s in re.split('[,，、;；]',slot))==1
 
 # “计 N 件” is a per-item count only in a complete, single labelled caption.
 # Do not compact arbitrary words, join products, reinterpret totals or strip SKU zeroes.

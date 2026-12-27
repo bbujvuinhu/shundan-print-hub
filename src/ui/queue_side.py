@@ -10,10 +10,29 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel, QPushButton, QComboBox,
     QTableWidget,QTableWidgetItem,QHeaderView,
     QAbstractItemView, QLineEdit, QSizePolicy, QStackedWidget,QCheckBox)
-from .. import desk_queue as queue, runtime, manifest, review_edit
+from .. import desk_queue as queue, runtime, manifest, review_edit, quantities
 from ..history_db import compute_file_sha256
 from ..models import ProductItem,original_caption
 from .verification import build_tools
+
+
+def confirm_action(parent, title, prompt, action_text):
+    from PySide6.QtWidgets import QMessageBox
+    box = QMessageBox(parent)
+    box.setOption(QMessageBox.Option.DontUseNativeDialog)
+    box.setWindowTitle(title)
+    box.setIcon(QMessageBox.Question)
+    box.setTextFormat(Qt.PlainText)
+    box.setText(prompt)
+    box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+    box.button(QMessageBox.Yes).setText(action_text)
+    box.button(QMessageBox.No).setText("取消")
+    box.setDefaultButton(QMessageBox.No)
+    box.setEscapeButton(QMessageBox.No)
+    try:
+        return box.exec() == QMessageBox.Yes
+    finally:
+        box.deleteLater()
 
 
 def action(layout,label,fn,primary=False):
@@ -146,6 +165,9 @@ class Side(QFrame):
         self.link_bar.hide()
         r=build_tools(self,v)
         self.fix=action(r,"改商品",self.edit)
+        self.edit_sent=action(r,"更正已发",self.edit)
+        self.edit_sent.hide()
+        self.edit_sent.setToolTip("只更正明细，保留发货日期和更正记录，不打印")
         self.view.enlarge.connect(lambda:self.w.split.toggle_large(self.view))
         self.view.sharper.connect(self.sharpen)
         self.edit_box=QWidget()
@@ -155,17 +177,46 @@ class Side(QFrame):
         self.items=QComboBox()
         self.items.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.items.currentIndexChanged.connect(self.fill)
-        f.addWidget(self.items)
+        choices=row(f)
+        self.items.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+        choices.addWidget(self.items,1)
+        self.add_goods=action(choices,"新增商品",self.new_item)
+        self.book_fields=QWidget()
+        line=QHBoxLayout(self.book_fields)
+        line.setContentsMargins(0,0,0,0)
+        line.setSpacing(4)
+        self.book_sku=QLineEdit()
+        self.book_unit=QLineEdit()
+        for label,field,n in (("货号",self.book_sku,3),("单位",self.book_unit,1)):
+            field.setAccessibleName(label)
+            field.setPlaceholderText(label)
+            field.setMinimumWidth(44)
+            field.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+            line.addWidget(QLabel(label))
+            line.addWidget(field,n)
+        f.addWidget(self.book_fields)
         fields=row(f)
         self.inputs=[]
         for hint,n in (("品名",3),("规格",2),("件数",1)):
             inp=QLineEdit()
-            inp.setPlaceholderText(hint)
             inp.setAccessibleName(hint)
-            inp.setMinimumWidth(36)
+            inp.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            if hint == "件数":
+                self.qty_label = QLabel(hint)
+                self.qty_label.setBuddy(inp)
+                fields.addWidget(self.qty_label)
+                inp.setMinimumWidth(52)
+                inp.setStyleSheet("QLineEdit { padding-left:3px; padding-right:3px; }")
+            else:
+                inp.setPlaceholderText(hint)
+                inp.setMinimumWidth(54)
             fields.addWidget(inp,n)
             self.inputs.append(inp)
         self.save=action(fields,"保存",self.commit,True)
+        self.inputs[0].textEdited.connect(self.renamed)
+        self.book_sku.textEdited.connect(self.confirm_sku)
+        for field in [*self.inputs,self.book_sku,self.book_unit]:
+            field.textEdited.connect(self.dirty)
         v.addWidget(self.edit_box)
         self.edit_box.hide()
         self.message=QLabel()
@@ -184,9 +235,11 @@ class Side(QFrame):
         r.addWidget(self.waves,1)
         self.export=action(r,"导出 Excel",self.write)
         self.stats=QLabel()
+        self.stats.setTextFormat(Qt.PlainText)
+        self.stats.setWordWrap(True)
         self.stats.setStyleSheet("color:#06776B;font-weight:600")
         v.addWidget(self.stats)
-        self.list=grid(v,["店铺","商品","规格","包","件"])
+        self.list=grid(v,["店铺","商品","规格","包","数量","货号"])
         self.list.cellClicked.connect(self.trace)
         self.list.cellActivated.connect(self.trace)
         self.sources=QComboBox()
@@ -230,7 +283,7 @@ class Side(QFrame):
         if widget is not self.image:
             self.release_original()
             self.w.split.expanded = False
-        self.setMinimumWidth(306 if widget is self.image else 364)
+        self.setMinimumWidth(306 if widget is self.image or self.w.width() < 840 else 364)
         self.back.setVisible(back)
         self.stack.setCurrentWidget(widget)
         self.title.setText(title)
@@ -240,6 +293,9 @@ class Side(QFrame):
 
     def adapt(self):
         w=self.w
+        target=306 if self.stack.currentWidget() is self.image or w.width() < 840 else 364
+        if self.minimumWidth()!=target:
+            self.setMinimumWidth(target)
         left=w.split.queue.width()
         compact_sort=left<810 and (not self.isHidden() or not w.detail_drawer.isHidden())
         if compact_sort and not hasattr(self,"saved_columns"):
@@ -269,8 +325,9 @@ class Side(QFrame):
         self.edit_box.hide()
         self.items.clear()
         self.origin.clear()
-        for box in self.inputs:
+        for box in [*self.inputs,self.book_sku,self.book_unit]:
             box.setText("")
+        self.edit_sent.hide()
         self.message.clear()
         self.title.clear()
         self.title.setToolTip("")
@@ -318,19 +375,32 @@ class Side(QFrame):
                 name="历史 · "+name
         self.open(self.image,name,back)
         self.history=self.report if back and self.report["run"] else None
+        self.book_notice=""
         self.entry=None
+        formal_history=self.history is not None and not self.history["trial"]
+        if formal_history and archived:
+            from .. import book
+            entry=next((item for item in book.snapshot(self.db) if item["pid"]==pid
+                        and item["run"]==self.history["run"] and not item["issue"]),None)
         if entry and archived:
             from ..book_local import source
             try:
-                _,self.entry_version=source(self.db,entry)
+                _,self.entry_version=source(self.db,entry,registered=bool(entry["sent"]),for_edit=True)
                 self.entry=entry
-            except ValueError:
-                pass
-        self.amendment=queue.live_notes(self.db,self.history).get(pid) if self.history else None
-        self.fix.setText(("印后更正" if self.entry["goods"] else "补录商品") if self.entry
+                if entry.get("quantity_issue"):
+                    self.book_notice="旧单未计数量 · 核对原件后整单更正"
+                elif entry["sent"]:
+                    self.book_notice=f"已发 {entry['sent']} · 更正仅影响原日明细，不重打"
+            except ValueError as exc:
+                self.book_notice=str(exc)
+        self.amendment=queue.live_notes(self.db,self.history).get(pid) if self.history and not formal_history else None
+        self.edit_sent.setVisible(bool(self.entry and self.entry["sent"]))
+        self.fix.setText(("印后更正" if self.entry["goods"] or self.history else "补录商品") if self.entry
                          else "印后更正" if self.history else "改商品")
-        self.fix.setVisible(bool(self.entry) or (not (self.history and r.manual_verified) and not r.is_duplicate and not r.is_multi_piece and not r.erp_product)
-            and ((not archived and not self.history and not r.needs_review and not getattr(r,"_trial","")
+        if self.entry and self.entry.get("quantity_issue"):
+            self.fix.setText("整单核正")
+        self.fix.setVisible(bool(self.entry and not self.entry["sent"]) or (not formal_history and not (self.history and r.manual_verified) and not r.is_duplicate and not r.is_multi_piece and not r.erp_product)
+            and ((not archived and not ledger and not self.history and not r.needs_review and not getattr(r,"_trial","")
                   and bool(self.db.pending_document_page(pid))) or (self.history is not None and
                   any(p["pid"]==pid and p.get("seq") and p.get("reason")!="补打不新增备货"
                       and p.get("status") in ("已提交","人工确认","模拟") and not p.get("lock")
@@ -351,6 +421,7 @@ class Side(QFrame):
         self.origin.blockSignals(False)
         self.print_sheet.setEnabled(runtime.formal() and not self.attachment_job)
         self.request=(self.source,self.view.target())
+        if self.book_notice:self.message.setText(self.book_notice)
         self.render_next()
 
     def open_link(self,index):
@@ -365,12 +436,12 @@ class Side(QFrame):
         self.render_next()
 
     def detach(self):
-        from PySide6.QtWidgets import QMessageBox
         from ..detail_links import separate
         if self.print_flow.locked or self.attachment_job: return
         pid=self.pid
         pages=[r.page_id for r in self.pages]
-        if QMessageBox.question(self,"拆分商品详单","恢复独立待核页并停止自动合并？人工修订保留，自动补入的商品还原。",QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+        if not confirm_action(self,"拆分商品详单",
+                "恢复独立待核页并停止自动合并？人工修订保留，自动补入的商品还原。","确认拆分"):
             return
         try:
             self.w.refresh_links(separate(self.db,pid,pages))
@@ -379,7 +450,6 @@ class Side(QFrame):
             self.w.toast.warning("已锁定或原件变化，未拆分")
 
     def print_attachment(self):
-        from PySide6.QtWidgets import QMessageBox
         from .. import detail_links,xps_print
         runtime.require_formal()
         printer=self.w.cb_printer.currentText().strip()
@@ -389,9 +459,9 @@ class Side(QFrame):
         if not printer or not ids:
             self.w.toast.warning("请选择目标打印机并打开已合并的原件")
             return
-        if QMessageBox.question(self,"仅打印商品详单",
+        if not confirm_action(self,"仅打印商品详单",
                 f"向 {printer} 单独发送尾号 {self.main_source.tracking_no[-4:]} 的 {len(ids)} 页详单一份？不重打主面单，不计发货数。",
-                QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+                "仅打印详单"):
             return
         if printer!=self.w.cb_printer.currentText().strip() or pid!=self.pid or not self.w._preflight_physical_printer(printer):
             return
@@ -445,15 +515,22 @@ class Side(QFrame):
                     if getattr(self,"read_y",0):
                         self.view.fit_width()
                         self.view.centerOn(pm.width()/2,pm.height()*self.read_y/1000)
-                    self.message.setText((self.origin.currentText()+" · "+self.source.file_sha256[:8])
-                        if self.pages else ("等待同号详单 · 主面单可照常打印" if "等待详单" in self.source.product_issue
-                        else "滚轮缩放 · 拖动平移 · 双击大图"))
+                    caption = "滚轮缩放 · 拖动平移 · 双击大图"
+                    if self.pages:
+                        caption = self.origin.currentText()+" · "+self.source.file_sha256[:8]
+                    elif "等待详单" in self.source.product_issue:
+                        caption = "等待同号详单 · 主面单可照常打印"
+                    # A first preview may finish after the operator has started editing.
+                    if self.source.detail_warning or not (self.entry and self.edit_box.isVisible()):
+                        self.message.setText(self.source.detail_warning or caption)
                     if self.amendment:
                         n=self.amendment
                         self.message.setText(f"印后更正 · {n['name']} {n['spec']} × {n['qty']}，印时记录不变")
             else:
                 self.view.clear_page()
                 self.message.setText("原件缺失、已变或格式不能完整预览")
+            if self.book_notice and self.view.item is not None and not self.edit_box.isVisible():
+                self.message.setText(self.book_notice)
         self.render_next()
 
     def failed(self,jid,kind,error):
@@ -468,6 +545,14 @@ class Side(QFrame):
             return
         if self.edit_box.isVisible():
             self.edit_box.hide()
+            self.message.setText(self.book_notice or "已取消本行修改")
+            return
+        if self.entry and self.entry.get("quantity_issue"):
+            from .legacy_quantities import correct_book
+            correct_book(self)
+            return
+        if not self.entry and self.source.quantity_issue:
+            self.message.setText("旧单数量待核，请在排单行右键「人工核正字段」整单核对")
             return
         self.ver=self.db.pending_document_page(self.pid)
         self.values=self.source.items or [ProductItem()]
@@ -475,14 +560,21 @@ class Side(QFrame):
             book=self.w.book
             if book.scan_stop and book.manual and self.entry["aid"] in book.scan_pages:
                 book.scan_stop.set()
-            self.values=[ProductItem(name=x["name"],sku=x.get("sku",""),
-                         specification=x.get("spec",""),quantity=x["qty"]) for x in self.entry["goods"]] or [ProductItem()]
+            self.values=[ProductItem(name=x["name"],sku=x.get("sku",""),unit=x.get("unit") or "件",
+                         specification=x.get("spec",""),quantity=x["qty"]) for x in self.entry["goods"]] or [ProductItem(unit="件")]
         if self.amendment:
             n=self.amendment
             self.values=[ProductItem(name=n["name"],specification=n["spec"],quantity=n["qty"])]
         self.items.clear()
+        self.items.setEnabled(True)
+        self.book_fields.setVisible(bool(self.entry))
+        self.add_goods.setVisible(bool(self.entry and self.entry["goods"]))
+        self.add_goods.setEnabled(True)
         self.items.addItems([" ".join(filter(None,(x.name or "待补",x.sku,x.specification))) for x in self.values])
-        self.items.setVisible(len(self.values)>1)
+        self.items.setVisible(len(self.values)>1 or bool(self.entry and self.entry["goods"]))
+        if self.entry:
+            self.message.setText("每次保存一行。漏款点新增商品，保留已有行。" if self.entry["goods"]
+                                 else "先保存第一行，再从更正里新增商品。")
         self.fill(0)
         self.edit_box.show()
         self.inputs[0].setFocus()
@@ -491,8 +583,33 @@ class Side(QFrame):
         if i<0:
             return
         x=self.values[i]
+        self.sku_confirmed=False
+        self.book_sku.setText(x.sku)
+        self.book_unit.setText(x.unit or "件")
         for box,s in zip(self.inputs,[x.name,x.specification,str(x.quantity or "")]):
             box.setText(s)
+
+    def dirty(self):
+        if self.entry:
+            self.items.setEnabled(False)
+            self.add_goods.setEnabled(False)
+            self.message.setText("请先保存本行，或再点更正按钮取消修改")
+
+    def renamed(self):
+        if self.entry:
+            self.sku_confirmed=False
+
+    def confirm_sku(self):
+        self.sku_confirmed=True
+
+    def new_item(self):
+        if not self.entry or not self.entry["goods"] or len(self.values)!=len(self.entry["goods"]):
+            return
+        self.values.append(ProductItem(unit="件"))
+        self.items.addItem("新增商品 · 原有行保留")
+        self.items.setCurrentIndex(len(self.values)-1)
+        self.dirty()
+        self.book_sku.setFocus()
 
     def commit(self):
         if not self.pid:return
@@ -500,12 +617,33 @@ class Side(QFrame):
             from ..page_evidence import inspect
             if self.entry:
                 from .. import book_local
-                book_local.correct(self.db,self.entry,self.entry_version,self.items.currentIndex(),
-                                   tuple(x.text().strip() for x in self.inputs))
+                entry=self.entry
+                version=self.entry_version
+                index=self.items.currentIndex()
+                fields=tuple(x.text().strip() for x in [*self.inputs,self.book_sku,self.book_unit])
+                registered=bool(entry["sent"])
+                confirmed=self.sku_confirmed
+                if registered:
+                    prompt=(f"运单 {entry['tracking']}，发货时间 {entry['sent']}。\n"
+                            f"本行改为 {fields[3]} {fields[0]} {fields[1]} ×{fields[2]}{fields[4]}。\n"
+                            "将更新原发货日汇总并留痕，不改变登记时间，不打印。确认保存？")
+                    if not confirm_action(self,"更正已发明细",prompt,"确认更正"):
+                        return
+                    if self.entry is not entry or not self.edit_box.isVisible():
+                        raise ValueError("已切换原件，请重新核对")
+                book_local.correct(self.db,entry,version,index,fields,registered=registered,
+                                   append=bool(entry["goods"] and index==len(entry["goods"])),
+                                   sku_confirmed=confirmed)
                 self.edit_box.hide()
-                run=self.entry["run"]
+                run=entry["run"]
+                if self.history:
+                    from .. import book
+                    self.entry=next(r for r in book.snapshot(self.db) if r["aid"]==entry["aid"])
+                    self.message.setText("已保存印后明细，返回批次查看。印时记录不变")
+                    return
                 self.w.switch_page(2)
-                self.w.book.focus_run(run)
+                if registered:self.w.book.refresh()
+                else:self.w.book.focus_run(run)
                 self.w.lbl_status_left.setText("已保存印后明细，印时记录不变")
                 self.dismiss()
                 return
@@ -555,28 +693,32 @@ class Side(QFrame):
         self.export.setEnabled(False)
         self.ai_bar.setVisible(not scope.startswith("run:"))
         try:
-            doc=self.report=(manifest.load(self.db,scope[4:]) if scope.startswith("run:")
+            doc=self.report=(manifest.current(self.db,manifest.load(self.db,scope[4:])) if scope.startswith("run:")
                              else queue.current_report(self.w,scope)[0])
-            self.stats.setText(f"{doc['title']}   {len(doc['pages'])} 包   {doc['units']} 件   未计 {len(doc['excluded'])} 张")
+            self.stats.setText(f"{doc['title']}   {len(doc['pages'])} 包   {quantities.text(quantities.grouped(doc),'—')}   未计 {len(doc['excluded'])} 张")
             ids={p["seq"]:p["pid"] for p in doc["pages"]}
             for g in doc["groups"]:
-                add(self.list,[g["shop"] or "未标",g["name"],g["spec"],len(g["positions"]),g["units"]])
+                add(self.list,[g["shop"] or "未标",g["name"],g["spec"],len(g["positions"]),
+                               str(g["units"])+(g.get("unit") or "件"),g.get("sku","")])
                 self.refs.append([ids[i] for i in g["positions"]])
             for p in doc["excluded"]:
                 reprint=p["reason"]=="补打不新增备货"
                 label="补打" if reprint else "未计" if doc["run"] else "商品待补"
-                add(self.list,[p["shop"] or "未标",label,"不加件" if reprint else p["reason"][:10],"—","—"])
+                add(self.list,[p["shop"] or "未标",label,"不加件" if reprint else p["reason"][:10],"—","—",""])
                 self.refs.append([p["pid"]])
                 self.list.item(self.list.rowCount()-1,2).setToolTip(p["reason"])
-            if doc["run"]:
+            if doc["run"] and doc["trial"]:
                 amendments=queue.live_notes(self.db,doc)
                 if amendments:
-                    self.stats.setText(f"印时 {len(doc['pages'])} 包 {doc['units']} 件 · 另有更正 {len(amendments)} 张")
+                    self.stats.setText(f"印时 {len(doc['pages'])} 包 {quantities.text(quantities.grouped(doc),'—')} · 另有更正 {len(amendments)} 张")
                     for pid,n in amendments.items():
-                        add(self.list,["印后更正",n["name"],n["spec"],"—",n["qty"]])
+                        add(self.list,["印后更正",n["name"],n["spec"],"—",n["qty"],""])
                         self.refs.append([pid])
             self.export.setEnabled(True)
-            self.note.setText("按打印时快照 · 选择商品查原单" if doc["run"] else "选择商品查原单 · 重复、补打不加件")
+            if "original_units" in doc:
+                self.note.setText(f"发货簿当前明细 · 印时 {quantities.text(doc['original_amounts'],'—')}，印时记录不变")
+            else:
+                self.note.setText("按打印时快照 · 选择商品查原单" if doc["run"] else "选择商品查原单 · 重复、补打不加件")
         except Exception as exc:
             self.stats.setText("无法核对该批")
             self.note.setText(str(exc)[:60])
@@ -608,13 +750,19 @@ class Side(QFrame):
                 if any(latest[k]!=self.report[k] for k in ("groups","pages","excluded")):
                     raise ValueError("队列已变，请重开批次")
                 book,sheet,append=_workbook()
-                table=sheet("待打商品",["平台","店铺","商品","规格","编码","包数","件数","队列序号"])
+                counts=quantities.grouped(latest)
+                show_unit=not quantities.standard(counts)
+                table=sheet("待打商品",["平台","店铺","商品","规格","编码","包数",
+                                     "数量" if show_unit else "件数","队列序号"]+(["单位"] if show_unit else []))
                 for g in latest["groups"]:
                     append(table,[g["platform"],g["shop"],g["name"],g["spec"],g["sku"],len(g["positions"]),
-                                  g["units"],"、".join(map(str,g["positions"]))])
+                                  g["units"],"、".join(map(str,g["positions"]))]+([g.get("unit") or "件"] if show_unit else []))
                 missing=sheet("未计",["原批","店铺","序号","原因"])
                 for p in latest["excluded"]:
                     append(missing,[p["wave"],p["shop"],p["seq"],p["reason"]])
+                if show_unit:
+                    split=sheet("分单位数量",["单位","备货数量"])
+                    for unit,n in counts.items():append(split,[unit,n])
                 _save_book(book,runtime.local(path))
             self.last_export=path
             self.note.setText("已导出到 exports · "+path.name)

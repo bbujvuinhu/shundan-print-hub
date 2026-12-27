@@ -49,10 +49,31 @@ def match_line(text):
     return m
 
 
+def small_caption(text, width):
+    """A confident OCR score can mask a one-character error on tiny bitmaps."""
+    if not 0 < width < 540 or not match_line(text):
+        return False
+    # Use the source pixels, never the coordinates normalized to a page.
+    cells = sum(.5 if c.isascii() else 1 for c in text if not c.isspace())
+    return width < 9 * cells
+
+
 def png_only(image):
     buf=io.BytesIO()
     image.save(buf,"PNG")
     return buf.getvalue()
+
+
+def contains_private(text, known):
+    """OCR can insert whitespace or substitute full-width forms inside a known name."""
+    import unicodedata
+    def compact(s):
+        return "".join(unicodedata.normalize("NFKC", s).casefold().split())
+    line = compact(text)
+    return any(s in line for v in known if v and (s := compact(v)))
+
+
+CROP_FRAME = 8
 
 
 def private_crop(image, boxes, *, known=()):
@@ -62,7 +83,7 @@ def private_crop(image, boxes, *, known=()):
     if len(accepted)!=1:
         return None
     b=accepted[0]
-    if not .90<=b.score<=1 or any(v and v in b.text for v in known):
+    if not .90<=b.score<=1 or contains_private(b.text, known):
         return None
     if (not all(math.isfinite(v) for v in (b.x,b.y,b.width,b.height))
             or not 12<=b.height<=160 or not 3<=b.width/b.height<=32):
@@ -76,8 +97,8 @@ def private_crop(image, boxes, *, known=()):
         if (other.x<r+3 and other.y<d+3 and other.x+other.width>x-3 and other.y+other.height>y-3):
             return None
     # New bitmap with no EXIF, ancillary chunks, source file name or other pixels.
-    out=Image.new("L",(r-x+16,d-y+16),255)
-    out.paste(image.crop((x,y,r,d)).convert("L"),(8,8))
+    out=Image.new("L",(r-x+2*CROP_FRAME,d-y+2*CROP_FRAME),255)
+    out.paste(image.crop((x,y,r,d)).convert("L"),(CROP_FRAME,CROP_FRAME))
     if zxingcpp.read_barcodes(out):
         return None
     return png_only(out),b.text
@@ -265,7 +286,10 @@ def validate(line, local, structured=None):
         if not ans or not ans["qty"].isdigit():
             raise EvidenceError("回包行缺可核对证据")
         if ans["name"]!=structured["name"]:raise CloudError("回包内部商品冲突，保留原值")
-        if not eq("specification",ans["spec"] or "",structured["spec"]):
+        # The service was asked to use JSON null for absent evidence. Do not
+        # coerce false, zero or containers, or erase a printed specification.
+        spec=structured["spec"]
+        if not eq("specification",ans["spec"] or "","" if spec is None else spec):
             raise CloudError("回包内部规格冲突，保留原值")
         if int(ans["qty"])!=structured["qty"]:raise CloudError("回包内部数量冲突，保留原值")
     else:ans=m
@@ -293,7 +317,7 @@ def resolve(db, gateway, item, grant, cancel):
                (parsed.name,parsed.specification,parsed.quantity))
     if ambiguous:
         if not allow_flash:
-            raise CloudError("有歧义且未授权 Flash，请人工核对")
+            raise CloudError("本图仅授权专用 OCR，读数有歧义，未调用 Flash，未采纳")
         check()
         result=gateway.verify(item.png,cancel=cancel,generation=item.generation)
         parsed=validate(line,item.local,result)
@@ -321,7 +345,7 @@ def commit(db,item,product,cancel=None):
                 product=replace(product,specification=old.specification)
         rec.items=[product]
         rec.product_info=product.text
-        rec.product_source="DeepSeek · 人工核对"
+        rec.product_source="DeepSeek · 人工确认"
         rec.product_issue=""
         rec.selected=False
         rec.manual_verified=True

@@ -149,6 +149,10 @@ def test_definite_failure_retry_and_partial_boundary(win,monkeypatch):
     assert [x["kind"] for x in d["calls"]]==["XPS","RAW","RAW","XPS"]
     assert [p["units"] for p in after["picking"]]==[8,4]
     assert all(a["count"]==1 for a in after["history"])
+    from src import book
+    receipts = book.snapshot(w.history_db)
+    assert book.counts(receipts)["goods"] == 12
+    assert sum(r["qty"] for r in receipts if r["run"] == after["batches"][-1]["batch_id"]) == 4
 
 
 def test_more_than_300_and_manual_not_sent(win,monkeypatch):

@@ -546,6 +546,8 @@ def extract_page_glyphs_and_size(fpage_xml: bytes, *, visible_only: bool = False
             m11, m12, m21, m22, dx, dy = eff_mat
             eff_x = ox * m11 + oy * m21 + dx
             eff_y = ox * m12 + oy * m22 + dy
+            if visible_only and pw > 0 and ph > 0 and not (0 <= eff_x < pw and 0 <= eff_y <= ph):
+                return
             scale_y = math.hypot(m21, m22)
             eff_fs = fs * scale_y if (fs > 0 and scale_y > 0) else fs
             glyphs.append(GlyphItem(text=text, x=eff_x, y=eff_y, font_size=eff_fs, raw_text=raw))
@@ -819,6 +821,9 @@ def _is_non_product_line(
     if re.search(r"领券|优惠|扫码|广告|红包|满\s*\d+\s*减|立减|促销|返现|二维码|https?[:：]|[¥￥$]|[0-9]元|指令|忽略|执行|打印|system|prompt",s,re.I):
         return True
     from .size_lines import ADDRESS, COMMENTARY
+    from .label_rows import only_total
+    if only_total(s):
+        return True
     compact="".join(s.split())
     if ADDRESS.search(compact) or COMMENTARY.search(compact) or re.fullmatch(
             r"(?:共计|合计|总计|共|计)?[:：]?(?:[\[【]?\d{1,4}[\]】]?)?件", "".join(s.split())):
@@ -970,6 +975,10 @@ def _parse_single_product_item(segment: str) -> ProductItem | None:
 
     # 4. 剩余清洗后作为商品名称
     name = re.sub(r"\s+", " ", work).strip(" -/|,，:：;；")
+    # An explicit heading is not part of the SKU's display name. Do not add
+    # these indirect captions to the global positive-evidence regex.
+    if quantity is not None:
+        name = re.sub(r"^(?:品目|内装)\s*[:：]\s*", "", name).strip()
     if name in ("件","合计","共","计","总计","共计"):
         return None
     if not name:
@@ -1205,7 +1214,7 @@ DETAIL_NOTICE = "商品详单另出 · 等待详单，收到同号配套页后�
 _DETAIL_TEXT = re.compile(r"\s*".join("内容超出打印") + r"\s*(?:项|区(?:域)?|范围)[\s，,。]*" +
                           r"(?:已\s*)?(?:另\s*行?\s*)?生\s*成\s*商\s*品\s*(?:详\s*单|明\s*细\s*单)[。.]?"
                           r"|(?:已另行(?:打印|生成)|详见另附|商品过多[，, ]*已生成)商品(?:详单|明细单)[。.]?"
-                          r"|商品(?:详单|明细单)(?:已另行打印|另页打印|已另行生成|另附|另出)[。.]?")
+                          r"|商品(?:详单|明细单)(?:已另行打印|另页打印|已另行生成|另附|另出|另行?发(?:送)?(?=[\s，,。.！!]|$))[。.]?")
 _SERIAL = re.compile(r"(?:序号[:：]?|第)?\d{1,6}(?:[/／]\d{1,6}|号|页|[.、])?|序号[:：]?")
 
 
@@ -1337,8 +1346,11 @@ def parse_product_items(
                     items.append(item)
 
     dedup_remarks = list(dict.fromkeys(r for r in order_remarks if r))
-    from .product_evidence import totals,bad_sum
-    if bad_sum(totals(raw_list),items):items=[]
+    from .product_evidence import totals, bad_sum
+    from .label_rows import only_total, summary_issue
+    marks = [line for line in raw_list if only_total(line)]
+    if bad_sum(totals(raw_list), items) or (marks and summary_issue(marks, items)):
+        items = []
     return items, "; ".join(dedup_remarks)
 
 
@@ -1794,7 +1806,15 @@ def parse_page(
                 privacy_phone=record.privacy_phone,
                 carrier_rule=rule,
             )
-            if exact:=printed_count(raw_product_lines,record,native=True):
+            # Some native XPS templates leave a carrier masthead in the
+            # merchandise block. Strip only the complete matched carrier name,
+            # never a second item, promotion, quantity fragment or a total.
+            exact_lines=raw_product_lines
+            if (rule and len(exact_lines)==2 and record.carrier==rule.name
+                    and exact_lines[0] in rule.page_keywords
+                    and re.fullmatch(re.escape(rule.name)+r"(?:速递|快递|物流)?",exact_lines[0])):
+                exact_lines=exact_lines[1:]
+            if exact:=printed_count(exact_lines,record,native=True):
                 parsed_items=[exact]
             if not parsed_items:
                 from .size_lines import block
@@ -1926,14 +1946,14 @@ def parse_file(
             apply_safety_review_policy(rec)
         return raw_recs
 
-    from .image_xps import ImageResources
+    from .image_xps import ImageResources, markup_bytes
     resources = ImageResources(data)
     records: list[WaybillRecord] = []
     for page_num, part_name, xml_bytes in pages_with_parts:
         glyphs = []
         pw = ph = 0
         try:
-            glyphs, pw, ph = extract_page_glyphs_and_size(xml_bytes)
+            glyphs, pw, ph = extract_page_glyphs_and_size(xml_bytes, visible_only=True)
             if glyphs:
                 rec = parse_page(
                     glyphs,
@@ -1955,7 +1975,7 @@ def parse_file(
                     not rec.tracking_no
                     or rec.carrier in UNCONFIRMED_CARRIERS
                     or not rec.items
-                    or (enable_ocr and b"ImageBrush" in xml_bytes)
+                    or (enable_ocr and b"ImageBrush" in markup_bytes(xml_bytes))
                     or (not rec.province and not rec.city)
                 )
                 if missing_core:
@@ -2062,7 +2082,7 @@ def parse_file(
             rec.product_source = "面单文字"
         from .detail_sheet import read as read_detail
         try:
-            recognized=read_detail(rec,data,part_name,xml_bytes,resources,ocr=enable_ocr and not defer_ocr)
+            recognized=read_detail(rec,data,part_name,xml_bytes,resources,ocr=enable_ocr and not defer_ocr,initial=True)
             if recognized and rec.detail.get("valid") and (rec.detail["role"]=="main" or rec.items):
                 rec.__dict__.pop("_needs_ocr_backfill",None)
         except (ValueError,OSError,TypeError,RuntimeError,ET.ParseError):

@@ -5,7 +5,7 @@ from PySide6.QtGui import QKeySequence,QShortcut
 from PySide6.QtWidgets import (QDialog,QWidget,QFrame,QHBoxLayout,QVBoxLayout,QPushButton,QLabel,
     QLineEdit,QComboBox,QMenu,QSizePolicy,QStackedLayout)
 
-from .. import __version__, runtime, queue_metrics, manifest
+from .. import __version__, runtime, queue_metrics, manifest, quantities
 from ..dispatch import natural
 from ..live_queue import project
 from .dialogs import BatchPrintConfirmDialog
@@ -413,12 +413,6 @@ class LiveDesk(QWidget):
             self.reader.armed=None
             if self.reader.isVisible():
                 self.reader.finish()
-        auto=self.feedback.auto
-        if auto:
-            for event in auto.stops.values():
-                event.set()
-            auto.waiting.clear()
-            auto.inflight.clear()
 
     def schedule(self):
         if self.retired: return
@@ -610,9 +604,9 @@ class LiveDesk(QWidget):
             self.total.setText("待核面单不参与常规打印")
             self.cta.setText("请先核对")
         else:
-            qty=sum(r.quantity or 0 for r in chosen if not r.issue)
+            qty=quantities.selection(r for r in chosen if not r.issue)
             pending=sum(bool(r.issue) for r in chosen)
-            goods=f"商品待补 {pending} 页" if pending else f"{qty} 件"
+            goods=f"商品待补 {pending} 页" if pending else quantities.text(qty,"—")
             paper=self.host._get_current_print_settings(printer).summary_text().split(" · ")[0]
             self.total.setText(f"已选 {queue_metrics.numbers(chosen)} 单  /  {count} 页　 {goods}　 {copies} 份　 {paper}")
             self.cta.setText(("预览打印" if runtime.formal() else "预览模拟打印")+f"   {count*copies} 张")
@@ -808,6 +802,7 @@ class LiveDesk(QWidget):
         try:
             plan=print_plan.approve("home",reviewed,confirmed,printer,settings,
                         authorized=authorized,excluded=records[0]._excluded,
+                        checked_numbers={r.page_id for r in confirmed} if authorized else (),
                         hidden=records[0]._outside)
         except ValueError as exc:
             return self.message(str(exc))
